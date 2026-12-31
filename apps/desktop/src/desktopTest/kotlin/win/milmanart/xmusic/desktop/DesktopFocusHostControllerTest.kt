@@ -10,6 +10,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -146,6 +147,42 @@ class DesktopFocusHostControllerTest {
         }
     }
 
+    private class GatedAnswerer : RtcAnswerer {
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val closed = AtomicBoolean(false)
+        val remoteIce = CopyOnWriteArrayList<IceCand>()
+        val iceFlow = MutableSharedFlow<IceCand?>(replay = 1, extraBufferCapacity = 16)
+
+        override suspend fun accept(offerSdp: String): String {
+            entered.complete(Unit)
+            release.await()
+            return "v=0 answer:$offerSdp"
+        }
+
+        override fun addRemoteIce(candidate: String, sdpMid: String?, sdpMLineIndex: Int) {
+            remoteIce += IceCand(candidate, sdpMid, sdpMLineIndex)
+        }
+
+        override val localIce: Flow<IceCand?> = iceFlow
+        override val state: StateFlow<LinkState> = MutableStateFlow(LinkState.CONNECTING)
+        override fun sendXa(bytes: ByteArray): Boolean = false
+        override fun sendXc(text: String): Boolean = false
+        override val xaBuffered: Long = 0L
+        override val xaIn: Flow<ByteArray> = emptyFlow()
+        override val xcIn: Flow<String> = emptyFlow()
+        override fun close() {
+            closed.set(true)
+        }
+    }
+
+    private fun offerMessage(from: String, sid: String, sdp: String): JsonObject = buildJsonObject {
+        put("t", "rtc.offer")
+        put("from", from)
+        put("sid", sid)
+        put("sdp", sdp)
+    }
+
     private suspend fun connectedClient(
         broker: DesktopTestBroker,
         http: HttpClient,
@@ -174,6 +211,20 @@ class DesktopFocusHostControllerTest {
             delay(10L)
         }
         return condition()
+    }
+
+    /** Round-trip barrier: the broker records every frame sent earlier on this socket before replying. */
+    private suspend fun brokerBarrier(client: ConnectClient) {
+        val session = client.syncSession.value ?: error("client must have a current session")
+        client.getPrefs(session)
+    }
+
+    /** Awaits the host core's synchronous attach state plus its OPEN state collector, after all collectors start. */
+    private suspend fun awaitHostAttached(link: TestHostLink) {
+        assertTrue(
+            awaitTrue(3_000) { link.ctrl.count { it["t"]?.toString() == "\"host.state\"" } >= 2 },
+            "host link collectors must be subscribed before control frames",
+        )
     }
 
     @Test
@@ -315,6 +366,7 @@ class DesktopFocusHostControllerTest {
         val releaseAccept = CompletableDeferred<Unit>()
         val answerers = CopyOnWriteArrayList<TestAnswerer>()
         val factoryCalls = AtomicInteger()
+        val callbacks = Channel<String>(Channel.UNLIMITED)
         val controller = DesktopFocusHostController(
             scope = sc,
             prefs = FocusTestPrefs(),
@@ -326,6 +378,7 @@ class DesktopFocusHostControllerTest {
                 TestAnswerer(acceptEntered, releaseAccept).also { answerers += it }
             },
         )
+        controller.onBindingCallbackFinishedForTest = { callbacks.trySend(it) }
         DesktopTestBroker().use { brokerA ->
             DesktopTestBroker().use { brokerB ->
                 val httpA = HttpClient { install(WebSockets) }
@@ -338,12 +391,7 @@ class DesktopFocusHostControllerTest {
                     controller.attachConnect(clientA)
                     val oldRtcHandler = clientA.onRtcHost
                     val oldReleaseHandler = clientA.onHostRelease
-                    brokerA.pushRaw(buildJsonObject {
-                        put("t", "rtc.offer")
-                        put("from", "phone1")
-                        put("sid", "sid-a")
-                        put("sdp", "v=0 offer-a")
-                    })
+                    brokerA.pushRaw(offerMessage("phone1", "sid-a", "v=0 offer-a"))
                     withTimeout(3_000) { acceptEntered.await() }
                     val oldAnswerer = answerers.single()
 
@@ -352,27 +400,28 @@ class DesktopFocusHostControllerTest {
                     controller.attachConnect(clientA)
                     assertTrue(awaitTrue { oldAnswerer.closed.get() }, "rebinding must close the pending answerer")
                     releaseAccept.complete(Unit)
-                    delay(150)
+                    assertEquals("rtc", withTimeout(3_000) { callbacks.receive() }, "stale offer callback must settle")
+                    brokerBarrier(clientA)
+                    brokerBarrier(clientB)
                     assertTrue(brokerA.receivedMessages("rtc.answer").isEmpty(), "stale A answer must not be sent")
                     assertTrue(brokerB.receivedMessages("rtc.answer").isEmpty(), "stale answer must not be routed through B")
                     assertEquals(1, factoryCalls.get(), "stale callback must not create a new answerer")
 
                     // Captured callbacks from the first A binding must be rejected even after A is bound again.
-                    oldRtcHandler?.invoke(buildJsonObject {
-                        put("t", "rtc.offer")
-                        put("from", "phone1")
-                        put("sid", "sid-old-callback")
-                        put("sdp", "v=0 stale")
-                    })
+                    oldRtcHandler?.invoke(offerMessage("phone1", "sid-old-callback", "v=0 stale"))
                     oldReleaseHandler?.invoke(HostInfo(deviceId = "phone", name = "Phone", platform = "android", online = true))
-                    delay(150)
+                    val settledKinds = List(2) { withTimeout(3_000) { callbacks.receive() } }.toSet()
+                    assertEquals(setOf("rtc", "release"), settledKinds, "stale binding callbacks must settle")
+                    brokerBarrier(clientA)
+                    brokerBarrier(clientB)
                     assertTrue(controller.isEnabled, "stale host.release must not disable the rebound host")
                     assertEquals(1, factoryCalls.get())
                     assertTrue(brokerA.receivedMessages("rtc.answer").isEmpty())
 
                     // The current A binding still owns role release.
                     clientA.onHostRelease?.invoke(HostInfo(deviceId = "phone", name = "Phone", platform = "android", online = true))
-                    assertTrue(awaitTrue(3_000) { !controller.isEnabled }, "current host.release must still disable the host")
+                    assertEquals("release", withTimeout(3_000) { callbacks.receive() })
+                    assertFalse(controller.isEnabled, "current host.release must still disable the host")
                 } finally {
                     controller.close()
                     runCatching { clientA.close() }
@@ -413,7 +462,7 @@ class DesktopFocusHostControllerTest {
             controller.enable(byUser = true)
             val link = TestHostLink()
             controller.attachHostLink("peer", "sid1", link)
-            delay(20L)
+            awaitHostAttached(link)
             link.pushCtrl(
                 buildJsonObject {
                     put("t", "job.open")
@@ -479,7 +528,7 @@ class DesktopFocusHostControllerTest {
             controller.enable(byUser = true)
             val link = TestHostLink()
             controller.attachHostLink("peer", "sid2", link)
-            delay(20L)
+            awaitHostAttached(link)
             link.pushCtrl(
                 buildJsonObject {
                     put("t", "job.open")
@@ -545,7 +594,7 @@ class DesktopFocusHostControllerTest {
             val link = TestHostLink()
             link.buffered = 4L * 1024L * 1024L
             controller.attachHostLink("peer", "sid3", link)
-            delay(20L)
+            awaitHostAttached(link)
             link.pushCtrl(
                 buildJsonObject {
                     put("t", "job.open")
@@ -574,5 +623,181 @@ class DesktopFocusHostControllerTest {
             controller.close()
             sc.cancel()
         }
+    }
+
+    @Test
+    fun concurrentDistinctOffersSettleWithoutPhantomPendingSlots() = runBlocking {
+        val sc = scope()
+        val answerers = CopyOnWriteArrayList<GatedAnswerer>()
+        val callbacks = Channel<String>(Channel.UNLIMITED)
+        val controller = DesktopFocusHostController(
+            scope = sc,
+            prefs = FocusTestPrefs(),
+            backend = FakeHostBackend(),
+            capsUpdater = {},
+            runLoops = false,
+            answererFactory = { GatedAnswerer().also { answerers += it } },
+        )
+        controller.onBindingCallbackFinishedForTest = { callbacks.trySend(it) }
+        DesktopTestBroker().use { broker ->
+            val http = HttpClient { install(WebSockets) }
+            val client = connectedClient(broker, http, "pc1")
+            try {
+                controller.start()
+                controller.enable(byUser = true)
+                controller.attachConnect(client)
+                broker.pushRaw(offerMessage("phone1", "sid-1", "v=0 offer-1"))
+                broker.pushRaw(offerMessage("phone2", "sid-2", "v=0 offer-2"))
+                assertTrue(
+                    awaitTrue(3_000) { answerers.size == 2 && answerers.all { it.entered.isCompleted } },
+                    "both offers must be suspended in accept concurrently",
+                )
+                answerers.forEach { it.release.complete(Unit) }
+                repeat(2) { assertEquals("rtc", withTimeout(3_000) { callbacks.receive() }) }
+                brokerBarrier(client)
+                assertEquals(2, broker.receivedMessages("rtc.answer").size, "both concurrent offers must settle with answers")
+                assertTrue(answerers.none { it.closed.get() }, "both concurrent offers must remain active")
+                for (i in 3..4) {
+                    broker.pushRaw(offerMessage("phone$i", "sid-$i", "v=0 offer-$i"))
+                    assertTrue(awaitTrue(3_000) { answerers.size == i }, "offer $i must reach answerer factory")
+                    answerers[i - 1].release.complete(Unit)
+                    assertEquals("rtc", withTimeout(3_000) { callbacks.receive() })
+                }
+                brokerBarrier(client)
+                assertEquals(4, answerers.size)
+                assertEquals(4, broker.receivedMessages("rtc.answer").size)
+                assertTrue(answerers.none { it.closed.get() }, "all four peers must stay active without phantom pending slots")
+            } finally {
+                controller.close()
+                runCatching { client.close() }
+                runCatching { http.close() }
+            }
+        }
+        sc.cancel()
+    }
+
+    @Test
+    fun staleAnswerIsRejectedAfterReconnectBeforeReplacementSocketSend() = runBlocking {
+        val sc = scope()
+        val answerer = GatedAnswerer().also { it.release.complete(Unit) }
+        val callbacks = Channel<String>(Channel.UNLIMITED)
+        val answerReady = CompletableDeferred<Unit>()
+        val releaseAnswer = CompletableDeferred<Unit>()
+        val answerSettled = CompletableDeferred<Boolean>()
+        val gated = AtomicBoolean(false)
+        val controller = DesktopFocusHostController(
+            scope = sc,
+            prefs = FocusTestPrefs(),
+            backend = FakeHostBackend(),
+            capsUpdater = {},
+            runLoops = false,
+            answererFactory = { answerer },
+        )
+        controller.onBindingCallbackFinishedForTest = { callbacks.trySend(it) }
+        controller.beforeRtcSendAdmissionForTest = { t, _ ->
+            if (t == "rtc.answer" && gated.compareAndSet(false, true)) {
+                answerReady.complete(Unit)
+                releaseAnswer.await()
+            }
+        }
+        controller.afterRtcSendSettledForTest = { t, _, sent ->
+            if (t == "rtc.answer") answerSettled.complete(sent)
+        }
+        DesktopTestBroker().use { broker ->
+            val http = HttpClient { install(WebSockets) }
+            val client = connectedClient(broker, http, "pc1")
+            try {
+                controller.start()
+                controller.enable(byUser = true)
+                controller.attachConnect(client)
+                val oldTicket = client.syncSession.value ?: error("client must publish a session ticket")
+                broker.pushRaw(offerMessage("phone1", "sid-answer", "v=0 offer-answer"))
+                withTimeout(3_000) { answerReady.await() }
+                broker.disconnectAll()
+                assertTrue(
+                    awaitTrue(8_000) {
+                        val cur = client.syncSession.value
+                        cur != null && cur !== oldTicket && client.isCurrent(cur) && client.ui.value.ready
+                    },
+                    "client must reconnect with a replacement ticket",
+                )
+                releaseAnswer.complete(Unit)
+                assertFalse(withTimeout(3_000) { answerSettled.await() }, "stale answer ticket must be rejected")
+                assertEquals("rtc", withTimeout(3_000) { callbacks.receive() }, "stale answer callback must settle")
+                brokerBarrier(client)
+                assertTrue(broker.receivedMessages("rtc.answer").isEmpty(), "stale answer must not be sent through the replacement socket")
+                assertTrue(answerer.closed.get(), "rejected answer must close its answerer")
+            } finally {
+                controller.close()
+                runCatching { client.close() }
+                runCatching { http.close() }
+            }
+        }
+        sc.cancel()
+    }
+
+    @Test
+    fun staleIceIsRejectedAfterReconnectBeforeReplacementSocketSend() = runBlocking {
+        val sc = scope()
+        val answerer = GatedAnswerer().also { it.release.complete(Unit) }
+        val callbacks = Channel<String>(Channel.UNLIMITED)
+        val iceReady = CompletableDeferred<Unit>()
+        val releaseIce = CompletableDeferred<Unit>()
+        val iceSettled = CompletableDeferred<Boolean>()
+        val gated = AtomicBoolean(false)
+        val controller = DesktopFocusHostController(
+            scope = sc,
+            prefs = FocusTestPrefs(),
+            backend = FakeHostBackend(),
+            capsUpdater = {},
+            runLoops = false,
+            answererFactory = { answerer },
+        )
+        controller.onBindingCallbackFinishedForTest = { callbacks.trySend(it) }
+        controller.beforeRtcSendAdmissionForTest = { t, _ ->
+            if (t == "rtc.ice" && gated.compareAndSet(false, true)) {
+                iceReady.complete(Unit)
+                releaseIce.await()
+            }
+        }
+        controller.afterRtcSendSettledForTest = { t, _, sent ->
+            if (t == "rtc.ice") iceSettled.complete(sent)
+        }
+        DesktopTestBroker().use { broker ->
+            val http = HttpClient { install(WebSockets) }
+            val client = connectedClient(broker, http, "pc1")
+            try {
+                controller.start()
+                controller.enable(byUser = true)
+                controller.attachConnect(client)
+                val oldTicket = client.syncSession.value ?: error("client must publish a session ticket")
+                broker.pushRaw(offerMessage("phone1", "sid-ice", "v=0 offer-ice"))
+                assertEquals("rtc", withTimeout(5_000) { callbacks.receive() }, "answer must settle before ICE")
+                brokerBarrier(client)
+                assertEquals(1, broker.receivedMessages("rtc.answer").size)
+                answerer.iceFlow.tryEmit(
+                    IceCand("candidate:1 1 udp 2130706431 192.168.1.5 50000 typ host", "0", 0),
+                )
+                withTimeout(3_000) { iceReady.await() }
+                broker.disconnectAll()
+                assertTrue(
+                    awaitTrue(8_000) {
+                        val cur = client.syncSession.value
+                        cur != null && cur !== oldTicket && client.isCurrent(cur) && client.ui.value.ready
+                    },
+                    "client must reconnect with a replacement ticket",
+                )
+                releaseIce.complete(Unit)
+                assertFalse(withTimeout(3_000) { iceSettled.await() }, "stale ICE ticket must be rejected")
+                brokerBarrier(client)
+                assertTrue(broker.receivedMessages("rtc.ice").isEmpty(), "stale ICE must not be sent through the replacement socket")
+                assertEquals(1, broker.receivedMessages("rtc.answer").size)
+            } finally {
+                controller.close()
+                runCatching { client.close() }
+                runCatching { http.close() }
+            }
+        }
+        sc.cancel()
     }
 }

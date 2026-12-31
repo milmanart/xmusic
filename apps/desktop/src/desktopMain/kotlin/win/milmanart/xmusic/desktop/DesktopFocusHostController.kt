@@ -21,6 +21,7 @@ import win.milmanart.xmusic.capability.FeatureState
 import win.milmanart.xmusic.capability.ReasonCode
 import win.milmanart.xmusic.connect.ConnectClient
 import win.milmanart.xmusic.connect.HostInfo
+import win.milmanart.xmusic.connect.sendRtcScoped
 import win.milmanart.xmusic.innertube.Prefs
 import win.milmanart.xmusic.offload.IceCand
 import win.milmanart.xmusic.offload.IceFilter
@@ -156,9 +157,19 @@ class DesktopFocusHostController(
     private val pendingIce = HashMap<String, MutableList<PendingIce>>()
     private val pendingFrom = HashMap<String, String>()
     private val pendingAnswerers = HashMap<String, RtcAnswerer>()
+    /** Exact offer identity per SID; stale offers only clean up their own pending entries. */
+    private val offerOwners = HashMap<String, Offer>()
     private var controllerGen = 0L
     private var boundConnect: BoundConnect? = null
     private var connectBindingGen = 0L
+
+    /** Test seams around the actual scoped RTC send admission boundary (never set in production). */
+    internal var beforeRtcSendAdmissionForTest: (suspend (t: String, sid: String) -> Unit)? = null
+    internal var afterRtcSendSettledForTest: ((t: String, sid: String, sent: Boolean) -> Unit)? = null
+    /** Test seam invoked after a Connect binding callback has fully settled (never set in production). */
+    internal var onBindingCallbackFinishedForTest: ((kind: String) -> Unit)? = null
+
+    private class Offer(val sid: String, val from: String)
 
     private data class PendingIce(val from: String, val candidate: String, val mid: String?, val index: Int)
 
@@ -410,10 +421,14 @@ class DesktopFocusHostController(
         ticket: ConnectClient.SyncSession?,
         bindingGen: Long,
     ) {
-        val applied = applyDisable(byUser = false, guard = {
-            enabled && isBindingValidLocked(client, ticket, bindingGen)
-        })
-        if (applied) announceRoleRelease(host)
+        try {
+            val applied = applyDisable(byUser = false, guard = {
+                enabled && isBindingValidLocked(client, ticket, bindingGen)
+            })
+            if (applied) announceRoleRelease(host)
+        } finally {
+            runCatching { onBindingCallbackFinishedForTest?.invoke("release") }
+        }
     }
 
     private fun announceRoleRelease(host: HostInfo?) {
@@ -490,6 +505,7 @@ class DesktopFocusHostController(
         controllerGen += 1
         pendingFrom.clear()
         pendingIce.clear()
+        offerOwners.clear()
         val pending = pendingAnswerers.values.toList()
         pendingAnswerers.clear()
         for (answerer in pending) runCatching { answerer.close() }
@@ -509,28 +525,39 @@ class DesktopFocusHostController(
     }
 
     private fun isOfferCurrentLocked(
-        sid: String,
-        from: String,
+        offer: Offer,
         myGen: Long,
         client: ConnectClient,
         ticket: ConnectClient.SyncSession?,
         bindingGen: Long?,
     ): Boolean {
+        val sid = offer.sid
         if (!enabled || closed || controllerGen != myGen) return false
-        if (pendingFrom[sid] != from) return false
+        if (offerOwners[sid] !== offer) return false
+        if (pendingFrom[sid] != offer.from) return false
         if (bindingGen != null && !isBindingValidLocked(client, ticket, bindingGen)) return false
         return true
     }
 
     private fun isAnswerAuthorizedLocked(
+        offer: Offer,
         myGen: Long,
         client: ConnectClient,
         ticket: ConnectClient.SyncSession?,
         bindingGen: Long?,
     ): Boolean {
         if (!enabled || closed || controllerGen != myGen) return false
+        if (offerOwners[offer.sid] !== offer) return false
         if (bindingGen != null && !isBindingValidLocked(client, ticket, bindingGen)) return false
-        return true
+        return ticket != null && client.isCurrent(ticket)
+    }
+
+    /** Removes pending state only while [offer] is still its exact owner. */
+    private fun removeOwnedOfferLocked(offer: Offer) {
+        if (offerOwners[offer.sid] !== offer) return
+        offerOwners.remove(offer.sid)
+        pendingFrom.remove(offer.sid)
+        pendingIce.remove(offer.sid)
     }
 
     internal suspend fun onRtcHost(msg: JsonObject, connect: ConnectClient? = connectProvider()) {
@@ -555,10 +582,14 @@ class DesktopFocusHostController(
         ticket: ConnectClient.SyncSession?,
         bindingGen: Long,
     ) {
-        if (!enabled || closed) return
-        val valid = synchronized(lock) { isBindingValidLocked(client, ticket, bindingGen) }
-        if (!valid) return
-        onRtcHostInternal(msg, client, ticket, bindingGen)
+        try {
+            if (!enabled || closed) return
+            val valid = synchronized(lock) { isBindingValidLocked(client, ticket, bindingGen) }
+            if (!valid) return
+            onRtcHostInternal(msg, client, ticket, bindingGen)
+        } finally {
+            runCatching { onBindingCallbackFinishedForTest?.invoke("rtc") }
+        }
     }
 
     private suspend fun onRtcHostInternal(
@@ -625,30 +656,31 @@ class DesktopFocusHostController(
     ) {
         if (connect == null) return
         var myGen = 0L
-        synchronized(lock) {
+        val offer = synchronized(lock) {
             if (!enabled || closed) return
             if (bindingGen != null && !isBindingValidLocked(connect, ticket, bindingGen)) return
             val existing = pendingFrom[sid]
             if (existing != null && existing != from) return
+            if (existing != null) detachLocked(sid)
             if (answerers.containsKey(sid)) detachLocked(sid)
             while (answerers.size + pendingFrom.size >= MAX_PEERS) {
                 val oldest = answerers.keys.firstOrNull() ?: break
                 detachLocked(oldest)
             }
             if (answerers.size + pendingFrom.size >= MAX_PEERS) return
-            myGen = ++controllerGen
-            pendingFrom[sid] = from
-            pendingIce[sid] = mutableListOf()
+            myGen = controllerGen
+            Offer(sid, from).also { created ->
+                offerOwners[sid] = created
+                pendingFrom[sid] = from
+                pendingIce[sid] = mutableListOf()
+            }
         }
         val answerer = answererFactory()
         if (answerer == null) {
             var stillCurrent = false
             synchronized(lock) {
-                if (isOfferCurrentLocked(sid, from, myGen, connect, ticket, bindingGen)) {
-                    pendingFrom.remove(sid)
-                    pendingIce.remove(sid)
-                    stillCurrent = true
-                }
+                stillCurrent = isOfferCurrentLocked(offer, myGen, connect, ticket, bindingGen)
+                removeOwnedOfferLocked(offer)
             }
             if (stillCurrent) {
                 rtcReady = false
@@ -658,7 +690,8 @@ class DesktopFocusHostController(
             return
         }
         val admitted = synchronized(lock) {
-            if (!isOfferCurrentLocked(sid, from, myGen, connect, ticket, bindingGen)) {
+            if (!isOfferCurrentLocked(offer, myGen, connect, ticket, bindingGen)) {
+                removeOwnedOfferLocked(offer)
                 false
             } else {
                 pendingAnswerers[sid] = answerer
@@ -672,11 +705,11 @@ class DesktopFocusHostController(
         val answer = try {
             answerer.accept(sdp)
         } catch (e: CancellationException) {
-            removePendingAnswerer(sid, from, myGen, answerer)
+            removePendingAnswerer(offer, answerer)
             answerer.close()
             throw e
         } catch (_: Throwable) {
-            removePendingAnswerer(sid, from, myGen, answerer)
+            removePendingAnswerer(offer, answerer)
             answerer.close()
             return
         }
@@ -684,13 +717,12 @@ class DesktopFocusHostController(
         var early: List<PendingIce> = emptyList()
         synchronized(lock) {
             if (pendingAnswerers[sid] === answerer) pendingAnswerers.remove(sid)
-            authorized = isOfferCurrentLocked(sid, from, myGen, connect, ticket, bindingGen)
+            authorized = isOfferCurrentLocked(offer, myGen, connect, ticket, bindingGen)
             if (authorized) {
                 pendingFrom.remove(sid)
                 early = pendingIce.remove(sid) ?: emptyList()
-            } else if (controllerGen == myGen && pendingFrom[sid] == from) {
-                pendingFrom.remove(sid)
-                pendingIce.remove(sid)
+            } else {
+                removeOwnedOfferLocked(offer)
             }
         }
         if (!authorized) {
@@ -699,21 +731,29 @@ class DesktopFocusHostController(
         }
         for (p in early) if (p.from == from) answerer.addRemoteIce(p.candidate, p.mid, p.index)
         val sendAllowed = synchronized(lock) {
-            isAnswerAuthorizedLocked(myGen, connect, ticket, bindingGen)
+            isAnswerAuthorizedLocked(offer, myGen, connect, ticket, bindingGen)
         }
         if (!sendAllowed) {
+            synchronized(lock) { removeOwnedOfferLocked(offer) }
             answerer.close()
             return
         }
-        val answered = runCatching {
-            connect.sendRtc("rtc.answer", from, sid, buildJsonObject { put("sdp", answer) })
-        }.isSuccess
+        val answered = sendScoped(
+            connect = connect,
+            ticket = ticket,
+            t = "rtc.answer",
+            to = from,
+            sid = sid,
+            extra = buildJsonObject { put("sdp", answer) },
+        )
         if (!answered) {
+            synchronized(lock) { removeOwnedOfferLocked(offer) }
             answerer.close()
             return
         }
         val registered = synchronized(lock) {
-            if (!isAnswerAuthorizedLocked(myGen, connect, ticket, bindingGen)) {
+            if (!isAnswerAuthorizedLocked(offer, myGen, connect, ticket, bindingGen)) {
+                removeOwnedOfferLocked(offer)
                 false
             } else {
                 val iceJob = scope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
@@ -735,6 +775,7 @@ class DesktopFocusHostController(
                     }
                 }
                 answerers[sid] = Peer(sid, from, answerer, iceJob, stateJob)
+                offerOwners.remove(sid)
                 core.attach(from, sid, AnswererHostLink(answerer))
                 iceJob.start()
                 stateJob.start()
@@ -748,14 +789,35 @@ class DesktopFocusHostController(
         log("answered offer")
     }
 
-    private fun removePendingAnswerer(sid: String, from: String, myGen: Long, answerer: RtcAnswerer) {
+    private fun removePendingAnswerer(offer: Offer, answerer: RtcAnswerer) {
         synchronized(lock) {
-            if (pendingAnswerers[sid] === answerer) pendingAnswerers.remove(sid)
-            if (controllerGen == myGen && pendingFrom[sid] == from) {
-                pendingFrom.remove(sid)
-                pendingIce.remove(sid)
-            }
+            if (pendingAnswerers[offer.sid] === answerer) pendingAnswerers.remove(offer.sid)
+            removeOwnedOfferLocked(offer)
         }
+    }
+
+    /**
+     * Sends RTC signalling through the originating session ticket's captured socket. A reconnect on the same
+     * client can happen after the controller's admission check; the scoped send rejects the stale ticket before
+     * touching the replacement socket.
+     */
+    private suspend fun sendScoped(
+        connect: ConnectClient,
+        ticket: ConnectClient.SyncSession?,
+        t: String,
+        to: String,
+        sid: String,
+        extra: JsonObject,
+    ): Boolean {
+        val session = ticket ?: return false
+        beforeRtcSendAdmissionForTest?.invoke(t, sid)
+        var sent = false
+        try {
+            sent = runCatching { connect.sendRtcScoped(session, t, to, sid, extra) }.isSuccess
+        } finally {
+            runCatching { afterRtcSendSettledForTest?.invoke(t, sid, sent) }
+        }
+        return sent
     }
 
     private suspend fun sendIce(
@@ -770,24 +832,28 @@ class DesktopFocusHostController(
         if (candidate != null && candidate.candidate.isNotBlank() && !IceFilter.isHostCandidate(candidate.candidate)) return
         val allowed = synchronized(lock) {
             enabled && !closed && answerers[sid]?.answerer === answerer &&
-                (bindingGen == null || isBindingValidLocked(connect, ticket, bindingGen))
+                when {
+                    bindingGen != null -> isBindingValidLocked(connect, ticket, bindingGen)
+                    else -> ticket != null && connect.isCurrent(ticket)
+                }
         }
         if (!allowed) return
-        runCatching {
-            connect.sendRtc(
-                "rtc.ice",
-                to,
-                sid,
-                buildJsonObject {
-                    put("candidate", candidate?.candidate ?: "")
-                    put("sdp_mid", candidate?.sdpMid ?: "0")
-                    put("sdp_mline_index", candidate?.sdpMLineIndex ?: 0)
-                },
-            )
-        }
+        sendScoped(
+            connect = connect,
+            ticket = ticket,
+            t = "rtc.ice",
+            to = to,
+            sid = sid,
+            extra = buildJsonObject {
+                put("candidate", candidate?.candidate ?: "")
+                put("sdp_mid", candidate?.sdpMid ?: "0")
+                put("sdp_mline_index", candidate?.sdpMLineIndex ?: 0)
+            },
+        )
     }
 
     private fun detachLocked(sid: String) {
+        offerOwners.remove(sid)
         pendingFrom.remove(sid)
         pendingIce.remove(sid)
         pendingAnswerers.remove(sid)?.let { answerer -> runCatching { answerer.close() } }

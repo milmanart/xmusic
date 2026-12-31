@@ -10,6 +10,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -668,6 +669,116 @@ class DesktopAccountRuntimeTest {
     }
 
     @Test
+    fun oidcTimeoutAfterLifetimeAcquisitionReleasesMutexAndNextLoginSucceeds() = runBlocking {
+        withLang("en") {
+            val dir = tempDir()
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val store = FakeSecretStore()
+            val yt = FakeYt()
+            val solver = DesktopJsSolver(denoPath = null)
+            try {
+                val calls = AtomicInteger()
+                val hookEntered = CompletableDeferred<Unit>()
+                val hookOnce = AtomicBoolean(true)
+                val runtime = DesktopAccountRuntime(
+                    yt = yt,
+                    youtubeSecrets = store,
+                    solver = solver,
+                    scope = scope,
+                    prefs = FilePrefs(dir.resolve("prefs.json")),
+                    connect = null,
+                    connectConfigured = true,
+                    googleConfig = GoogleOAuthConfig(
+                        webClientId = "web-client-123.apps.googleusercontent.com",
+                        desktopClientId = null,
+                        ports = listOf(freePort()),
+                    ),
+                    googleSignInRunner = { nonce, _ ->
+                        calls.incrementAndGet()
+                        Result.success("token-$nonce")
+                    },
+                )
+                runtime.oidcCleanupTimeoutMsForTest = 150L
+                runtime.afterOidcLifetimeLockedForTest = {
+                    if (hookOnce.compareAndSet(true, false)) {
+                        hookEntered.complete(Unit)
+                        awaitCancellation()
+                    }
+                }
+                val first = async { runtime.signInWithGoogle("challenge-timeout") }
+                withTimeout(3_000) { hookEntered.await() }
+                val firstResult = withTimeout(3_000) { first.await() }
+                assertTrue(firstResult.isFailure, "timeout after lifetime acquisition must fail")
+                assertEquals(0, calls.get(), "timed-out attempt must never start its OIDC job")
+                runtime.oidcCleanupTimeoutMsForTest = null
+                runtime.afterOidcLifetimeLockedForTest = null
+                val next = withTimeout(3_000) { runtime.signInWithGoogle("challenge-next") }
+                assertTrue(next.isSuccess, "lifetime mutex must be released after lost acquisition result: ${next.exceptionOrNull()}")
+                assertEquals("token-challenge-next", next.getOrNull())
+                assertEquals(1, calls.get())
+                runtime.stopAndJoin()
+            } finally {
+                solver.close()
+                yt.http.close()
+                scope.cancel()
+                delete(dir)
+            }
+        }
+    }
+
+    @Test
+    fun oidcCancellationAtLifetimeAcquisitionReleasesMutexAndNextLoginSucceeds() = runBlocking {
+        withLang("en") {
+            val dir = tempDir()
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val store = FakeSecretStore()
+            val yt = FakeYt()
+            val solver = DesktopJsSolver(denoPath = null)
+            try {
+                val calls = AtomicInteger()
+                val hookEntered = CompletableDeferred<Unit>()
+                val runtime = DesktopAccountRuntime(
+                    yt = yt,
+                    youtubeSecrets = store,
+                    solver = solver,
+                    scope = scope,
+                    prefs = FilePrefs(dir.resolve("prefs.json")),
+                    connect = null,
+                    connectConfigured = true,
+                    googleConfig = GoogleOAuthConfig(
+                        webClientId = "web-client-123.apps.googleusercontent.com",
+                        desktopClientId = null,
+                        ports = listOf(freePort()),
+                    ),
+                    googleSignInRunner = { nonce, _ ->
+                        calls.incrementAndGet()
+                        Result.success("token-$nonce")
+                    },
+                )
+                runtime.afterOidcLifetimeLockedForTest = {
+                    hookEntered.complete(Unit)
+                    awaitCancellation()
+                }
+                val attempt = async { runtime.signInWithGoogle("challenge-cancel") }
+                withTimeout(3_000) { hookEntered.await() }
+                attempt.cancelAndJoin()
+                assertEquals(0, calls.get(), "cancelled attempt must never start its OIDC job")
+                runtime.afterOidcLifetimeLockedForTest = null
+                val next = withTimeout(3_000) { runtime.signInWithGoogle("challenge-next") }
+                assertTrue(next.isSuccess, "lifetime mutex must be released after cancellation: ${next.exceptionOrNull()}")
+                assertEquals("token-challenge-next", next.getOrNull())
+                assertEquals(1, calls.get())
+                runtime.stopAndJoin()
+            } finally {
+                solver.close()
+                yt.http.close()
+                scope.cancel()
+                delete(dir)
+            }
+        }
+    }
+
+    @Test
     fun completedButUndeliveredOidcResultCannotWinAfterReplacement() = runBlocking {
         withLang("en") {
             val dir = tempDir()
@@ -1132,6 +1243,8 @@ class DesktopAccountRuntimeTest {
                     val stallRefresh = AtomicBoolean(false)
                     val showStalled = CountDownLatch(1)
                     val releaseShow = CountDownLatch(1)
+                    val releaseTimedOut = AtomicBoolean(false)
+                    val qrCompletions = Channel<Unit>(Channel.UNLIMITED)
                     var hostRef: DesktopYtSyncHost? = null
                     val runtime = DesktopAccountRuntime(
                         yt = yt,
@@ -1146,17 +1259,19 @@ class DesktopAccountRuntimeTest {
                             StallingShowHost(c, s, a) {
                                 if (stallRefresh.compareAndSet(true, false)) {
                                     showStalled.countDown()
-                                    releaseShow.await(5, TimeUnit.SECONDS)
+                                    if (!releaseShow.await(5, TimeUnit.SECONDS)) releaseTimedOut.set(true)
                                 }
                             }.also { hostRef = it }
                         },
                     )
+                    runtime.onQrOperationCompletedForTest = { qrCompletions.trySend(Unit) }
                     try {
                         runtime.restoreOnce()
                         assertTrue(awaitTrue { runtime.accountUi.value.signedIn && !runtime.accountUi.value.loading })
                         val host = assertNotNull(hostRef)
                         runtime.showQr()
-                        assertTrue(awaitTrue(5_000) { host.ui.value.uri != null }, "initial QR offer was not published")
+                        withTimeout(5_000) { qrCompletions.receive() }
+                        assertNotNull(host.ui.value.uri, "initial QR offer was not published")
                         val parsed = assertNotNull(parseYtSyncUri(assertNotNull(host.ui.value.uri)))
                         // Stall the single QR consumer inside a refresh's cookie read, then close the sheet.
                         stallRefresh.set(true)
@@ -1183,14 +1298,11 @@ class DesktopAccountRuntimeTest {
                         assertNull(refusal["nonce"]?.jsonPrimitive?.contentOrNull)
                         assertNull(refusal["ct"]?.jsonPrimitive?.contentOrNull)
                         releaseShow.countDown()
-                        // The stalled refresh must validate ownership at publication and never publish a new offer.
-                        delay(250)
+                        // Wait for the stalled refresh operation itself to settle at its publication decision.
+                        withTimeout(5_000) { qrCompletions.receive() }
+                        assertFalse(releaseTimedOut.get(), "refresh release latch timed out")
                         assertNull(host.ui.value.uri, "suspended refresh must not publish after cancellation")
                         assertNull(host.activeOfferKeyForTest())
-                        assertTrue(
-                            awaitTrue(5_000) { host.ui.value.uri == null && host.activeOfferKeyForTest() == null },
-                            "cancelled QR offer must remain ended after the consumer resumes: ${host.ui.value}",
-                        )
                     } finally {
                         releaseShow.countDown()
                         runtime.stopAndJoin()
