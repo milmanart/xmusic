@@ -374,6 +374,13 @@ class InnerTubeHealthAdWarmTest {
                 unexpected.isEmpty(),
                 "concurrent cookie replacement corrupted health/cache maps or failed streams: ${unexpected.map { it::class.simpleName to it.message }}",
             )
+            // Allow replacement activity to settle, then require a successful resolution rather than only
+            // permitting StreamAuthorizationRevoked failures.
+            yt.setCookie("SAPISID=settled; __Secure-3PAPISID=settled-psid")
+            val resolved = withTimeout(10_000) {
+                yt.stream("vidSettled01", Quality.AUTO, AudioTier.NORMAL)
+            }
+            assertEquals(251, resolved.itag, "stream resolution must succeed after cookie replacement settles")
         } finally {
             http.close()
         }

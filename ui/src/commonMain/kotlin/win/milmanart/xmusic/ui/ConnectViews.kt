@@ -126,9 +126,15 @@ fun ConnectSettingsCard(
 
     suspend fun runChallengeGoogleSignIn(afterSignIn: () -> Unit) {
         val picker = onGoogleSignIn ?: return
+        val client = connect
+        val authGeneration = client.authorizationGeneration()
+        if (!client.isAuthorizationCurrent(authGeneration)) {
+            onToast(tr("Вход отменён", "Sign-in cancelled"))
+            return
+        }
         busy = true
         try {
-            val ch = connect.requestAuthChallenge("sign_in").getOrElse { err ->
+            val ch = client.requestAuthChallenge("sign_in").getOrElse { err ->
                 Telemetry.log("google_sign_in", source = "CONNECT", label = "challenge_failed", payload = buildJsonObject {
                     put("stage", "challenge")
                     put("error", connectErrorTag(err))
@@ -136,9 +142,20 @@ fun ConnectSettingsCard(
                 onToast(connectErrorText(err, langRu))
                 return
             }
+            if (!client.isAuthorizationCurrent(authGeneration)) {
+                onToast(tr("Вход отменён", "Sign-in cancelled"))
+                return
+            }
             picker(ch).fold(
                 onSuccess = { idTok ->
-                    connect.signInGoogle(idTok, ch).fold(
+                    if (!client.isAuthorizationCurrent(authGeneration)) {
+                        Telemetry.log("google_sign_in", source = "CONNECT", label = "cancelled", payload = buildJsonObject {
+                            put("stage", "sign_in")
+                        })
+                        onToast(tr("Вход отменён", "Sign-in cancelled"))
+                        return
+                    }
+                    client.signInGoogle(idTok, ch, expectedAuthGeneration = authGeneration).fold(
                         onSuccess = {
                             Telemetry.log("google_sign_in", source = "CONNECT", label = "ok")
                             afterSignIn()

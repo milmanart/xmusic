@@ -6,6 +6,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -61,9 +62,19 @@ open class DesktopYtSyncHost(
     private var offerSessionIdentity: Any? = null
     private var offerTicket: ConnectClient.SyncSession? = null
     @Volatile private var stopped = false
+    private val deliveryJobs = mutableSetOf<Job>()
     internal var nowMs: () -> Long = { Platform.nowMs() }
     /** Deterministic test seam invoked before final `yt.sync.res` delivery. */
     internal var beforeFinalDeliveryForTest: (suspend () -> Unit)? = null
+    /** Deterministic test seam invoked once the final delivery job has fully settled (including cancellation). */
+    internal var onFinalDeliveryFinishedForTest: (() -> Unit)? = null
+
+    private fun drainDeliveryJobsLocked(): List<Job> {
+        if (deliveryJobs.isEmpty()) return emptyList()
+        val jobs = deliveryJobs.toList()
+        deliveryJobs.clear()
+        return jobs
+    }
 
     private val _ui = MutableStateFlow(YtSyncOfferUi())
     val ui: StateFlow<YtSyncOfferUi> = _ui.asStateFlow()
@@ -87,12 +98,15 @@ open class DesktopYtSyncHost(
 
     private fun fail(message: String) {
         val oldTicker: Job?
+        val staleJobs: List<Job>
         synchronized(lock) {
             oldTicker = ticker
             ticker = null
             failLocked(message)
+            staleJobs = drainDeliveryJobsLocked()
         }
         oldTicker?.cancel()
+        staleJobs.forEach { it.cancel() }
         publish()
     }
 
@@ -111,6 +125,7 @@ open class DesktopYtSyncHost(
         val ticket = connect.syncSession.value
         val identity = sessionIdentity()
         val oldTicker: Job?
+        val staleJobs: List<Job>
         val gen: Long
         synchronized(lock) {
             if (stopped) {
@@ -118,6 +133,7 @@ open class DesktopYtSyncHost(
                 return
             }
             oldTicker = ticker
+            staleJobs = drainDeliveryJobsLocked()
             offer?.key?.fill(0)
             offer = fresh
             expiresAtMs = nowMs() + TTL_MS
@@ -132,11 +148,13 @@ open class DesktopYtSyncHost(
             ticker = null
         }
         oldTicker?.cancel()
+        staleJobs.forEach { it.cancel() }
         publish()
         val newTicker = scope.launch {
             while (true) {
                 delay(1_000)
                 var stop = false
+                var jobsToCancel: List<Job> = emptyList()
                 synchronized(lock) {
                     if (offer !== fresh || offerGeneration != gen || stopped) {
                         stop = true
@@ -151,6 +169,7 @@ open class DesktopYtSyncHost(
                         expectedRecipient = null
                         failure = null
                         offerGeneration += 1
+                        jobsToCancel = drainDeliveryJobsLocked()
                         _ui.value = snapshotLocked()
                         stop = true
                     } else if (nowMs() >= expiresAtMs) {
@@ -163,12 +182,14 @@ open class DesktopYtSyncHost(
                         expectedRecipient = null
                         failure = null
                         offerGeneration += 1
+                        jobsToCancel = drainDeliveryJobsLocked()
                         _ui.value = snapshotLocked()
                         stop = true
                     } else {
                         _ui.value = snapshotLocked()
                     }
                 }
+                jobsToCancel.forEach { it.cancel() }
                 if (stop) break
             }
         }
@@ -185,6 +206,7 @@ open class DesktopYtSyncHost(
     /** Ends the offer; its key never outlives the code on screen. */
     fun cancel() {
         val oldTicker: Job?
+        val staleJobs: List<Job>
         synchronized(lock) {
             oldTicker = ticker
             ticker = null
@@ -196,14 +218,17 @@ open class DesktopYtSyncHost(
             failure = null
             expectedRecipient = null
             offerGeneration += 1
+            staleJobs = drainDeliveryJobsLocked()
         }
         oldTicker?.cancel()
+        staleJobs.forEach { it.cancel() }
         publish()
     }
 
     /** Shutdown: stops every timer and wipes any offer material without publishing late state. */
     internal fun stop() {
         val oldTicker: Job?
+        val staleJobs: List<Job>
         synchronized(lock) {
             stopped = true
             oldTicker = ticker
@@ -216,8 +241,10 @@ open class DesktopYtSyncHost(
             failure = null
             expectedRecipient = null
             offerGeneration += 1
+            staleJobs = drainDeliveryJobsLocked()
         }
         oldTicker?.cancel()
+        staleJobs.forEach { it.cancel() }
         synchronized(lock) { _ui.value = YtSyncOfferUi() }
     }
 
@@ -242,6 +269,7 @@ open class DesktopYtSyncHost(
         val token: YtSyncOffer
         val generation: Long
         val pinnedTicket: ConnectClient.SyncSession
+        val sendJob: Job
         synchronized(lock) {
             val held = offer
             val ticket = offerTicket
@@ -266,57 +294,61 @@ open class DesktopYtSyncHost(
             pinnedTicket = ticket!!
             sent = true
             expectedRecipient = from
+            // Launch and register under the revocation lock so cancel/expire/refresh cannot miss this job.
+            sendJob = scope.launch(Dispatchers.IO) {
+                try {
+                    val cookies = runCatching { cookiesProvider() }.getOrNull()
+                    if (!hasSession(cookies)) {
+                        scope.launch { connect.sendYtSyncRes(from, reqId, sid, error = "not_signed_in") }
+                        return@launch
+                    }
+                    val sealed = runCatching {
+                        sealYtSync(key, sid, deviceId, from, challenge, cookies!!)
+                    }.getOrElse {
+                        scope.launch { connect.sendYtSyncRes(from, reqId, sid, error = "expired") }
+                        return@launch
+                    }
+                    beforeFinalDeliveryForTest?.invoke()
+                    currentCoroutineContext().ensureActive()
+                    // Final admission is serialized with revocation under the host lock and never suspends on
+                    // outgoing backpressure: trySend either queues immediately or fails without a later retry.
+                    synchronized(lock) {
+                        val stillValid = liveReadyLocked(token, generation) && expectedRecipient == from &&
+                            !done && nowMs() < expiresAtMs
+                        if (stillValid) {
+                            connect.trySendYtSyncRes(
+                                from,
+                                reqId,
+                                sid,
+                                nonce = sealed.first,
+                                ct = sealed.second,
+                                expectedSession = pinnedTicket,
+                                authorize = {
+                                    synchronized(lock) {
+                                        liveReadyLocked(token, generation) && expectedRecipient == from &&
+                                            !done && nowMs() < expiresAtMs
+                                    }
+                                },
+                            )
+                        }
+                    }
+                } finally {
+                    key.fill(0)
+                }
+            }
+            deliveryJobs.add(sendJob)
         }
         publish()
-        // Reading protected storage and sealing run off the Connect callback thread.
-        val sendJob = scope.launch(Dispatchers.IO) {
-            try {
-                val cookies = runCatching { cookiesProvider() }.getOrNull()
-                if (!hasSession(cookies)) {
-                    scope.launch { connect.sendYtSyncRes(from, reqId, sid, error = "not_signed_in") }
-                    return@launch
-                }
-                val sealed = runCatching {
-                    sealYtSync(key, sid, deviceId, from, challenge, cookies!!)
-                }.getOrElse {
-                    scope.launch { connect.sendYtSyncRes(from, reqId, sid, error = "expired") }
-                    return@launch
-                }
-                // A cancel/refresh, logout, 401, expiry or connect change while sealing retires the old operation.
-                val stillValid = synchronized(lock) {
-                    liveReadyLocked(token, generation) && expectedRecipient == from && !done && nowMs() < expiresAtMs
-                }
-                if (stillValid) {
-                    scope.launch {
-                        beforeFinalDeliveryForTest?.invoke()
-                        // Pin delivery to the original live ticket and revalidate through cancel/expiry/reconnect
-                        // immediately before writing; never fall back to a replacement socket.
-                        connect.sendYtSyncRes(
-                            from,
-                            reqId,
-                            sid,
-                            nonce = sealed.first,
-                            ct = sealed.second,
-                            expectedSession = pinnedTicket,
-                            authorize = {
-                                synchronized(lock) {
-                                    liveReadyLocked(token, generation) &&
-                                        expectedRecipient == from && !done && nowMs() < expiresAtMs
-                                }
-                            },
-                        )
-                    }
-                }
-            } finally {
-                key.fill(0)
-            }
+        sendJob.invokeOnCompletion {
+            synchronized(lock) { deliveryJobs.remove(sendJob) }
+            key.fill(0)
+            onFinalDeliveryFinishedForTest?.invoke()
         }
-        // Also wipe if the scope is cancelled before the coroutine body ever starts.
-        sendJob.invokeOnCompletion { key.fill(0) }
     }
 
     private fun onAck(from: String, sid: String, ok: Boolean, error: String) {
         var oldTicker: Job? = null
+        var staleJobs: List<Job> = emptyList()
         synchronized(lock) {
             val held = offer ?: return
             if (done || !sent) return
@@ -334,11 +366,13 @@ open class DesktopYtSyncHost(
                 offerGeneration += 1
                 oldTicker = ticker
                 ticker = null
+                staleJobs = drainDeliveryJobsLocked()
             } else {
                 failure = normalizeAckError(error)
             }
         }
         oldTicker?.cancel()
+        staleJobs.forEach { it.cancel() }
         publish()
     }
 

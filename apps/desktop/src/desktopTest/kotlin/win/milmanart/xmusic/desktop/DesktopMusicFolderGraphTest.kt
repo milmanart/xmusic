@@ -1446,7 +1446,7 @@ class DesktopMusicFolderGraphTest {
             if (decryptEntered.count == 0L) {
                 assertTrue(awaitTrue(2_000L) { decryptReleased.get() }, "decrypt gate must be released by countDown")
             }
-            runBlocking { runCatching { graph.downloads.awaitIdle() } }
+            runBlocking { runCatching { withTimeout(5_000L) { graph.downloads.awaitIdle() } } }
             runBlocking { runCatching { graph.shutdown() } }
             deleteRecursively(profile)
             deleteRecursively(root)

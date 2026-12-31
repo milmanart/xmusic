@@ -26,6 +26,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import win.milmanart.xmusic.connect.ConnectClient
 import win.milmanart.xmusic.connect.GoogleIdTokenVerifier
 import win.milmanart.xmusic.crashLogger
 import win.milmanart.xmusic.tr
@@ -63,6 +64,7 @@ class YouTubeLoginActivity : ComponentActivity() {
     }
     private var webView: WebView? = null
     private var authJob: Job? = null
+    @Volatile private var oauthClient: ConnectClient? = null
     @Volatile private var oauthAuthGeneration: Long? = null
     private var titleView: TextView? = null
     private var ytSaved = false
@@ -206,15 +208,18 @@ class YouTubeLoginActivity : ComponentActivity() {
                 return
             }
             oauthPhase = true
-            // Capture the sign-out generation before requesting the challenge and pin it through OIDC commit.
-            val authGeneration = app.connect.authorizationGeneration()
+            // Capture the immutable client and sign-out generation before requesting the challenge; both must stay
+            // current through browser completion and the terminal auth commit (a recreated client is a mismatch).
+            val authClient = app.connect
+            val authGeneration = authClient.authorizationGeneration()
+            oauthClient = authClient
             oauthAuthGeneration = authGeneration
             authJob?.cancel()
             authJob = lifecycleScope.launch(Dispatchers.IO + crashLogger("yt-challenge")) {
-                val ch = app.connect.requestAuthChallenge("sign_in").getOrNull()?.ifBlank { null }
+                val ch = authClient.requestAuthChallenge("sign_in").getOrNull()?.ifBlank { null }
                 ensureActive()
                 if (isFinishing || isDestroyed || done) return@launch
-                if (app.connect.authorizationGeneration() != authGeneration) {
+                if (!authClient.isAuthorizationCurrent(authGeneration)) {
                     xlog("connect: unified oauth skipped (signed_out)")
                     withContext(Dispatchers.Main) { if (!isFinishing && !isDestroyed) finish() }
                     return@launch
@@ -276,8 +281,14 @@ class YouTubeLoginActivity : ComponentActivity() {
             // Strict RS256/JWKS + claim verification runs off the UI thread and fails closed before Connect.
             done = true
             val expectedNonce = oauthNonce
-            val app = application as XMusicApp
-            val expectedGeneration = oauthAuthGeneration ?: app.connect.authorizationGeneration()
+            val authClient = oauthClient
+            val expectedGeneration = oauthAuthGeneration
+            if (authClient == null || expectedGeneration == null) {
+                done = true
+                xlog("connect: unified oauth skipped (stale_client)")
+                finish()
+                return
+            }
             authJob?.cancel()
             authJob = lifecycleScope.launch(Dispatchers.IO + crashLogger("yt-login")) {
                 val verified = try {
@@ -294,13 +305,13 @@ class YouTubeLoginActivity : ComponentActivity() {
                     withContext(Dispatchers.Main) { if (!isFinishing && !isDestroyed) finish() }
                     return@launch
                 }
-                if (app.connect.authorizationGeneration() != expectedGeneration) {
+                if (!authClient.isAuthorizationCurrent(expectedGeneration)) {
                     xlog("connect: unified oauth skipped (signed_out)")
                     withContext(Dispatchers.Main) { if (!isFinishing && !isDestroyed) finish() }
                     return@launch
                 }
                 val r = try {
-                    app.connect.signInGoogle(idTok, expectedNonce, expectedAuthGeneration = expectedGeneration)
+                    authClient.signInGoogle(idTok, expectedNonce, expectedAuthGeneration = expectedGeneration)
                 } catch (ce: CancellationException) {
                     throw ce
                 } catch (t: Throwable) {
@@ -334,6 +345,7 @@ class YouTubeLoginActivity : ComponentActivity() {
         done = true
         authJob?.cancel()
         authJob = null
+        oauthClient = null
         oauthAuthGeneration = null
         webView?.let { wv ->
             runCatching { wv.clearCache(true) }
