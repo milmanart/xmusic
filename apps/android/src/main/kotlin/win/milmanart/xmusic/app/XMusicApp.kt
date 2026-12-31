@@ -5,6 +5,7 @@ import win.milmanart.xmusic.xlog
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.Json
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.Dispatchers
@@ -52,15 +53,18 @@ import win.milmanart.xmusic.crashLogger
 import win.milmanart.xmusic.innertube.InnerTube
 import win.milmanart.xmusic.innertube.Prefs
 import win.milmanart.xmusic.offload.OffloadClient
+import win.milmanart.xmusic.personalization.AccountPreferenceState
 import win.milmanart.xmusic.personalization.AnalyticsEvent
 import win.milmanart.xmusic.personalization.CandidateGenerator
 import win.milmanart.xmusic.personalization.CandidateKind
 import win.milmanart.xmusic.personalization.ChoiceTracker
+import win.milmanart.xmusic.personalization.DevicePreferenceBucket
 import win.milmanart.xmusic.personalization.HomeSessionCoordinator
 import win.milmanart.xmusic.personalization.RecommendationCandidate
 import win.milmanart.xmusic.personalization.Telemetry
 import win.milmanart.xmusic.personalization.telemetryJson
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import win.milmanart.xmusic.ml.AndroidFocusBridge
@@ -187,6 +191,265 @@ class SharedPrefs(c: Context) : Prefs {
     }
 }
 
+internal const val ANALYTICS_UPLOAD_CURSOR_KEY = "telemetry.upload.cursor"
+
+/**
+ * Exact authenticated session captured when a preference/analytics operation is accepted. Every RPC on this
+ * channel targets that ticket's client/socket; [isCurrent] drives ownership checks before durable mutations.
+ */
+internal interface PrefsSyncSession {
+    val accountId: String
+    val deviceId: String
+    val isReady: Boolean
+    fun isCurrent(): Boolean
+    suspend fun getPrefs(): JsonObject
+    suspend fun putPrefs(bucket: JsonObject): JsonObject
+    suspend fun clearPrefs(eraseEpoch: Long): JsonObject
+    suspend fun uploadAnalytics(events: List<JsonObject>): Int
+    suspend fun clearAnalytics()
+}
+
+/** Session-owned durable operations used by [PrefsSyncCoordinator] (implemented by SqlitePersonalizationStore). */
+interface PrefsSyncStore {
+    fun historyEnabled(): Boolean
+    fun dataGeneration(): Long
+    fun eventsAfter(ts: Long, eventId: String, limit: Int): List<AnalyticsEvent>
+    fun pendingClearEpoch(): Long
+    fun prefsEraseEpoch(): Long
+    fun setAccountIdForSession(accountId: String, guard: () -> Boolean): Boolean
+    fun confirmPrefsClearForSession(
+        accountId: String,
+        serverEpoch: Long,
+        serverRev: Long,
+        guard: () -> Boolean,
+    ): Boolean
+    fun buildLocalPreferenceBucketForSession(
+        nowUtcMs: Long,
+        deviceId: String,
+        accountId: String,
+        guard: () -> Boolean,
+    ): DevicePreferenceBucket?
+    fun applyRemotePreferenceStateForSession(state: AccountPreferenceState, accountId: String, guard: () -> Boolean): Boolean
+}
+
+/**
+ * Session-scoped preference sync, push, analytics upload and owner erase. Operations capture one exact session and
+ * revalidate ownership before every RPC and durable mutation; the store revalidates again inside SQLite transactions
+ * before commit so an A -> B replacement can never direct an A-originated call or metadata change at B.
+ */
+internal class PrefsSyncCoordinator(
+    private val store: PrefsSyncStore,
+    private val prefs: Prefs,
+    private val nowMs: () -> Long = { Platform.nowMs() },
+    private val onMetricsChanged: () -> Unit = {},
+    private val log: (String) -> Unit = {},
+) {
+    private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true; explicitNulls = false }
+
+    private fun decodeRemotePrefs(msg: JsonObject): AccountPreferenceState? = runCatching {
+        json.decodeFromJsonElement(AccountPreferenceState.serializer(), msg)
+    }.getOrNull()
+
+    private fun parseClearReply(res: JsonObject, fallbackEpoch: Long): Pair<Long, Long> {
+        val epoch = res["erase_epoch"]?.let { (it as? JsonPrimitive)?.content?.toLongOrNull() } ?: fallbackEpoch
+        val rev = res["state_rev"]?.let { (it as? JsonPrimitive)?.content?.toLongOrNull() } ?: 0L
+        return epoch to rev
+    }
+
+    private fun applyRemoteForSession(
+        session: PrefsSyncSession,
+        msg: JsonObject,
+        guard: () -> Boolean,
+    ): Boolean {
+        if (!guard()) return false
+        val state = decodeRemotePrefs(msg) ?: return false
+        val wiped = store.applyRemotePreferenceStateForSession(state, session.accountId, guard)
+        if (wiped) onMetricsChanged()
+        return wiped
+    }
+
+    private suspend fun clearPendingIfNeeded(
+        session: PrefsSyncSession,
+        pending: Long,
+        guard: () -> Boolean,
+    ): Boolean {
+        if (pending <= 0L) return false
+        if (!guard()) return true
+        val clr = try {
+            session.clearPrefs(pending)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            null
+        }
+        if (clr != null && guard()) {
+            val (sEpoch, sRev) = parseClearReply(clr, pending)
+            store.confirmPrefsClearForSession(session.accountId, sEpoch, sRev, guard)
+        }
+        return true
+    }
+
+    suspend fun syncPrefsOnce(session: PrefsSyncSession) {
+        if (!session.isCurrent() || !session.isReady || !store.historyEnabled()) return
+        val guard = { session.isCurrent() && session.isReady }
+        if (!guard()) return
+        if (store.setAccountIdForSession(session.accountId, guard)) {
+            onMetricsChanged()
+        }
+        if (!guard()) return
+        if (clearPendingIfNeeded(session, store.pendingClearEpoch(), guard)) return
+        if (!guard()) return
+        val did = session.deviceId
+        if (did.isBlank()) return
+        if (!guard()) return
+        val remote = try {
+            session.getPrefs()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            null
+        }
+        if (!guard()) return
+        if (remote != null) applyRemoteForSession(session, remote, guard)
+        if (!guard()) return
+        val bucket = store.buildLocalPreferenceBucketForSession(nowMs(), did, session.accountId, guard) ?: return
+        if (bucket.global.isNotEmpty() || bucket.impressions.isNotEmpty()) {
+            val remoteDevices = remote?.get("devices") as? JsonObject
+            val remoteSeq = (remoteDevices?.get(did) as? JsonObject)
+                ?.get("seq")?.let { (it as? JsonPrimitive)?.content?.toLongOrNull() } ?: -1L
+            if (bucket.seq > remoteSeq) {
+                if (!guard()) return
+                val obj = json.encodeToJsonElement(DevicePreferenceBucket.serializer(), bucket).jsonObject
+                val res = try {
+                    session.putPrefs(obj)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Throwable) {
+                    null
+                }
+                if (res != null && res["t"]?.let { (it as? JsonPrimitive)?.content } == "prefs.state" && guard()) {
+                    applyRemoteForSession(session, res, guard)
+                }
+            }
+        }
+    }
+
+    suspend fun pushPrefsNow(session: PrefsSyncSession) {
+        if (!session.isCurrent() || !session.isReady || !store.historyEnabled()) return
+        val guard = { session.isCurrent() && session.isReady }
+        if (!guard()) return
+        if (store.setAccountIdForSession(session.accountId, guard)) {
+            onMetricsChanged()
+        }
+        if (!guard()) return
+        if (clearPendingIfNeeded(session, store.pendingClearEpoch(), guard)) return
+        if (!guard()) return
+        val did = session.deviceId
+        if (did.isBlank()) return
+        if (!guard()) return
+        val bucket = store.buildLocalPreferenceBucketForSession(nowMs(), did, session.accountId, guard) ?: return
+        if (bucket.global.isNotEmpty() || bucket.impressions.isNotEmpty()) {
+            if (!guard()) return
+            val obj = json.encodeToJsonElement(DevicePreferenceBucket.serializer(), bucket).jsonObject
+            val res = try {
+                session.putPrefs(obj)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                null
+            }
+            if (res != null && res["t"]?.let { (it as? JsonPrimitive)?.content } == "prefs.state" && guard()) {
+                applyRemoteForSession(session, res, guard)
+            }
+        }
+    }
+
+    suspend fun clearServerAnalytics(session: PrefsSyncSession, epoch: Long) {
+        if (!session.isCurrent() || !session.isReady) return
+        val guard = { session.isCurrent() && session.isReady }
+        if (!guard()) return
+        try {
+            session.clearAnalytics()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            log("analytics clear failed (${e::class.simpleName})")
+        }
+        if (!guard()) return
+        val res = try {
+            session.clearPrefs(epoch)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            log("prefs clear failed (${e::class.simpleName})")
+            null
+        }
+        if (res != null && guard()) {
+            val (sEpoch, sRev) = parseClearReply(res, epoch)
+            store.confirmPrefsClearForSession(session.accountId, sEpoch, sRev, guard)
+        }
+    }
+
+    suspend fun uploadAnalyticsOnce(session: PrefsSyncSession, flushTelemetry: (Long) -> Unit) {
+        if (!session.isCurrent() || !session.isReady) return
+        if (!store.historyEnabled()) return
+        flushTelemetry(2_000L)
+        val guard = { session.isCurrent() && session.isReady }
+        if (!guard() || !store.historyEnabled()) return
+        val generation = store.dataGeneration()
+        val accountId = session.accountId
+        val cursor = prefs.get(ANALYTICS_UPLOAD_CURSOR_KEY)
+        val sep = cursor?.indexOf('|') ?: -1
+        val cursorTs = if (sep > 0) cursor!!.substring(0, sep).toLongOrNull() ?: Long.MIN_VALUE else Long.MIN_VALUE
+        val cursorId = if (sep > 0) cursor!!.substring(sep + 1) else ""
+        val pending = store.eventsAfter(cursorTs, cursorId, limit = 960)
+        if (pending.isEmpty()) return
+        var index = 0
+        var batches = 0
+        var lastUploaded = 0
+        fun sameHistory(): Boolean = guard() && session.accountId == accountId &&
+            store.historyEnabled() && store.dataGeneration() == generation
+
+        while (index < pending.size && batches < 16 && sameHistory()) {
+            val batch = ArrayList<AnalyticsEvent>(60)
+            val jsonBatch = ArrayList<JsonObject>(60)
+            var bytes = 0
+            while (index < pending.size && batch.size < 60) {
+                val event = pending[index]
+                val obj = telemetryJson.encodeToJsonElement(AnalyticsEvent.serializer(), event).jsonObject
+                val size = obj.toString().encodeToByteArray().size + 1
+                if (size > 150_000) {
+                    index++
+                    continue
+                }
+                if (batch.isNotEmpty() && bytes + size > 150_000) break
+                batch.add(event)
+                jsonBatch.add(obj)
+                bytes += size
+                index++
+            }
+            if (batch.isEmpty()) break
+            if (!sameHistory()) break
+            val accepted = try {
+                session.uploadAnalytics(jsonBatch)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                if (!sameHistory()) break
+                throw e
+            }
+            if (!sameHistory() || accepted !in 1..batch.size) break
+            val last = batch[accepted - 1]
+            if (!sameHistory()) break
+            prefs.put(ANALYTICS_UPLOAD_CURSOR_KEY, "${last.createdUtcMs}|${last.eventId}")
+            lastUploaded = accepted
+            batches++
+            if (accepted < batch.size) break
+        }
+        if (batches > 0) log("analytics: uploaded $batches batch(es), last=$lastUploaded events")
+    }
+}
+
 class XMusicApp : Application() {
     // Single background writer: UI/playback never wait on SQLite, and the unbounded FIFO keeps every event.
     private val telemetryExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
@@ -225,6 +488,8 @@ class XMusicApp : Application() {
 
     /** Serializes persisted YouTube login publication with generation-checked 401 clearing. */
     private val ytSessionGate by lazy {
+        // Force startup restore/recovery before the gate snapshots the immutable committed cookie.
+        yt
         YtSessionPublicationGate(
             catalogGeneration = { yt.catalogGeneration },
             currentEpoch = { ytSessionEpoch },
@@ -469,6 +734,15 @@ class XMusicApp : Application() {
 
     // Local-only personalization store, model registry, context probe, choice tracker & Home session coordinator.
     val personalizationStore: SqlitePersonalizationStore by lazy { SqlitePersonalizationStore(this) }
+    private val prefsSync by lazy {
+        PrefsSyncCoordinator(
+            store = personalizationStore,
+            prefs = prefs,
+            nowMs = { Platform.nowMs() },
+            onMetricsChanged = { homeSession.refreshMetrics() },
+            log = { xlog(it) },
+        )
+    }
     val modelRegistry: FileModelRegistry by lazy { FileModelRegistry(filesDir) }
     val contextProbe: AndroidContextProbe by lazy { AndroidContextProbe(this) }
     val choiceTracker: ChoiceTracker by lazy {
@@ -714,69 +988,19 @@ class XMusicApp : Application() {
     }
 
     private suspend fun uploadAnalyticsOnce() {
-        val c = connect
-        if (!c.ui.value.ready || !personalizationStore.historyEnabled()) return
-        flushTelemetry(2_000L)
-        val generation = personalizationStore.dataGeneration()
-        val accountId = c.ui.value.accountId
-        val cursor = prefs.get(PREF_ANALYTICS_CURSOR)
-        val sep = cursor?.indexOf('|') ?: -1
-        val cursorTs = if (sep > 0) cursor!!.substring(0, sep).toLongOrNull() ?: Long.MIN_VALUE else Long.MIN_VALUE
-        val cursorId = if (sep > 0) cursor!!.substring(sep + 1) else ""
-        val pending = personalizationStore.eventsAfter(cursorTs, cursorId, limit = 960)
-        if (pending.isEmpty()) return
-        var index = 0
-        var batches = 0
-        var lastUploaded = 0
-        fun sameHistory(): Boolean = c.ui.value.ready && c.ui.value.accountId == accountId &&
-            personalizationStore.historyEnabled() && personalizationStore.dataGeneration() == generation
-
-        while (index < pending.size && batches < 16 && sameHistory()) {
-            val batch = ArrayList<AnalyticsEvent>(60)
-            val json = ArrayList<JsonObject>(60)
-            var bytes = 0
-            while (index < pending.size && batch.size < 60) {
-                val event = pending[index]
-                val obj = telemetryJson.encodeToJsonElement(AnalyticsEvent.serializer(), event).jsonObject
-                val size = obj.toString().encodeToByteArray().size + 1
-                if (size > 150_000) {
-                    index++
-                    continue
-                }
-                if (batch.isNotEmpty() && bytes + size > 150_000) break
-                batch.add(event)
-                json.add(obj)
-                bytes += size
-                index++
-            }
-            if (batch.isEmpty()) break
-            val accepted = c.uploadAnalytics(json)
-            if (!sameHistory() || accepted !in 1..batch.size) break
-            val last = batch[accepted - 1]
-            prefs.put(PREF_ANALYTICS_CURSOR, "${last.createdUtcMs}|${last.eventId}")
-            lastUploaded = accepted
-            batches++
-            if (accepted < batch.size) break
-        }
-        if (batches > 0) xlog("analytics: uploaded $batches batch(es), last=$lastUploaded events")
+        val session = currentPrefsSession() ?: return
+        prefsSync.uploadAnalyticsOnce(session) { timeoutMs -> flushTelemetry(timeoutMs) }
     }
 
     /** Owner erase: forget the upload cursor and delete this device's uploaded analytics on the broker. */
     fun clearServerAnalytics() {
-        prefs.put(PREF_ANALYTICS_CURSOR, null)
+        val session = currentPrefsSession()
         val epoch = personalizationStore.pendingClearEpoch().takeIf { it > 0L } ?: personalizationStore.prefsEraseEpoch()
+        prefs.put(PREF_ANALYTICS_CURSOR, null)
+        if (session == null) return
         analyticsUploadScope.launch {
-            if (!connect.ui.value.ready) return@launch
-            runCatching { connect.clearAnalytics() }
+            runCatching { prefsSync.clearServerAnalytics(session, epoch) }
                 .onFailure { xlog("analytics clear failed (${it::class.simpleName})") }
-            runCatching {
-                val res = connect.clearPrefs(epoch)
-                if (res != null) {
-                    val sEpoch = res["erase_epoch"]?.let { (it as? kotlinx.serialization.json.JsonPrimitive)?.content?.toLongOrNull() } ?: epoch
-                    val sRev = res["state_rev"]?.let { (it as? kotlinx.serialization.json.JsonPrimitive)?.content?.toLongOrNull() } ?: 0L
-                    personalizationStore.confirmPrefsClear(sEpoch, sRev)
-                }
-            }.onFailure { xlog("prefs clear failed (${it::class.simpleName})") }
         }
     }
 
@@ -817,101 +1041,16 @@ class XMusicApp : Application() {
     }
 
     fun pushPrefsNow() {
+        val session = currentPrefsSession() ?: return
         analyticsUploadScope.launch {
-            runCatching {
-                val c = connect
-                if (connectBinding?.client !== c) return@launch
-                if (!c.ui.value.ready || !personalizationStore.historyEnabled()) return@launch
-                val accountId = c.ui.value.accountId
-                if (personalizationStore.setAccountId(accountId)) {
-                    homeSession.refreshMetrics()
-                }
-                val pending = personalizationStore.pendingClearEpoch()
-                if (pending > 0L) {
-                    val clr = c.clearPrefs(pending)
-                    if (clr != null && accountId != null && connectBinding?.client === c && c.ui.value.accountId == accountId) {
-                        val sEpoch = clr["erase_epoch"]?.let { (it as? kotlinx.serialization.json.JsonPrimitive)?.content?.toLongOrNull() } ?: pending
-                        val sRev = clr["state_rev"]?.let { (it as? kotlinx.serialization.json.JsonPrimitive)?.content?.toLongOrNull() } ?: 0L
-                        personalizationStore.confirmPrefsClear(sEpoch, sRev)
-                    }
-                    return@launch
-                }
-                val did = c.ui.value.deviceId ?: return@launch
-                val bucket = personalizationStore.buildLocalPreferenceBucket(Platform.nowMs(), did)
-                if (bucket.global.isNotEmpty() || bucket.impressions.isNotEmpty()) {
-                    val obj = candidateJson.encodeToJsonElement(
-                        win.milmanart.xmusic.personalization.DevicePreferenceBucket.serializer(),
-                        bucket,
-                    ).jsonObject
-                    val res = c.putPrefs(obj)
-                    if (res != null && res["t"]?.let { (it as? kotlinx.serialization.json.JsonPrimitive)?.content } == "prefs.state") {
-                        val state = decodeRemotePrefs(res)
-                        if (state != null && accountId != null && connectBinding?.client === c && c.ui.value.accountId == accountId) {
-                            if (personalizationStore.applyRemotePreferenceStateForSession(state, accountId) {
-                                    connectBinding?.client === c && c.ui.value.ready && c.ui.value.accountId == accountId
-                                }
-                            ) homeSession.refreshMetrics()
-                        }
-                    }
-                }
-            }.onFailure { xlog("prefs push failed (${it::class.simpleName})") }
+            runCatching { prefsSync.pushPrefsNow(session) }
+                .onFailure { xlog("prefs push failed (${it::class.simpleName})") }
         }
     }
 
     private suspend fun syncPrefsOnce() {
-        val c = connect
-        if (connectBinding?.client !== c) return
-        if (!c.ui.value.ready || !personalizationStore.historyEnabled()) return
-        val initialAccountId = c.ui.value.accountId
-        if (personalizationStore.setAccountId(initialAccountId)) {
-            homeSession.refreshMetrics()
-        }
-        val pending = personalizationStore.pendingClearEpoch()
-        if (pending > 0L) {
-            val clr = c.clearPrefs(pending)
-            if (clr != null && initialAccountId != null && connectBinding?.client === c &&
-                c.ui.value.accountId == initialAccountId
-            ) {
-                val sEpoch = clr["erase_epoch"]?.let { (it as? kotlinx.serialization.json.JsonPrimitive)?.content?.toLongOrNull() } ?: pending
-                val sRev = clr["state_rev"]?.let { (it as? kotlinx.serialization.json.JsonPrimitive)?.content?.toLongOrNull() } ?: 0L
-                personalizationStore.confirmPrefsClear(sEpoch, sRev)
-            }
-            return
-        }
-        val did = c.ui.value.deviceId ?: return
-        val accountId = c.ui.value.accountId
-        val remote = c.getPrefs()
-        if (remote != null && accountId != null && connectBinding?.client === c && c.ui.value.accountId == accountId) {
-            val state = decodeRemotePrefs(remote)
-            if (state != null && personalizationStore.applyRemotePreferenceStateForSession(state, accountId) {
-                    connectBinding?.client === c && c.ui.value.ready && c.ui.value.accountId == accountId
-                }
-            ) {
-                homeSession.refreshMetrics()
-            }
-        }
-        val bucket = personalizationStore.buildLocalPreferenceBucket(Platform.nowMs(), did)
-        if (bucket.global.isNotEmpty() || bucket.impressions.isNotEmpty()) {
-            val remoteDevices = remote?.get("devices") as? JsonObject
-            val remoteSeq = (remoteDevices?.get(did) as? JsonObject)
-                ?.get("seq")?.let { (it as? kotlinx.serialization.json.JsonPrimitive)?.content?.toLongOrNull() } ?: -1L
-            if (bucket.seq > remoteSeq) {
-                val obj = candidateJson.encodeToJsonElement(
-                    win.milmanart.xmusic.personalization.DevicePreferenceBucket.serializer(),
-                    bucket,
-                ).jsonObject
-                val res = c.putPrefs(obj)
-                if (res != null && res["t"]?.let { (it as? kotlinx.serialization.json.JsonPrimitive)?.content } == "prefs.state") {
-                    val state = decodeRemotePrefs(res)
-                    if (state != null && accountId != null && connectBinding?.client === c && c.ui.value.accountId == accountId) {
-                        if (personalizationStore.applyRemotePreferenceStateForSession(state, accountId) {
-                                connectBinding?.client === c && c.ui.value.ready && c.ui.value.accountId == accountId
-                            }
-                        ) homeSession.refreshMetrics()
-                    }
-                }
-            }
-        }
+        val session = currentPrefsSession() ?: return
+        prefsSync.syncPrefsOnce(session)
     }
 
     /** Item 43: the queue survives a kill/swipe; only the device that owns playback writes it. */
@@ -1020,6 +1159,38 @@ class XMusicApp : Application() {
     private val connectBindingLock = Any()
     @Volatile private var connectBinding: ConnectBinding? = null
     private val connectClientsFlow = MutableStateFlow<ConnectClient?>(null)
+
+    private inner class ConnectPrefsSession(
+        private val binding: ConnectBinding,
+        private val client: ConnectClient,
+        private val ticket: ConnectClient.SyncSession,
+    ) : PrefsSyncSession {
+        override val accountId: String = ticket.accountId
+        override val deviceId: String = ticket.deviceId
+        override val isReady: Boolean get() = client.ui.value.ready
+        override fun isCurrent(): Boolean =
+            connectBinding === binding &&
+                client.syncSession.value === ticket &&
+                client.isCurrent(ticket)
+
+        override suspend fun getPrefs(): JsonObject = client.getPrefs(ticket)
+        override suspend fun putPrefs(bucket: JsonObject): JsonObject = client.putPrefs(ticket, bucket)
+        override suspend fun clearPrefs(eraseEpoch: Long): JsonObject = client.clearPrefs(ticket, eraseEpoch)
+        override suspend fun uploadAnalytics(events: List<JsonObject>): Int = client.uploadAnalytics(ticket, events)
+        override suspend fun clearAnalytics() = client.clearAnalytics(ticket)
+    }
+
+    /** Captures the exact live client/ticket at operation acceptance; null when unlinked, unready or stale. */
+    private fun currentPrefsSession(): PrefsSyncSession? {
+        val c = connect
+        val binding = connectBinding ?: return null
+        if (binding.client !== c) return null
+        if (!c.ui.value.ready) return null
+        val ticket = c.syncSession.value ?: return null
+        if (ticket.accountId.isBlank() || ticket.deviceId.isBlank()) return null
+        if (!c.isCurrent(ticket)) return null
+        return ConnectPrefsSession(binding, c, ticket)
+    }
 
     /**
      * The Connect link (docs/ARCHITECTURE.md §6): URL, credential store and pending sign-out marker are bound to one
@@ -1138,7 +1309,7 @@ class XMusicApp : Application() {
         const val PREF_CANDIDATES = "personalization.candidates"
         const val PREF_NAME = "connect.name"
         private const val PREF_DEBUG_COOKIE_PROBE_SKIP_SWEEPS = "debug.cookie_probe.skip_sweeps"
-        private const val PREF_ANALYTICS_CURSOR = "telemetry.upload.cursor"
+        private const val PREF_ANALYTICS_CURSOR = ANALYTICS_UPLOAD_CURSOR_KEY
         const val DEFAULT_URL = "wss://xmusic.milmanart.win/v1/ws"
         private const val AUTO_SAVE_TICK_MS = 30_000L
         private const val RESUME_FALLBACK_MS = 15_000L

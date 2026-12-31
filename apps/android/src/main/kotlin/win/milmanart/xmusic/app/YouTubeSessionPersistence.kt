@@ -69,9 +69,13 @@ internal class YouTubeSessionPersistence(
             recoveryRequired = pendingClearMarkerPresent()
             return false
         }
+        val previous = readStrictResult()
         val persisted = runCatching { secrets.put(sanitized) }
         if (persisted.isFailure) {
-            recoveryRequired = pendingClearMarkerPresent()
+            // SharedPreferences/Keystore commit may update the in-memory map before reporting failure. Restore the
+            // previously committed secret (or absence) and fail closed if that cannot be verified.
+            val restored = restorePrevious(previous)
+            recoveryRequired = !restored || pendingClearMarkerPresent()
             return false
         }
         if (!clearPendingMarkerIfPresent()) {
@@ -104,12 +108,30 @@ internal class YouTubeSessionPersistence(
     }
 
     /** Only a genuine present value is returned; transient/decrypt/I/O failures are treated as unavailable, never absent. */
-    private fun storedSecretOrNull(): String? = when (
-        val read = runCatching { secrets.readStrict() }.getOrElse { SecretReadResult.Unreadable(it) }
-    ) {
+    private fun storedSecretOrNull(): String? = when (val read = readStrictResult()) {
         is SecretReadResult.Present -> read.value
         SecretReadResult.Missing -> null
         is SecretReadResult.Unreadable -> null
+    }
+
+    private fun readStrictResult(): SecretReadResult =
+        runCatching { secrets.readStrict() }.getOrElse { SecretReadResult.Unreadable(it) }
+
+    /**
+     * Best-effort rollback after an ambiguous failed put. The read-back verification distinguishes a restored
+     * previous value from a store that still exposes the failed replacement in RAM.
+     */
+    private fun restorePrevious(previous: SecretReadResult): Boolean = when (previous) {
+        is SecretReadResult.Present -> {
+            runCatching { secrets.put(previous.value) }
+            val now = readStrictResult()
+            now is SecretReadResult.Present && now.value == previous.value
+        }
+        SecretReadResult.Missing -> {
+            runCatching { secrets.clear() }
+            readStrictResult() is SecretReadResult.Missing
+        }
+        is SecretReadResult.Unreadable -> false
     }
 
     private fun pendingClearMarkerPresent(): Boolean {
