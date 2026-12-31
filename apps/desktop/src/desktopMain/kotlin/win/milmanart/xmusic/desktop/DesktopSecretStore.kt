@@ -1,6 +1,7 @@
 package win.milmanart.xmusic.desktop
 
 import com.sun.jna.platform.win32.Crypt32Util
+import win.milmanart.xmusic.connect.CredentialTransactionLockProvider
 import win.milmanart.xmusic.connect.DurableSecretStore
 import win.milmanart.xmusic.connect.SECRET_STORE_TOMBSTONE
 import win.milmanart.xmusic.connect.SecretReadResult
@@ -8,6 +9,7 @@ import win.milmanart.xmusic.connect.StrictSecretStore
 import win.milmanart.xmusic.xlog
 import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.lang.ref.WeakReference
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
 import java.nio.file.AtomicMoveNotSupportedException
@@ -26,15 +28,54 @@ import java.security.MessageDigest
 internal const val DESKTOP_SECRET_TOMBSTONE = SECRET_STORE_TOMBSTONE
 
 /**
+ * Lifecycle-safe identity registry for desktop credential transaction locks. Stores and locks are held weakly, so
+ * discarded stores and clients never stay reachable from a process-wide registry; entries are compared by store
+ * reference identity and pruned lazily on lookup.
+ */
+private val desktopCredentialLockGuard = Any()
+
+private class DesktopCredentialLockEntry(
+    val store: WeakReference<Any>,
+    val lock: WeakReference<Any>,
+)
+
+private val desktopCredentialLockEntries = ArrayList<DesktopCredentialLockEntry>()
+
+private fun desktopCredentialLockFor(store: Any): Any = synchronized(desktopCredentialLockGuard) {
+    val iterator = desktopCredentialLockEntries.iterator()
+    while (iterator.hasNext()) {
+        val entry = iterator.next()
+        val owner = entry.store.get()
+        if (owner == null) {
+            iterator.remove()
+            continue
+        }
+        if (owner !== store) continue
+        val existing = entry.lock.get()
+        if (existing != null) return existing
+        iterator.remove()
+        break
+    }
+    val lock = Any()
+    desktopCredentialLockEntries.add(
+        DesktopCredentialLockEntry(WeakReference(store), WeakReference(lock)),
+    )
+    lock
+}
+
+/**
  * Desktop-side [SecretStore] with explicit lifetime and persistence semantics.
  *
  * - [isPersistent] is true only when values are encrypted and stored on disk (Windows DPAPI); false for RAM-only
  *   stores. Callers must never assume a login survives a restart unless this is true.
  * - [close] releases the store's session state. For RAM-only stores it wipes the value; for persistent stores it
  *   only drops any in-memory copy and **keeps** the encrypted credential on disk (sign-out calls [clear]).
+ * - [credentialTransactionLock] is a lifecycle-safe weak identity lock shared by every ConnectClient addressing
+ *   this exact store instance, without a global registry retaining stores or locks.
  */
-interface DesktopSecretStore : DurableSecretStore, AutoCloseable {
+interface DesktopSecretStore : DurableSecretStore, AutoCloseable, CredentialTransactionLockProvider {
     val isPersistent: Boolean
+    override val credentialTransactionLock: Any get() = desktopCredentialLockFor(this)
     override fun close()
 }
 

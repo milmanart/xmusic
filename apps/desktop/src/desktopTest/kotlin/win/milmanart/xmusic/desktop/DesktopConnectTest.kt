@@ -48,6 +48,7 @@ import win.milmanart.xmusic.player.ResumePoint
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.io.OutputStream
+import java.lang.ref.WeakReference
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
@@ -196,6 +197,9 @@ class DesktopConnectTest {
         urlProvider = { broker.url() },
         userAgent = "xMusic/test",
     )
+
+    private fun credentialField(raw: String, field: String): String =
+        ((Json.parseToJsonElement(raw) as JsonObject)[field] as JsonPrimitive).content
 
     private fun syntheticGoogleIdToken(sub: String): String {
         val payload = buildJsonObject {
@@ -2312,6 +2316,34 @@ class DesktopConnectTest {
                             assertEquals("a1", during.ui.value.accountId, "previous account identity must survive staging")
                             assertEquals("me", during.ui.value.deviceId, "previous device identity must survive staging")
                         }
+                        if (previous != null) {
+                            broker.nextIdentity(
+                                credentialField(previous, "account_id"),
+                                credentialField(previous, "device_id"),
+                                credentialField(previous, "device_token"),
+                            )
+                            val authTokensBefore = broker.receivedMessages("auth.token").size
+                            // Hold the handshake at hello so the reconstructed client proves its outbound auth.token
+                            // without reaching the credential transaction that the staged pair write is occupying.
+                            val helloGate = broker.gateNextReply("hello")
+                            try {
+                                during.start()
+                                assertTrue(
+                                    awaitTrue(5_000) { broker.receivedMessages("auth.token").size > authTokensBefore },
+                                    "reconstructed client must start and send outbound auth.token with the preserved pairing token",
+                                )
+                                val authTokens = broker.receivedMessages("auth.token")
+                                assertEquals(
+                                    credentialField(previous, "device_token"),
+                                    authTokens.last()["token"]?.jsonPrimitive?.content,
+                                    "reconstructed client must send the exact preserved outbound auth.token",
+                                )
+                                assertTrue(helloGate.awaitEntered(5_000), "reconstructed client must reach hello")
+                                during.close()
+                            } finally {
+                                assertTrue(helloGate.releaseAndAwaitFinished(5_000), "hello gate must complete")
+                            }
+                        }
                         assertEquals("1", prefs.get("connect.manual.unlink"))
                     } finally {
                         during.close()
@@ -2389,6 +2421,34 @@ class DesktopConnectTest {
                             )
                             assertEquals("a1", during.ui.value.accountId, "previous account identity must survive Google staging")
                             assertEquals("me", during.ui.value.deviceId, "previous device identity must survive Google staging")
+                        }
+                        if (previous != null) {
+                            broker.nextIdentity(
+                                credentialField(previous, "account_id"),
+                                credentialField(previous, "device_id"),
+                                credentialField(previous, "device_token"),
+                            )
+                            val authTokensBefore = broker.receivedMessages("auth.token").size
+                            // Hold the handshake at hello so the reconstructed client proves its outbound auth.token
+                            // without reaching the credential transaction that the staged Google write is occupying.
+                            val helloGate = broker.gateNextReply("hello")
+                            try {
+                                during.start()
+                                assertTrue(
+                                    awaitTrue(5_000) { broker.receivedMessages("auth.token").size > authTokensBefore },
+                                    "reconstructed client must start and send outbound auth.token with the preserved Google token",
+                                )
+                                val authTokens = broker.receivedMessages("auth.token")
+                                assertEquals(
+                                    credentialField(previous, "device_token"),
+                                    authTokens.last()["token"]?.jsonPrimitive?.content,
+                                    "reconstructed client must send the exact preserved outbound Google auth.token",
+                                )
+                                assertTrue(helloGate.awaitEntered(5_000), "reconstructed client must reach hello")
+                                during.close()
+                            } finally {
+                                assertTrue(helloGate.releaseAndAwaitFinished(5_000), "hello gate must complete")
+                            }
                         }
                         assertEquals("1", prefs.get("connect.manual.unlink"))
                     } finally {
@@ -3062,12 +3122,18 @@ class DesktopConnectTest {
                 assertFalse(withTimeout(60_000) { park.await() }, "gate callback must not park a queue")
                 assertTrue(commandFinished.await(60, TimeUnit.SECONDS), "queued command must finish its serial boundary check")
                 assertEquals(0.75f, player.ui.value.volume, "stale queued command must not mutate playback volume after sign-out")
-                assertTrue(broker.receivedMessages("cmd.result").none { it["re"]?.toString()?.contains("cmd-stale") == true })
                 assertFalse(serialTimedOut.get(), "player serial barrier must be released by the test thread")
 
                 releaseRevoke.countDown()
                 withTimeout(60_000) { signOut.await() }
                 assertFalse(revokeTimedOut.get(), "revoke gate must be released by the test thread")
+                // Assert the broker actually reached the processing boundary for the signed-out connection (its
+                // socket-reading thread is no longer parked in the revoke hook) before checking for stale acks.
+                assertTrue(
+                    awaitTrue(5_000) { broker.liveConnections() == 0 },
+                    "broker must finish processing and close the signed-out connection",
+                )
+                assertTrue(broker.receivedMessages("cmd.result").none { it["re"]?.toString()?.contains("cmd-stale") == true })
             } finally {
                 releaseSerial.countDown()
                 releaseRevoke.countDown()
@@ -3078,4 +3144,488 @@ class DesktopConnectTest {
         }
     }
 
+
+    @Test
+    fun retiredClientSignOutCannotClearNewerCredentialOrSharedMarkerPrefs() = runBlocking<Unit> {
+        DesktopTestBroker().use { broker ->
+            val c1 = """{"device_token":"tok-a1","account_id":"a1","device_id":"me"}"""
+            val backing = BlockingSecretStore(c1)
+            val endpointLock = Any()
+            val sharedPrefs = MemoryPrefs()
+            val a1 = clientFor(broker, SharedEndpointSecretStore(backing, endpointLock), sharedPrefs)
+            val revokeEntered = CountDownLatch(1)
+            val releaseRevoke = CountDownLatch(1)
+            val revokeTimedOut = AtomicBoolean(false)
+            val clearEntered = CountDownLatch(1)
+            val releaseClear = CountDownLatch(1)
+            val clearTimedOut = AtomicBoolean(false)
+            var a2: ConnectClient? = null
+            var a3: ConnectClient? = null
+            try {
+                broker.nextIdentity("a1", "me", "tok-a1")
+                a1.onBeforeCredentialClear = {
+                    clearEntered.countDown()
+                    if (!releaseClear.await(60, TimeUnit.SECONDS)) clearTimedOut.set(true)
+                }
+                broker.beforeReply("device.revoke") {
+                    revokeEntered.countDown()
+                    if (!releaseRevoke.await(60, TimeUnit.SECONDS)) revokeTimedOut.set(true)
+                }
+                a1.start()
+                assertTrue(awaitTrue(5_000) { a1.ui.value.ready && a1.syncSession.value != null }, "A1 must authenticate")
+                val signOut = async(Dispatchers.Default) { a1.signOut() }
+                assertTrue(revokeEntered.await(60, TimeUnit.SECONDS), "A1 sign-out must suspend awaiting device.revoke")
+                a1.close() // retire A1 while its sign-out is awaiting broker revocation
+                assertTrue(clearEntered.await(60, TimeUnit.SECONDS), "A1 sign-out must reach the local clear boundary")
+
+                broker.nextIdentity("a2", "dev-a2", "tok-a2")
+                val clientA2 = clientFor(broker, SharedEndpointSecretStore(backing, endpointLock), sharedPrefs)
+                a2 = clientA2
+                assertTrue(clientA2.ui.value.linked, "A2 must restore A1's credential before authenticating")
+                clientA2.start()
+                assertTrue(
+                    awaitTrue(5_000) { clientA2.ui.value.ready && clientA2.ui.value.accountId == "a2" },
+                    "A2 must authenticate its replacement identity",
+                )
+                val a2Pair = clientA2.pair("654321")
+                assertTrue(a2Pair.isSuccess, "A2 authentication must succeed: ${a2Pair.exceptionOrNull()}")
+                val c2 = assertNotNull(backing.get())
+                assertEquals("tok-a2", credentialField(c2, "device_token"))
+                assertEquals("a2", credentialField(c2, "account_id"))
+                assertEquals("dev-a2", credentialField(c2, "device_id"))
+
+                // Resume A1's suspended sign-out (revoke reply and/or retired-rpc failure) only after A2 committed.
+                releaseRevoke.countDown()
+                assertFalse(revokeTimedOut.get(), "revoke gate must be released by the test thread")
+                releaseClear.countDown()
+                withTimeout(60_000) { signOut.await() }
+                assertFalse(clearTimedOut.get(), "A1 clear gate must be released by the test thread")
+                assertEquals(c2, backing.get(), "stale A1 sign-out must not clear A2's exact credential")
+                assertNull(sharedPrefs.get("connect.manual.unlink"), "stale A1 sign-out must not write manual unlink")
+                assertNull(sharedPrefs.get("connect.signout.pending"), "stale A1 sign-out must not write pending marker")
+
+                // Reconstruct A3 from the preserved store and prove A2's exact credential performs outbound auth.token.
+                val clientA3 = clientFor(broker, SharedEndpointSecretStore(backing, endpointLock), sharedPrefs)
+                a3 = clientA3
+                assertEquals("a2", clientA3.ui.value.accountId)
+                assertEquals("dev-a2", clientA3.ui.value.deviceId)
+                broker.nextIdentity("a2", "dev-a2", "tok-a2")
+                val authTokensBefore = broker.receivedMessages("auth.token").size
+                clientA3.start()
+                assertTrue(
+                    awaitTrue(5_000) {
+                        clientA3.ui.value.ready && clientA3.syncSession.value?.let(clientA3::isCurrent) == true
+                    },
+                    "reconstructed A3 must authenticate with A2's credential",
+                )
+                val authTokens = broker.receivedMessages("auth.token")
+                assertTrue(authTokens.size > authTokensBefore, "reconstructed A3 must send auth.token")
+                assertEquals("tok-a2", authTokens.last()["token"]?.jsonPrimitive?.content)
+            } finally {
+                releaseClear.countDown()
+                releaseRevoke.countDown()
+                a3?.close()
+                a2?.close()
+                a1.close()
+            }
+        }
+    }
+
+    @Test
+    fun staleRetiredClientRevokedDeviceAndBadTokenCleanupCannotClearNewerCredential() = runBlocking<Unit> {
+        for (mode in listOf("close4001", "close4002", "bad_token")) {
+            DesktopTestBroker().use { broker ->
+                val tokenA1 = "tok-a1-$mode"
+                val c1 = """{"device_token":"$tokenA1","account_id":"a1","device_id":"me"}"""
+                val backing = BlockingSecretStore(c1)
+                val endpointLock = Any()
+                val sharedPrefs = MemoryPrefs()
+                val a1 = clientFor(broker, SharedEndpointSecretStore(backing, endpointLock), sharedPrefs)
+                val clearEntered = CountDownLatch(1)
+                val releaseClear = CountDownLatch(1)
+                val clearTimedOut = AtomicBoolean(false)
+                var a2: ConnectClient? = null
+                try {
+                    broker.nextIdentity("a1", "me", tokenA1)
+                    if (mode == "bad_token") {
+                        broker.failNextAuth("bad_token")
+                    } else {
+                        broker.closeNextReply("auth.token", if (mode == "close4001") 4001 else 4002, "device removed")
+                    }
+                    a1.onBeforeCredentialClear = {
+                        clearEntered.countDown()
+                        if (!releaseClear.await(60, TimeUnit.SECONDS)) clearTimedOut.set(true)
+                    }
+                    a1.start()
+                    assertTrue(clearEntered.await(60, TimeUnit.SECONDS), "$mode must reach destructive cleanup")
+
+                    val tokenA2 = "tok-a2-$mode"
+                    broker.nextIdentity("a2-$mode", "dev-a2", tokenA2)
+                    val clientA2 = clientFor(broker, SharedEndpointSecretStore(backing, endpointLock), sharedPrefs)
+                    a2 = clientA2
+                    clientA2.start()
+                    assertTrue(
+                        awaitTrue(5_000) {
+                            clientA2.ui.value.ready && clientA2.ui.value.accountId == "a2-$mode"
+                        },
+                        "$mode: A2 must authenticate its replacement identity",
+                    )
+                    val a2Pair = clientA2.pair("654321")
+                    assertTrue(
+                        a2Pair.isSuccess,
+                        "$mode: A2 authentication must succeed: ${a2Pair.exceptionOrNull()} " +
+                            "trace=${broker.trace()} authPair=${broker.receivedMessages("auth.pair").size} " +
+                            "hellos=${broker.receivedMessages("hello").size} a2ui=${clientA2.ui.value}",
+                    )
+                    val c2 = assertNotNull(backing.get())
+                    assertEquals(tokenA2, credentialField(c2, "device_token"))
+
+                    a1.close()
+                    releaseClear.countDown()
+                    withTimeout(15_000) { a1.closeAndJoin(10_000) }
+                    assertFalse(clearTimedOut.get(), "$mode clear gate must be released by the test thread")
+                    assertEquals(c2, backing.get(), "$mode stale cleanup must not clear A2's exact credential")
+                    assertNull(sharedPrefs.get("connect.manual.unlink"), "$mode stale cleanup must not write manual unlink")
+                    assertNull(sharedPrefs.get("connect.signout.pending"), "$mode stale cleanup must not write marker")
+                    val ticketA2 = assertNotNull(clientA2.syncSession.value)
+                    assertTrue(clientA2.isCurrent(ticketA2), "$mode must leave A2's live session current")
+                } finally {
+                    releaseClear.countDown()
+                    a2?.close()
+                    a1.close()
+                }
+            }
+        }
+    }
+
+    @Test
+    fun queuedPublicationAcrossAccountReplacementNeverUsesReplacementSession() = runBlocking<Unit> {
+        DesktopTestBroker().use { broker ->
+            val client = clientFor(broker, BlockingSecretStore(), MemoryPrefs(mapOf("connect.manual.unlink" to "1")))
+            try {
+                assertTrue(client.pair("123456").isSuccess)
+                awaitSyncSession(client)
+                val entered = CountDownLatch(1)
+                val release = CountDownLatch(1)
+                val timedOut = AtomicBoolean(false)
+                val firstGate = AtomicBoolean(true)
+                client.onPublishAdmissionForTest = {
+                    if (firstGate.compareAndSet(true, false)) {
+                        entered.countDown()
+                        if (!release.await(60, TimeUnit.SECONDS)) timedOut.set(true)
+                    }
+                }
+                val results = Collections.synchronizedList(ArrayList<Boolean>())
+                val resultsDone = CountDownLatch(2)
+                val first = async(Dispatchers.Default) {
+                    client.publish(buildJsonObject { put("track_id", "stale-a") }) { ok ->
+                        results.add(ok)
+                        resultsDone.countDown()
+                    }
+                }
+                assertTrue(entered.await(60, TimeUnit.SECONDS), "first publish must hold publishLock")
+                // UNDISPATCHED publish starts synchronously and suspends immediately behind the held publishLock.
+                client.publish(buildJsonObject { put("track_id", "queued-a") }) { ok ->
+                    results.add(ok)
+                    resultsDone.countDown()
+                }
+
+                broker.nextIdentity("a2", "dev2", "tok2")
+                assertTrue(client.pair("654321").isSuccess, "replacement account authentication must succeed")
+                assertTrue(
+                    awaitTrue(5_000) { client.ui.value.ready && client.ui.value.accountId == "a2" },
+                    "replacement account must become ready",
+                )
+                release.countDown()
+                first.await()
+                assertTrue(resultsDone.await(60, TimeUnit.SECONDS), "both publications must complete")
+                assertFalse(timedOut.get(), "publish admission gate must be released by the test thread")
+                assertTrue(results.all { !it }, "stale queued publications must report failure: $results")
+                assertTrue(broker.receivedMessages("state.put").isEmpty(), "stale publications must not send state.put through B")
+                assertEquals(0, client.state.value.rev, "stale publications must not mutate B's reset state")
+                assertNull(client.state.value.trackId)
+            } finally {
+                client.onPublishAdmissionForTest = null
+                client.close()
+            }
+        }
+    }
+
+    @Test
+    fun delayedPublishedReplyAcrossAccountReplacementDoesNotMutateResetState() = runBlocking<Unit> {
+        DesktopTestBroker().use { broker ->
+            val client = clientFor(broker, BlockingSecretStore(), MemoryPrefs(mapOf("connect.manual.unlink" to "1")))
+            try {
+                assertTrue(client.pair("123456").isSuccess)
+                val ticketA = awaitSyncSession(client)
+                val entered = CountDownLatch(1)
+                val release = CountDownLatch(1)
+                val timedOut = AtomicBoolean(false)
+                client.onBeforePublishedEchoForTest = { ticket ->
+                    if (ticket === ticketA) {
+                        entered.countDown()
+                        if (!release.await(60, TimeUnit.SECONDS)) timedOut.set(true)
+                    }
+                }
+                val result = CompletableDeferred<Boolean>()
+                val publication = async(Dispatchers.Default) {
+                    client.publish(buildJsonObject { put("track_id", "stale-echo") }) { ok ->
+                        result.complete(ok)
+                    }
+                }
+                assertTrue(entered.await(60, TimeUnit.SECONDS), "A's state.put reply must be delivered before B replacement")
+                assertEquals(1, broker.receivedMessages("state.put").size)
+
+                broker.nextIdentity("a2", "dev2", "tok2")
+                assertTrue(client.pair("654321").isSuccess, "replacement account authentication must succeed")
+                assertTrue(
+                    awaitTrue(5_000) { client.ui.value.ready && client.ui.value.accountId == "a2" },
+                    "replacement account must become ready",
+                )
+                assertEquals(0, client.state.value.rev)
+                assertNull(client.state.value.trackId)
+
+                release.countDown()
+                assertFalse(withTimeout(10_000) { result.await() }, "delayed A echo must not report success")
+                publication.await()
+                assertFalse(timedOut.get(), "published echo gate must be released by the test thread")
+                assertEquals(0, client.state.value.rev, "delayed A echo must not mutate B's reset state")
+                assertNull(client.state.value.trackId)
+                assertEquals(1, broker.receivedMessages("state.put").size, "no stale state.put may be sent through B")
+            } finally {
+                client.onBeforePublishedEchoForTest = null
+                client.close()
+            }
+        }
+    }
+
+    @Test
+    fun samePairRequestIdAcrossReplacementRequiresOriginatingRequestIdentity() = runBlocking<Unit> {
+        DesktopTestBroker().use { broker ->
+            val client = clientFor(broker, BlockingSecretStore(), MemoryPrefs(mapOf("connect.manual.unlink" to "1")))
+            try {
+                assertTrue(client.pair("123456").isSuccess)
+                awaitSyncSession(client)
+                broker.pushRaw(buildJsonObject {
+                    put("t", "pair.confirm")
+                    put("req_id", "shared-id")
+                    put("device", buildJsonObject { put("name", "Phone A"); put("platform", "android") })
+                })
+                assertTrue(awaitTrue(5_000) { client.ui.value.pendingPairConfirm?.reqId == "shared-id" })
+                val requestA = assertNotNull(client.ui.value.pendingPairConfirm)
+
+                broker.nextIdentity("a2", "dev2", "tok2")
+                assertTrue(client.pair("654321").isSuccess, "replacement account authentication must succeed")
+                assertTrue(
+                    awaitTrue(5_000) { client.ui.value.ready && client.ui.value.accountId == "a2" },
+                    "replacement account must become ready",
+                )
+                assertNull(client.ui.value.pendingPairConfirm)
+
+                broker.pushRaw(buildJsonObject {
+                    put("t", "pair.confirm")
+                    put("req_id", "shared-id")
+                    put("device", buildJsonObject { put("name", "Phone B"); put("platform", "android") })
+                })
+                assertTrue(
+                    awaitTrue(5_000) {
+                        client.ui.value.pendingPairConfirm?.reqId == "shared-id" &&
+                            client.ui.value.pendingPairConfirm?.deviceName == "Phone B"
+                    },
+                )
+                val requestB = assertNotNull(client.ui.value.pendingPairConfirm)
+                assertTrue(requestA !== requestB, "same req_id on the replacement session must be a distinct request identity")
+
+                val stale = client.respondPairConfirm(requestA, true)
+                assertTrue(stale.isFailure, "delayed callback carrying A's request identity must be rejected")
+                assertIs<ConnectException>(stale.exceptionOrNull()).also {
+                    assertEquals("stale_pair_confirm", it.code)
+                }
+                assertTrue(broker.receivedMessages("pair.approve").isEmpty(), "stale identity must not approve B's request")
+                assertTrue(client.ui.value.pendingPairConfirm === requestB, "stale identity must not consume B's pending request")
+
+                val accepted = client.respondPairConfirm(requestB, true)
+                assertTrue(accepted.isSuccess, "current request identity must be approved: ${accepted.exceptionOrNull()}")
+                val approvals = broker.receivedMessages("pair.approve")
+                assertEquals(1, approvals.size, "current pair.approve must be sent on B's session")
+                assertEquals("shared-id", approvals[0]["req_id"]?.jsonPrimitive?.content)
+                assertEquals("true", approvals[0]["approve"]?.jsonPrimitive?.content)
+                assertNull(client.ui.value.pendingPairConfirm)
+            } finally {
+                client.close()
+            }
+        }
+    }
+
+    @Test
+    fun signOutInvalidatesLiveTicketBeforeRevokeCompletes() = runBlocking<Unit> {
+        DesktopTestBroker().use { broker ->
+            val client = clientFor(broker, BlockingSecretStore(), MemoryPrefs(mapOf("connect.manual.unlink" to "1")))
+            val entered = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            val timedOut = AtomicBoolean(false)
+            try {
+                assertTrue(client.pair("123456").isSuccess)
+                val ticket = awaitSyncSession(client)
+                broker.beforeReply("device.revoke") {
+                    entered.countDown()
+                    if (!release.await(60, TimeUnit.SECONDS)) timedOut.set(true)
+                }
+                val signOut = async(Dispatchers.Default) { client.signOut() }
+                assertTrue(entered.await(60, TimeUnit.SECONDS), "sign-out must reach device.revoke")
+                assertFalse(client.isCurrent(ticket), "ticket must be invalid at sign-out initiation while revoke is outstanding")
+                assertNull(client.syncSession.value)
+                assertFalse(
+                    client.withSessionOwnership(ticket) { client.isCurrent(ticket) },
+                    "ownership block must observe the invalidated ticket while revoke is outstanding",
+                )
+                release.countDown()
+                withTimeout(60_000) { signOut.await() }
+                assertFalse(timedOut.get(), "revoke gate must be released by the test thread")
+                assertFalse(client.isCurrent(ticket))
+                assertFalse(client.ui.value.linked)
+            } finally {
+                release.countDown()
+                client.close()
+            }
+        }
+    }
+
+    @Test
+    fun sessionOwnershipBlockSerializesSignOutInvalidationAndAllowsFinalGuard() = runBlocking<Unit> {
+        DesktopTestBroker().use { broker ->
+            val client = clientFor(broker, BlockingSecretStore(), MemoryPrefs(mapOf("connect.manual.unlink" to "1")))
+            val entered = CountDownLatch(1)
+            val checkNow = CountDownLatch(1)
+            val observed = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            val timedOut = AtomicBoolean(false)
+            val stillCurrent = AtomicBoolean(false)
+            var blockThread: Thread? = null
+            try {
+                assertTrue(client.pair("123456").isSuccess)
+                val ticket = awaitSyncSession(client)
+                blockThread = thread(isDaemon = true, name = "session-ownership-gate") {
+                    client.withSessionOwnership(ticket) {
+                        entered.countDown()
+                        if (!checkNow.await(60, TimeUnit.SECONDS)) timedOut.set(true)
+                        stillCurrent.set(client.isCurrent(ticket))
+                        observed.countDown()
+                        if (!release.await(60, TimeUnit.SECONDS)) timedOut.set(true)
+                    }
+                }
+                assertTrue(entered.await(60, TimeUnit.SECONDS), "ownership block must hold the shared monitor")
+                val invalidationAttempted = CountDownLatch(1)
+                client.onSignOutInvalidationAttempt = { invalidationAttempted.countDown() }
+                val signOut = async(Dispatchers.Default) { client.signOut() }
+                assertTrue(invalidationAttempted.await(60, TimeUnit.SECONDS), "sign-out must attempt invalidation")
+                checkNow.countDown()
+                assertTrue(observed.await(60, TimeUnit.SECONDS), "ownership block must finish its isCurrent guard")
+                assertTrue(stillCurrent.get(), "ticket must remain current inside the ownership block despite sign-out attempt")
+                assertFalse(signOut.isCompleted, "sign-out invalidation must wait for the ownership block")
+                release.countDown()
+                withTimeout(60_000) { signOut.await() }
+                blockThread.join(5_000)
+                assertFalse(timedOut.get(), "ownership gate latches must be released by the test thread")
+                assertNotNull(ticket)
+                assertFalse(client.isCurrent(ticket), "sign-out must invalidate the ticket after the ownership block exits")
+                assertNull(client.syncSession.value)
+            } finally {
+                release.countDown()
+                checkNow.countDown()
+                blockThread?.join(1_000)
+                client.onSignOutInvalidationAttempt = null
+                client.close()
+            }
+        }
+    }
+
+    @Test
+    fun sendRtcScopedUsesCapturedTicketAndRejectsReplacementAtAdmissionBoundary() = runBlocking<Unit> {
+        DesktopTestBroker().use { broker ->
+            val client = clientFor(broker, BlockingSecretStore(), MemoryPrefs(mapOf("connect.manual.unlink" to "1")))
+            val entered = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            val timedOut = AtomicBoolean(false)
+            try {
+                assertTrue(client.pair("123456").isSuccess)
+                val ticketA = awaitSyncSession(client)
+                client.sendRtcScoped(
+                    ticketA,
+                    "rtc.answer",
+                    "peer",
+                    "sid-1",
+                    buildJsonObject { put("sdp", "answer-a") },
+                )
+                assertTrue(awaitTrue(5_000) { broker.receivedMessages("rtc.answer").size == 1 }, "scoped RTC send must deliver")
+                val answer = broker.receivedMessages("rtc.answer")[0]
+                assertEquals("peer", answer["to"]?.jsonPrimitive?.content)
+                assertEquals("sid-1", answer["sid"]?.jsonPrimitive?.content)
+                assertEquals("answer-a", answer["sdp"]?.jsonPrimitive?.content)
+
+                broker.nextIdentity("a2", "dev2", "tok2")
+                assertTrue(client.pair("654321").isSuccess, "replacement account authentication must succeed")
+                awaitSyncSession(client)
+                val stale = runCatching { client.sendRtcScoped(ticketA, "rtc.ice", "peer", "sid-1") }
+                assertIs<ConnectException>(stale.exceptionOrNull()).also { assertEquals("stale_session", it.code) }
+                assertTrue(broker.receivedMessages("rtc.ice").isEmpty(), "stale old-ticket RTC send must not use replacement socket")
+
+                val ticketB = awaitSyncSession(client)
+                client.rtcSendAdmissionForTest = { ticket ->
+                    if (ticket === ticketB) {
+                        entered.countDown()
+                        if (!release.await(60, TimeUnit.SECONDS)) timedOut.set(true)
+                    }
+                }
+                val pending = async(Dispatchers.Default) {
+                    runCatching { client.sendRtcScoped(ticketB, "rtc.close", "peer", "sid-2") }
+                }
+                assertTrue(entered.await(60, TimeUnit.SECONDS), "scoped RTC send must reach final admission boundary")
+                broker.nextIdentity("a3", "dev3", "tok3")
+                assertTrue(client.pair("789012").isSuccess, "second replacement authentication must succeed")
+                assertTrue(
+                    awaitTrue(5_000) { client.ui.value.ready && client.ui.value.accountId == "a3" },
+                    "second replacement account must become ready",
+                )
+                release.countDown()
+                val failed = pending.await()
+                assertIs<ConnectException>(failed.exceptionOrNull()).also { assertEquals("stale_session", it.code) }
+                assertFalse(timedOut.get(), "RTC admission gate must be released by the test thread")
+                assertTrue(broker.receivedMessages("rtc.close").isEmpty(), "replacement at admission must not send on any socket")
+            } finally {
+                release.countDown()
+                client.rtcSendAdmissionForTest = null
+                client.close()
+            }
+        }
+    }
+
+    private fun createDiscardableFallbackClient(): Pair<WeakReference<BlockingSecretStore>, WeakReference<ConnectClient>> {
+        val store = BlockingSecretStore("""{"device_token":"tok","account_id":"a1","device_id":"me"}""")
+        val http = HttpClient { install(WebSockets) }
+        val client = ConnectClient(
+            http = http,
+            secrets = store,
+            prefs = MemoryPrefs(),
+            device = { DeviceInfo("pc", "windows", "model", "1.0") },
+            urlProvider = { "ws://127.0.0.1:9/never-connected" },
+            userAgent = "xMusic/test",
+        )
+        val refs = WeakReference(store) to WeakReference(client)
+        client.close()
+        runCatching { http.close() }
+        return refs
+    }
+
+    @Test
+    fun fallbackCredentialLockRegistryDoesNotRetainDiscardedStoresOrClients() {
+        val (storeRef, clientRef) = createDiscardableFallbackClient()
+        val deadline = System.nanoTime() + 10_000_000_000L
+        while (System.nanoTime() < deadline && (storeRef.get() != null || clientRef.get() != null)) {
+            System.gc()
+            Thread.sleep(25)
+        }
+        assertNull(storeRef.get(), "discarded non-provider secret store must be collectable")
+        assertNull(clientRef.get(), "discarded ConnectClient must be collectable")
+    }
 }
