@@ -19,6 +19,8 @@ internal interface SecurePreferences {
     fun getString(key: String): String?
     fun commitPut(key: String, value: String): Boolean
     fun commitRemove(key: String): Boolean
+    /** Keys currently stored; used only for fail-closed legacy sign-out recovery across scoped credentials. */
+    fun keys(): Set<String> = emptySet()
 }
 
 private class AndroidSecurePreferences(private val sp: SharedPreferences) : SecurePreferences {
@@ -27,6 +29,7 @@ private class AndroidSecurePreferences(private val sp: SharedPreferences) : Secu
         sp.edit().putString(key, value).commit()
     override fun commitRemove(key: String): Boolean =
         sp.edit().remove(key).commit()
+    override fun keys(): Set<String> = sp.all.keys.toSet()
 }
 
 internal data class KeystoreEnvelope(val version2: Boolean, val ivB64: String, val ctB64: String)
@@ -142,44 +145,133 @@ class DurableKeystoreSecretStore internal constructor(
 
 internal const val LEGACY_CONNECT_SECRET_PREF_KEY = "token"
 internal const val CONNECT_SECRET_PREF_KEY_PREFIX = "token_"
+internal const val LEGACY_CONNECT_MIGRATED_PREF_KEY = "connect_legacy_migrated"
 
-/** Opens the Android Connect token store scoped to [endpointId], migrating/clearing the legacy unscoped key. */
-internal fun connectScopedSecretStore(c: Context, endpointId: String): DurableKeystoreSecretStore {
+/** Fail-closed secret store for a disabled/invalid endpoint configuration: restores nothing, never persists. */
+internal object DisabledConnectSecretStore : DurableSecretStore {
+    override fun get(): String? = null
+    override fun put(json: String) = throw IllegalStateException("Connect endpoint is disabled")
+    override fun clear() = Unit
+    override fun tombstone(): Boolean = false
+}
+
+/** Removes every legacy/scoped Connect credential plus the legacy migration marker; fails if any removal fails. */
+internal fun recoverLegacyConnectSignOut(prefs: SecurePreferences): Boolean {
+    val credentialKeys = prefs.keys().filter {
+        it == LEGACY_CONNECT_SECRET_PREF_KEY || it.startsWith(CONNECT_SECRET_PREF_KEY_PREFIX)
+    }
+    for (key in credentialKeys) {
+        if (!runCatching { prefs.commitRemove(key) }.getOrDefault(false)) return false
+    }
+    if (prefs.getString(LEGACY_CONNECT_MIGRATED_PREF_KEY) != null &&
+        !runCatching { prefs.commitRemove(LEGACY_CONNECT_MIGRATED_PREF_KEY) }.getOrDefault(false)
+    ) {
+        return false
+    }
+    return true
+}
+
+internal fun recoverLegacyConnectSignOut(c: Context): Boolean {
+    val prefs = AndroidSecurePreferences(
+        c.applicationContext.getSharedPreferences("xmusic.secure", Context.MODE_PRIVATE),
+    )
+    return recoverLegacyConnectSignOut(prefs)
+}
+
+/** Opens the Android Connect token store scoped to [endpointId]. Legacy migration requires trusted provenance. */
+internal fun connectScopedSecretStore(
+    c: Context,
+    endpointId: String,
+    allowLegacyMigration: Boolean = false,
+    ownsLegacyData: Boolean = allowLegacyMigration,
+): DurableSecretStore {
     require(AndroidConnectConfig.isValidEndpointId(endpointId)) { "invalid Connect endpoint id" }
     val prefs = AndroidSecurePreferences(
         c.applicationContext.getSharedPreferences("xmusic.secure", Context.MODE_PRIVATE),
     )
-    return scopedConnectSecretStore(prefs, endpointId) { androidKeystoreKey() }
+    return scopedConnectSecretStore(prefs, endpointId, allowLegacyMigration, ownsLegacyData) { androidKeystoreKey() }
 }
 
 /**
- * Endpoint-scoped Connect token store with one-time legacy migration: a pre-existing `"token"` blob is copied to
- * `token_<endpointId>` (keeping the legacy blob for retry if that write fails), then `"token"` is removed. A legacy
- * tombstone is never migrated and is cleared; an existing scoped credential wins over legacy data.
+ * Endpoint-scoped Connect token store with one-time, trust-gated legacy migration:
+ * - `token_<endpointId>` always wins and only that endpoint's credential is restored;
+ * - legacy unscoped `"token"` migrates only when the caller establishes trusted provenance and no prior migration
+ *   marker exists; a failed scoped write keeps legacy for retry, while a successful migration writes a durable marker
+ *   before clearing legacy so a surviving legacy blob can never migrate again after sign-out;
+ * - [ownsLegacyData] makes sign-out/tombstone also invalidate any remaining legacy blob, and failures propagate so the
+ *   caller records durable pending sign-out recovery.
  */
 internal fun scopedConnectSecretStore(
     prefs: SecurePreferences,
     endpointId: String,
+    allowLegacyMigration: Boolean = false,
+    ownsLegacyData: Boolean = allowLegacyMigration,
     keyProvider: () -> SecretKey,
-): DurableKeystoreSecretStore {
+): DurableSecretStore {
     require(AndroidConnectConfig.isValidEndpointId(endpointId)) { "invalid Connect endpoint id" }
-    val scoped = DurableKeystoreSecretStore(prefs, "$CONNECT_SECRET_PREF_KEY_PREFIX$endpointId", keyProvider)
-    val legacy = DurableKeystoreSecretStore(prefs, LEGACY_CONNECT_SECRET_PREF_KEY, keyProvider)
-    val legacyValue = runCatching { legacy.get() }.getOrNull()
-    if (legacyValue != null && isSecretStoreTombstone(legacyValue)) {
+    return EndpointConnectSecretStore(prefs, endpointId, allowLegacyMigration, ownsLegacyData, keyProvider)
+}
+
+private class EndpointConnectSecretStore(
+    private val prefs: SecurePreferences,
+    endpointId: String,
+    allowLegacyMigration: Boolean,
+    private val ownsLegacyData: Boolean,
+    keyProvider: () -> SecretKey,
+) : DurableSecretStore {
+    private val scoped = DurableKeystoreSecretStore(prefs, "$CONNECT_SECRET_PREF_KEY_PREFIX$endpointId", keyProvider)
+    private val legacy = DurableKeystoreSecretStore(prefs, LEGACY_CONNECT_SECRET_PREF_KEY, keyProvider)
+
+    init {
+        if (allowLegacyMigration) migrateLegacyOnce()
+    }
+
+    private fun migrateLegacyOnce() {
+        if (prefs.getString(LEGACY_CONNECT_MIGRATED_PREF_KEY) != null) return
+        val legacyValue = runCatching { legacy.get() }.getOrNull()
+        if (legacyValue == null) return
+        if (isSecretStoreTombstone(legacyValue)) {
+            runCatching { legacy.clear() }
+            return
+        }
+        val existing = runCatching { scoped.get() }.getOrNull()
+        if (existing != null) {
+            // Existing scoped credential wins; record that legacy must never be considered for migration again.
+            runCatching { legacy.clear() }
+            runCatching { prefs.commitPut(LEGACY_CONNECT_MIGRATED_PREF_KEY, "1") }
+            return
+        }
+        if (runCatching { scoped.put(legacyValue) }.isFailure) return // keep legacy for a retry
+        val marked = runCatching { prefs.commitPut(LEGACY_CONNECT_MIGRATED_PREF_KEY, "1") }.getOrDefault(false)
+        if (!marked) {
+            val cleared = runCatching { scoped.clear() }.isSuccess
+            if (!cleared) runCatching { scoped.tombstone() }
+            return
+        }
+        // If legacy deletion fails, the durable migration marker still prevents re-migration; sign-out owns cleanup.
         runCatching { legacy.clear() }
-        return scoped
     }
-    val existingScoped = runCatching { scoped.get() }.getOrNull()
-    if (existingScoped == null && legacyValue != null) {
-        val migrated = runCatching { scoped.put(legacyValue) }.isSuccess
-        if (!migrated) return scoped // keep legacy for a retry; current scoped key stays fail-closed
+
+    override fun get(): String? = scoped.get()
+
+    override fun put(json: String) {
+        scoped.put(json)
     }
-    val scopedNow = runCatching { scoped.get() }.getOrNull()
-    if (scopedNow != null || legacyValue == null) {
-        runCatching { legacy.clear() }
+
+    override fun clear() {
+        var failure: Throwable? = null
+        runCatching { scoped.clear() }.onFailure { failure = it }
+        if (ownsLegacyData) {
+            runCatching { legacy.clear() }.onFailure { if (failure == null) failure = it }
+        }
+        failure?.let { throw it }
     }
-    return scoped
+
+    override fun tombstone(): Boolean {
+        val scopedOk = runCatching { scoped.tombstone() }.getOrDefault(false)
+        val legacyOk = !ownsLegacyData || runCatching { legacy.tombstone() }.getOrDefault(false)
+        return scopedOk && legacyOk
+    }
 }
 
 private const val LEGACY_ALIAS = "xmusic.connect"

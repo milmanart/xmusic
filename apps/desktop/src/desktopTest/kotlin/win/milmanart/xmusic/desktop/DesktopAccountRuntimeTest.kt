@@ -363,6 +363,125 @@ class DesktopAccountRuntimeTest {
     }
 
     @Test
+    fun completedButUndeliveredOidcResultCannotWinAfterReplacement() = runBlocking {
+        withLang("en") {
+            val dir = tempDir()
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val store = FakeSecretStore()
+            val yt = FakeYt()
+            val solver = DesktopJsSolver(denoPath = null)
+            try {
+                val calls = AtomicInteger()
+                val firstHookEntered = CompletableDeferred<Unit>()
+                val releaseFirstHook = CompletableDeferred<Unit>()
+                val hookOnce = AtomicBoolean(true)
+                val runtime = DesktopAccountRuntime(
+                    yt = yt,
+                    youtubeSecrets = store,
+                    solver = solver,
+                    scope = scope,
+                    prefs = FilePrefs(dir.resolve("prefs.json")),
+                    connect = null,
+                    connectConfigured = true,
+                    googleConfig = GoogleOAuthConfig(
+                        webClientId = "web-client-123.apps.googleusercontent.com",
+                        desktopClientId = null,
+                        ports = listOf(freePort()),
+                    ),
+                    googleSignInRunner = { nonce, _ ->
+                        calls.incrementAndGet()
+                        Result.success("token-$nonce")
+                    },
+                )
+                runtime.beforeOidcResultCheckForTest = {
+                    if (hookOnce.compareAndSet(true, false)) {
+                        firstHookEntered.complete(Unit)
+                        releaseFirstHook.await()
+                    }
+                }
+                val first = async { runtime.signInWithGoogle("challenge-1") }
+                withTimeout(3_000) { firstHookEntered.await() }
+                // First job has completed but its result is not yet consumed; a new attempt replaces ownership.
+                val second = async { runtime.signInWithGoogle("challenge-2") }
+                val secondResult = withTimeout(3_000) { second.await() }
+                assertTrue(secondResult.isSuccess, "new attempt must win: ${secondResult.exceptionOrNull()}")
+                assertEquals("token-challenge-2", secondResult.getOrNull())
+                releaseFirstHook.complete(Unit)
+                val firstResult = withTimeout(3_000) { first.await() }
+                assertTrue(firstResult.isFailure, "completed-but-undelivered prior result must fail after replacement")
+                assertNull(firstResult.getOrNull())
+                runtime.stopAndJoin()
+            } finally {
+                solver.close()
+                yt.http.close()
+                scope.cancel()
+                delete(dir)
+            }
+        }
+    }
+
+    @Test
+    fun signOutDuringOidcRegistrationInvalidatesLazyAttempt() = runBlocking {
+        withLang("en") {
+            val dir = tempDir()
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val store = FakeSecretStore()
+            val yt = FakeYt()
+            val solver = DesktopJsSolver(denoPath = null)
+            try {
+                val calls = AtomicInteger()
+                val registerEntered = CompletableDeferred<Unit>()
+                val releaseRegister = CompletableDeferred<Unit>()
+                val hookOnce = AtomicBoolean(true)
+                val runtime = DesktopAccountRuntime(
+                    yt = yt,
+                    youtubeSecrets = store,
+                    solver = solver,
+                    scope = scope,
+                    prefs = FilePrefs(dir.resolve("prefs.json")),
+                    connect = null,
+                    connectConfigured = true,
+                    googleConfig = GoogleOAuthConfig(
+                        webClientId = "web-client-123.apps.googleusercontent.com",
+                        desktopClientId = null,
+                        ports = listOf(freePort()),
+                    ),
+                    googleSignInRunner = { nonce, _ ->
+                        calls.incrementAndGet()
+                        Result.success("token-$nonce")
+                    },
+                )
+                runtime.beforeOidcRegisterForTest = {
+                    if (hookOnce.compareAndSet(true, false)) {
+                        registerEntered.complete(Unit)
+                        releaseRegister.await()
+                    }
+                }
+                val attempt = async { runtime.signInWithGoogle("challenge-signout") }
+                withTimeout(3_000) { registerEntered.await() }
+                runCatching { runtime.signOutAll() }
+                releaseRegister.complete(Unit)
+                val result = withTimeout(3_000) { attempt.await() }
+                assertTrue(result.isFailure, "sign-out during registration must cancel the attempt")
+                assertEquals(0, calls.get(), "lazy OIDC job must never start after sign-out invalidated it")
+                runtime.beforeOidcRegisterForTest = null
+
+                // A fresh attempt after sign-out owns a new generation and succeeds.
+                val next = withTimeout(3_000) { runtime.signInWithGoogle("challenge-next") }
+                assertTrue(next.isSuccess, "post-sign-out attempt should work: ${next.exceptionOrNull()}")
+                assertEquals("token-challenge-next", next.getOrNull())
+                assertEquals(1, calls.get())
+                runtime.stopAndJoin()
+            } finally {
+                solver.close()
+                yt.http.close()
+                scope.cancel()
+                delete(dir)
+            }
+        }
+    }
+
+    @Test
     fun restoreRunsOnceAndLatePremiumUpgradesBadge() = runBlocking {
         withLang("en") {
             val dir = tempDir()

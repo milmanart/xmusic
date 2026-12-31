@@ -511,7 +511,8 @@ class AdbTester:
         if not seed_pid or not all(part.isdigit() for part in seed_pid.split()):
             raise RuntimeError(f"invalid seed process identity: {seed_pid!r}")
         self._require_probe_tokens(
-            seed_lines["cookie_probe: seed "], ["seeded=true", "present=true", "skip_restarts=2"]
+            seed_lines["cookie_probe: seed "],
+            ["seeded=true", "present=true", "storage_seeded=true", "skip_restarts=2"],
         )
         self.stop_package_and_assert()
 
@@ -528,12 +529,15 @@ class AdbTester:
             raise RuntimeError(f"invalid survive process identity: {survive_pid!r}")
         if survive_pid == seed_pid:
             raise RuntimeError(f"process did not restart before persistence check (pid={survive_pid})")
-        self._require_probe_tokens(survive_lines["cookie_probe: survive "], ["present=true"])
+        self._require_probe_tokens(
+            survive_lines["cookie_probe: survive "], ["present=true", "storage_present=true"]
+        )
         self._require_probe_tokens(
             survive_lines["cookie_probe: cleanup "],
             [
                 "requested=true", "completed=true", "flushed=true",
                 "removedAny=true", "webStorageCleared=true", "ok=true", "remaining=false",
+                "storage_remaining=false",
             ],
         )
         self.stop_package_and_assert()
@@ -551,17 +555,20 @@ class AdbTester:
             raise RuntimeError(f"invalid verify process identity: {verify_pid!r}")
         if verify_pid in (seed_pid, survive_pid):
             raise RuntimeError(f"process did not restart before deletion verification (pid={verify_pid})")
-        self._require_probe_tokens(verify_lines["cookie_probe: verify "], ["present=false"])
+        self._require_probe_tokens(
+            verify_lines["cookie_probe: verify "], ["present=false", "storage_present=false"]
+        )
         self._require_probe_tokens(
             verify_lines["cookie_probe: verify_cleanup "],
             [
                 "requested=true", "completed=true", "flushed=true",
                 "removedAny=false", "webStorageCleared=true", "ok=true", "remaining=false",
+                "storage_remaining=false",
             ],
         )
         self.stop_package_and_assert()
         self.log(
-            "Persistent WebView cookie survived restart and stayed removed across another verified restart "
+            "Persistent WebView cookie and localStorage survived restart and stayed removed across another verified restart "
             f"(pids {seed_pid} -> {survive_pid} -> {verify_pid})"
         )
 

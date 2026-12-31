@@ -68,6 +68,8 @@ internal class YtSyncOfferState(
         return true
     }
 
+    fun isLiveNow(): Boolean = offer != null && nowMs() < expiresAtMs
+
     fun isLive(liveReady: Boolean, deviceId: String?): Boolean {
         val held = offer ?: return false
         if (done || nowMs() >= expiresAtMs) return false
@@ -81,8 +83,10 @@ internal class YtSyncOfferState(
         if (!sameSid(held.sid, sid)) return null
         if (from.isBlank() || from == held.deviceId) return null
         val key = held.key.copyOf()
-        // One request per code: wipe the offer's key immediately; only the one-shot seal job holds the copy.
+        // One request per code: wipe the offer's key and retire the URI immediately; only the one-shot seal job
+        // holds the key copy.
         held.key.fill(0)
+        held.retireUri()
         sent = true
         expectedRecipient = from
         return HeldRequest(held, key, generation, from)
@@ -90,6 +94,7 @@ internal class YtSyncOfferState(
 
     fun requestStillValid(request: HeldRequest, liveReady: Boolean): Boolean {
         if (!liveReady) return false
+        if (nowMs() >= expiresAtMs) return false
         return offer === request.offer && generation == request.generation &&
             expectedRecipient == request.recipient && sent && !done
     }

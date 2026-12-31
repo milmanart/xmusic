@@ -100,6 +100,11 @@ class HttpGoogleJwksFetcher(
  */
 class GoogleIdTokenVerifier(
     private val jwksFetcher: GoogleJwksFetcher = HttpGoogleJwksFetcher(),
+    /**
+     * Explicitly allowlisted authorized presenters (`azp`) distinct from the expected web audience, e.g. the
+     * registered Android OAuth client for hybrid Credential Manager tokens. Values must be exact client ids.
+     */
+    private val allowedPresenters: Set<String> = emptySet(),
     private val nowMs: () -> Long = { System.currentTimeMillis() },
 ) {
     private val json = Json { ignoreUnknownKeys = true }
@@ -176,7 +181,8 @@ class GoogleIdTokenVerifier(
         }
         if (payload.containsKey("azp")) {
             val azp = stringValue(payload, "azp") ?: return false
-            if (azp != expectedAud) return false
+            if (azp.isBlank()) return false
+            if (azp != expectedAud && azp !in allowedPresenters) return false
         }
 
         val tokenNonce = stringValue(payload, "nonce") ?: return false

@@ -55,7 +55,15 @@ fun parseYtSyncUri(raw: String): YtSyncPayload? = runCatching {
 }.getOrNull()
 
 /** A short-lived offer of a YouTube Music session: the QR another device scans to pull it. */
-class YtSyncOffer(val deviceId: String, val sid: String, val key: ByteArray, val uri: String)
+class YtSyncOffer(val deviceId: String, val sid: String, val key: ByteArray, uri: String) {
+    /** Retired (nulled) as soon as the single request consumes the key so the encoded key is not retained. */
+    @Volatile
+    var uri: String? = uri
+
+    internal fun retireUri() {
+        uri = null
+    }
+}
 
 /** Builds the `xmusic://yt-sync?d=<device_id>&s=<sid>&k=<base64url_32B>` QR payload. */
 fun createYtSyncOffer(deviceId: String): YtSyncOffer {

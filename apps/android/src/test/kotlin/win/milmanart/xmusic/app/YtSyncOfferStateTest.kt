@@ -17,6 +17,12 @@ class YtSyncOfferStateTest {
         val request = assertNotNull(state.beginRequest(from = "d_pc", sid = offer.sid, liveReady = true))
         assertTrue(state.requestStillValid(request, liveReady = true))
         assertTrue(offer.key.all { it == 0.toByte() }, "offer key must be wiped immediately on beginRequest")
+        assertNull(offer.uri, "encoded-key URI must be retired on consumption")
+        assertNull(state.snapshotUi().uri, "UI must not retain the consumed URI")
+        // Expiry makes a pending final delivery invalid even without waiting for the ticker.
+        now += 180_001L
+        assertFalse(state.requestStillValid(request, liveReady = true), "expired request must not pass final gate")
+        now -= 180_001L
         assertTrue(request.key.any { it != 0.toByte() }, "one-shot request copy must still hold the key for sealing")
         assertFalse(state.beginRequest(from = "d_other", sid = offer.sid, liveReady = true) != null, "one request per code")
 

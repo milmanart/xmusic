@@ -22,6 +22,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.getValue
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -81,6 +84,39 @@ internal class PendingBackupPassword {
     }
 }
 
+/**
+ * Launches backup work that owns [password]; the array is wiped in a finally block and again from job completion
+ * so cancellation before the coroutine body starts and throwing failure reporters cannot leave it in memory.
+ */
+internal fun launchBackupPasswordWork(
+    scope: CoroutineScope,
+    dispatcher: CoroutineDispatcher,
+    password: CharArray,
+    onFailure: (Throwable) -> Unit,
+    block: suspend () -> Unit,
+): Job {
+    val job = try {
+        scope.launch(dispatcher) {
+            try {
+                try {
+                    block()
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    runCatching { onFailure(t) }
+                }
+            } finally {
+                password.fill('\u0000')
+            }
+        }
+    } catch (t: Throwable) {
+        password.fill('\u0000')
+        throw t
+    }
+    job.invokeOnCompletion { password.fill('\u0000') }
+    return job
+}
+
 /** Telemetry for failed analytics backup operations: class name only, never raw exception messages. */
 internal fun backupFailureTelemetryPayload(err: Throwable) = buildJsonObject {
     put("errorType", err::class.simpleName)
@@ -102,8 +138,17 @@ class MainActivity : ComponentActivity() {
         val pw = pendingBackupPassword.consume(uriPresent = targetUri != null)
         if (pw == null || targetUri == null) return@registerForActivityResult
         val app = application as XMusicApp
-        lifecycleScope.launch(Dispatchers.IO) {
-            runCatching {
+        runCatching {
+            launchBackupPasswordWork(
+                scope = lifecycleScope,
+                dispatcher = Dispatchers.IO,
+                password = pw,
+                onFailure = { err ->
+                    Telemetry.log("backup_export", source = "SETTINGS", label = "failed", payload = backupFailureTelemetryPayload(err))
+                    StructuredLog.record(DiagCode.BACKUP_ERR, DiagSeverity.ERROR, mapOf("stage" to "export", "cls" to (err::class.simpleName ?: "Err")), Platform.monoMs(), Platform.nowMs())
+                    app.player.showToast(tr("Ошибка экспорта копии", "Backup export failed"))
+                },
+            ) {
                 app.flushTelemetry()
                 val snap = app.personalizationStore.exportSnapshot(Platform.nowMs())
                 val enc = AnalyticsBackupCrypto.encrypt(snap, pw)
@@ -116,21 +161,25 @@ class MainActivity : ComponentActivity() {
                     put("examples", snap.trainingExamples.size)
                 })
                 app.player.showToast(tr("Копия истории сохранена", "History backup saved"))
-            }.onFailure { err ->
-                Telemetry.log("backup_export", source = "SETTINGS", label = "failed", payload = backupFailureTelemetryPayload(err))
-                StructuredLog.record(DiagCode.BACKUP_ERR, DiagSeverity.ERROR, mapOf("stage" to "export", "cls" to (err::class.simpleName ?: "Err")), Platform.monoMs(), Platform.nowMs())
-                app.player.showToast(tr("Ошибка экспорта копии", "Backup export failed"))
             }
-            pw.fill('\u0000')
-        }
+        }.onFailure { pw.fill('\u0000') }
     }
     private val importBackupLauncher = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         val targetUri = uri
         val pw = pendingBackupPassword.consume(uriPresent = targetUri != null)
         if (pw == null || targetUri == null) return@registerForActivityResult
         val app = application as XMusicApp
-        lifecycleScope.launch(Dispatchers.IO) {
-            runCatching {
+        runCatching {
+            launchBackupPasswordWork(
+                scope = lifecycleScope,
+                dispatcher = Dispatchers.IO,
+                password = pw,
+                onFailure = { err ->
+                    Telemetry.log("backup_import", source = "SETTINGS", label = "failed", payload = backupFailureTelemetryPayload(err))
+                    StructuredLog.record(DiagCode.BACKUP_ERR, DiagSeverity.ERROR, mapOf("stage" to "import", "cls" to (err::class.simpleName ?: "Err")), Platform.monoMs(), Platform.nowMs())
+                    app.player.showToast(tr("Ошибка восстановления копии", "Backup restore failed"))
+                },
+            ) {
                 app.flushTelemetry()
                 val bytes = contentResolver.openInputStream(targetUri)?.use { it.readBytes() } ?: error("cannot open input stream")
                 val snap = AnalyticsBackupCrypto.decrypt(bytes, pw)
@@ -144,13 +193,8 @@ class MainActivity : ComponentActivity() {
                     put("choices", snap.choices.size)
                 })
                 app.player.showToast(tr("Импортировано: ${res.added} (дублей: ${res.skippedDuplicates})", "Imported: ${res.added} (skipped: ${res.skippedDuplicates})"))
-            }.onFailure { err ->
-                Telemetry.log("backup_import", source = "SETTINGS", label = "failed", payload = backupFailureTelemetryPayload(err))
-                StructuredLog.record(DiagCode.BACKUP_ERR, DiagSeverity.ERROR, mapOf("stage" to "import", "cls" to (err::class.simpleName ?: "Err")), Platform.monoMs(), Platform.nowMs())
-                app.player.showToast(tr("Ошибка восстановления копии", "Backup restore failed"))
             }
-            pw.fill('\u0000')
-        }
+        }.onFailure { pw.fill('\u0000') }
     }
     private val exportActionLogLauncher = registerForActivityResult(ActivityResultContracts.CreateDocument("application/x-ndjson")) { uri ->
         if (uri == null) return@registerForActivityResult
@@ -171,6 +215,12 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onDestroy() {
+        // Leaving the activity while the SAF picker is outstanding must not retain the pending password.
+        pendingBackupPassword.clear()
+        super.onDestroy()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
@@ -179,8 +229,17 @@ class MainActivity : ComponentActivity() {
         // Debug-only WebView cookie probe: run the probe without bringing up the full app UI/connect/Google flows.
         if (BuildConfig.DEV_EXTRAS) {
             intent?.getStringExtra("cookie_cleanup_probe")?.takeIf { it.isNotBlank() }?.let { mode ->
-                app.debugWebViewCookieCleanupProbe(mode)
-                setContent { }
+                val probeWebView = android.webkit.WebView(this)
+                val probeRoot = android.widget.FrameLayout(this)
+                probeRoot.addView(
+                    probeWebView,
+                    android.widget.FrameLayout.LayoutParams(
+                        android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
+                        android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
+                    ),
+                )
+                setContentView(probeRoot)
+                app.debugWebViewCookieCleanupProbe(mode, probeWebView)
                 return
             }
         }
@@ -278,10 +337,17 @@ class MainActivity : ComponentActivity() {
                     isExport = mode == "export",
                     onDismiss = { passwordDialogMode = null },
                     onConfirm = { pwText ->
-                        pendingBackupPassword.set(pwText.toCharArray())
+                        val chars = pwText.toCharArray()
+                        pendingBackupPassword.set(chars)
                         passwordDialogMode = null
-                        if (mode == "export") exportBackupLauncher.launch("xmusic-analytics.xmbk")
-                        else importBackupLauncher.launch(arrayOf("*/*"))
+                        runCatching {
+                            if (mode == "export") exportBackupLauncher.launch("xmusic-analytics.xmbk")
+                            else importBackupLauncher.launch(arrayOf("*/*"))
+                        }.onFailure { err ->
+                            pendingBackupPassword.clear()
+                            chars.fill('\u0000')
+                            xlog("backup picker launch failed (${err::class.simpleName ?: "error"})")
+                        }
                     },
                 )
             }

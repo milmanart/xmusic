@@ -60,7 +60,7 @@ class QrSyncTest {
     @Test
     fun theOfferQrIsReadableByTheScanner() {
         val offer = createYtSyncOffer("d_phone42")
-        val parsed = parseYtSyncUri(offer.uri)
+        val parsed = parseYtSyncUri(assertNotNull(offer.uri))
         assertNotNull(parsed)
         assertEquals("d_phone42", parsed.deviceId)
         assertEquals(offer.sid, parsed.sid)

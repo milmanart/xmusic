@@ -320,7 +320,7 @@ class DesktopYtSyncTest {
 
         // QR offer URI round-trip and malformed rejects.
         val offer = createYtSyncOffer("pc1")
-        val parsed = assertNotNull(parseYtSyncUri(offer.uri))
+        val parsed = assertNotNull(parseYtSyncUri(assertNotNull(offer.uri)))
         assertEquals("pc1", parsed.deviceId)
         assertEquals(offer.sid, parsed.sid)
         assertTrue(offer.key.contentEquals(parsed.key))
@@ -364,6 +364,7 @@ class DesktopYtSyncTest {
                 // The phone decrypts with sender=pc1 and receiver=phone1.
                 assertEquals(cookies, decryptYtSync(parsed.key, parsed.sid, "pc1", "phone1", challenge, nonce, ct))
                 assertTrue(awaitTrue(2_000) { host.ui.value.sent })
+                assertNull(host.ui.value.uri, "consuming the request must retire the encoded-key URI")
                 val spentKey = assertNotNull(host.activeOfferKeyForTest(), "offer material may remain for ACK tracking")
                 assertTrue(spentKey.all { it == 0.toByte() }, "key must be wiped as soon as the single request copies it")
 
@@ -439,7 +440,7 @@ class DesktopYtSyncTest {
                         true
                     },
                 )
-                val result = host.receiveFromUri(offer.uri)
+                val result = host.receiveFromUri(assertNotNull(offer.uri))
                 assertTrue(result.isSuccess, "receiveFromUri failed: ${result.exceptionOrNull()?.message}")
                 assertEquals(cookies, result.getOrNull())
                 assertEquals(cookies, received)
@@ -602,7 +603,8 @@ class DesktopYtSyncTest {
                 })
                 delay(250)
                 assertFalse(host.ui.value.done, "ACK from another device must be ignored")
-                assertNotNull(host.ui.value.uri)
+                assertNull(host.ui.value.uri, "URI stays retired after consumption")
+                assertNotNull(host.activeOfferKeyForTest())
 
                 // Wrong sid from the expected peer is ignored.
                 broker.push(buildJsonObject {
@@ -613,7 +615,8 @@ class DesktopYtSyncTest {
                 })
                 delay(250)
                 assertFalse(host.ui.value.done, "ACK with a different sid must be ignored")
-                assertNotNull(host.ui.value.uri)
+                assertNull(host.ui.value.uri, "URI stays retired after consumption")
+                assertNotNull(host.activeOfferKeyForTest())
 
                 // Matching ACK completes the offer and removes its material.
                 broker.push(buildJsonObject {
@@ -685,6 +688,64 @@ class DesktopYtSyncTest {
     }
 
     @Test
+    fun finalSealedDeliveryIsGatedAcrossCancelExpiryAndReconnect() = runBlocking {
+        for (scenario in listOf("cancel", "expire", "reconnect")) {
+            YtSyncTestBroker().use { broker ->
+                val (client, http) = connectPc(broker)
+                val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+                try {
+                    val cookies = "__Secure-3PAPISID=abc; SAPISID=def"
+                    val host = DesktopYtSyncHost(client, scope, { cookies }, { true })
+                    var now = 1_000_000L
+                    host.nowMs = { now }
+                    host.start()
+                    host.show()
+                    val parsed = assertNotNull(parseYtSyncUri(assertNotNull(host.ui.value.uri)))
+                    val entered = CompletableDeferred<Unit>()
+                    val release = CompletableDeferred<Unit>()
+                    host.beforeFinalDeliveryForTest = {
+                        entered.complete(Unit)
+                        release.await()
+                    }
+                    broker.push(buildJsonObject {
+                        put("t", "yt.sync.req")
+                        put("from", "phone1")
+                        put("id", 71)
+                        put("sid", parsed.sid)
+                        put("challenge", "ch-gate-$scenario")
+                    })
+                    withTimeout(5_000) { entered.await() }
+                    when (scenario) {
+                        "cancel" -> host.cancel()
+                        "expire" -> now += 90_001L
+                        "reconnect" -> {
+                            val oldTicket = client.syncSession.value
+                            broker.dropConnections()
+                            assertTrue(
+                                awaitTrue(5_000) {
+                                    val cur = client.syncSession.value
+                                    cur != null && cur !== oldTicket && client.ui.value.ready
+                                },
+                                "client should reconnect with a new ticket",
+                            )
+                        }
+                    }
+                    release.complete(Unit)
+                    delay(400)
+                    assertTrue(
+                        broker.framesOfType("yt.sync.res").isEmpty(),
+                        "$scenario must drop final sealed delivery instead of sending: ${broker.framesOfType("yt.sync.res")}",
+                    )
+                } finally {
+                    scope.cancel()
+                    client.close()
+                    http.close()
+                }
+            }
+        }
+    }
+
+    @Test
     fun receiveRefusesChangedTicketAndRedactsFailure() = runBlocking {
         YtSyncTestBroker().use { broker ->
             val (client, http) = connectPc(broker)
@@ -709,7 +770,7 @@ class DesktopYtSyncTest {
                     })
                 }
                 val offer = createYtSyncOffer("phone1")
-                val result = host.receiveFromUri(offer.uri)
+                val result = host.receiveFromUri(assertNotNull(offer.uri))
                 assertTrue(result.isFailure)
                 assertEquals(0, applied, "failed receive must never apply cookies")
                 val message = result.exceptionOrNull()?.message.orEmpty()
@@ -724,7 +785,7 @@ class DesktopYtSyncTest {
                 broker.onYtSyncReq = { _, _ -> reqReceived.complete(Unit) }
                 val oldTicket = client.syncSession.value
                 assertNotNull(oldTicket)
-                val pending = async { host.receiveFromUri(createYtSyncOffer("phone1").uri) }
+                val pending = async { host.receiveFromUri(assertNotNull(createYtSyncOffer("phone1").uri)) }
                 withTimeout(3_000) { reqReceived.await() }
                 broker.dropConnections()
                 assertTrue(
@@ -847,7 +908,7 @@ class DesktopYtSyncTest {
                     onCookiesReceived = { applied++; true },
                 )
                 val selfOffer = createYtSyncOffer("pc1")
-                val result = host.receiveFromUri(selfOffer.uri)
+                val result = host.receiveFromUri(assertNotNull(selfOffer.uri))
                 assertTrue(result.isFailure, "self-transfer must be rejected")
                 assertEquals(
                     tr(
@@ -896,7 +957,7 @@ class DesktopYtSyncTest {
                     cookiesProvider = { null },
                     onCookiesReceived = { throw IllegalStateException("SAPISID=SECRET_TOKEN_LEAK boom") },
                 )
-                val result = host.receiveFromUri(offer.uri)
+                val result = host.receiveFromUri(assertNotNull(offer.uri))
                 assertTrue(result.isFailure)
                 val message = result.exceptionOrNull()?.message.orEmpty()
                 assertFalse("SECRET_TOKEN_LEAK" in message || "SAPISID" in message, "raw exception leaked: $message")

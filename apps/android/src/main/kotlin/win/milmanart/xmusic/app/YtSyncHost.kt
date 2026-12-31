@@ -28,6 +28,8 @@ class YtSyncHost(private val app: XMusicApp) {
     private var offerTicket: ConnectClient.SyncSession? = null
     private var offerEpoch = 0L
     private var stopped = false
+    /** Deterministic test seam invoked before final `yt.sync.res` delivery. */
+    internal var beforeFinalDeliveryForTest: (suspend () -> Unit)? = null
 
     private val _ui = MutableStateFlow(YtSyncOfferUi())
     val ui: StateFlow<YtSyncOfferUi> = _ui.asStateFlow()
@@ -129,6 +131,7 @@ class YtSyncHost(private val app: XMusicApp) {
     private fun liveReadyLocked(): Boolean {
         if (stopped) return false
         val held = state.offer ?: return false
+        if (!state.isLiveNow()) return false
         val ui = app.connect.ui.value
         val deviceId = ui.deviceId?.takeIf { it.isNotBlank() } ?: return false
         if (!ui.linked || !ui.ready || deviceId != held.deviceId) return false
@@ -140,14 +143,21 @@ class YtSyncHost(private val app: XMusicApp) {
 
     private fun onRequest(from: String, reqId: Int, sid: String, challenge: String) {
         val request: YtSyncOfferState.HeldRequest
+        val pinnedTicket: ConnectClient.SyncSession
         synchronized(lock) {
             val live = liveReadyLocked()
-            val begun = state.beginRequest(from, sid, live)
+            val ticket = offerTicket
+            if (!live || ticket == null) {
+                scope.launch { app.connect.sendYtSyncRes(from, reqId, sid, error = "expired") }
+                return
+            }
+            val begun = state.beginRequest(from, sid, live = true)
             if (begun == null) {
                 scope.launch { app.connect.sendYtSyncRes(from, reqId, sid, error = "expired") }
                 return
             }
             request = begun
+            pinnedTicket = ticket
             _ui.value = state.snapshotUi()
         }
         val sendJob = scope.launch(Dispatchers.IO) {
@@ -164,10 +174,27 @@ class YtSyncHost(private val app: XMusicApp) {
                     return@launch
                 }
                 val stillValid = synchronized(lock) {
-                    liveReadyLocked() && state.requestStillValid(request, true)
+                    liveReadyLocked() && state.requestStillValid(request, liveReady = true)
                 }
                 if (stillValid) {
-                    scope.launch { app.connect.sendYtSyncRes(from, reqId, sid, nonce = sealed.first, ct = sealed.second) }
+                    scope.launch {
+                        beforeFinalDeliveryForTest?.invoke()
+                        // Pin delivery to the original live ticket and revalidate cancel/expiry/reconnect immediately
+                        // before writing so a replacement socket never receives the old sealed session.
+                        app.connect.sendYtSyncRes(
+                            from,
+                            reqId,
+                            sid,
+                            nonce = sealed.first,
+                            ct = sealed.second,
+                            expectedSession = pinnedTicket,
+                            authorize = {
+                                synchronized(lock) {
+                                    liveReadyLocked() && state.requestStillValid(request, liveReady = true)
+                                }
+                            },
+                        )
+                    }
                 }
             } finally {
                 request.key.fill(0)

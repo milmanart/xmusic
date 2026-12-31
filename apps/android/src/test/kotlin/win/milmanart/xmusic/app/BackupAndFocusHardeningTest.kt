@@ -1,5 +1,11 @@
 package win.milmanart.xmusic.app
 
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.runBlocking
+import kotlin.coroutines.CoroutineContext
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -96,6 +102,57 @@ class BackupAndFocusHardeningTest {
         assertTrue(assertNotNull(rawCopy).isNotEmpty())
         assertTrue(assertNotNull(rawRef).all { it == 0.toByte() }, "raw PBKDF2 key bytes must be zeroed")
         assertTrue(assertNotNull(rawCopy).contentEquals(key.encoded), "returned AES key must remain usable")
+    }
+
+    @Test
+    fun backupPasswordWorkWipesOnCancellationBeforeEntryAndThrowingFailureReporter() {
+        val queued = ArrayDeque<Runnable>()
+        val queueDispatcher = object : CoroutineDispatcher() {
+            override fun dispatch(context: CoroutineContext, block: Runnable) {
+                queued.addLast(block)
+            }
+        }
+        val cancelled = "cancel-before-entry".toCharArray()
+        val scope = CoroutineScope(SupervisorJob() + queueDispatcher)
+        var bodyRan = false
+        val job = launchBackupPasswordWork(
+            scope = scope,
+            dispatcher = queueDispatcher,
+            password = cancelled,
+            onFailure = {},
+        ) {
+            bodyRan = true
+            error("body must not run after cancellation")
+        }
+        job.cancel()
+        while (queued.isNotEmpty()) queued.removeFirst().run()
+        assertFalse(bodyRan, "cancelled continuation must not enter the block")
+        assertTrue(cancelled.all { it == '\u0000' }, "cancellation before entry must still wipe the password")
+
+        val failed = "failure-report-secret".toCharArray()
+        val failScope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        var reported = 0
+        val failJob = launchBackupPasswordWork(
+            scope = failScope,
+            dispatcher = Dispatchers.Unconfined,
+            password = failed,
+            onFailure = {
+                reported++
+                throw IllegalStateException("failure reporter threw")
+            },
+        ) {
+            throw IllegalStateException("backup operation failed")
+        }
+        runBlocking { failJob.join() }
+        assertEquals(1, reported)
+        assertTrue(failed.all { it == '\u0000' }, "throwing failure reporter must not skip password cleanup")
+
+        val pending = PendingBackupPassword()
+        val outstanding = "outstanding-picker-secret".toCharArray()
+        pending.set(outstanding)
+        pending.clear()
+        assertTrue(outstanding.all { it == '\u0000' }, "destroying activity must clear outstanding picker password")
+        assertNull(pending.consume(uriPresent = true))
     }
 
     @Test

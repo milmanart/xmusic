@@ -18,6 +18,8 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.os.Build
 import android.webkit.CookieManager
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import win.milmanart.xmusic.Platform
 import win.milmanart.xmusic.noRedirectHttpClient
 import win.milmanart.xmusic.app.audiomood.AndroidAudioMoodAnalyzer
@@ -40,6 +42,7 @@ import win.milmanart.xmusic.capability.CapabilityRegistry
 import win.milmanart.xmusic.capability.FeatureKey
 import win.milmanart.xmusic.capability.FeatureState
 import win.milmanart.xmusic.capability.ReasonCode
+import win.milmanart.xmusic.connect.CONNECT_SIGNOUT_PENDING_KEY_PREFIX
 import win.milmanart.xmusic.connect.ConnectClient
 import win.milmanart.xmusic.connect.DeviceInfo
 import win.milmanart.xmusic.connect.connectHttpClient
@@ -64,6 +67,102 @@ import win.milmanart.xmusic.app.update.Updater
 import win.milmanart.xmusic.tr
 import win.milmanart.xmusic.ui.FocusHostUi
 import win.milmanart.xmusic.ui.SubtitleTranslator
+
+/**
+ * Small main-thread WebView bridge for the emulator probe: loads an HTTPS-origin page without network resources and
+ * reads/writes one localStorage key so the harness can verify persistence and deletion across real process restarts.
+ */
+private data class ProbeStorageRead(val ok: Boolean, val value: String?)
+
+private class ProbeWebStorageWindow(
+    private val webView: WebView?,
+    private val handler: android.os.Handler,
+) {
+    private var ready = false
+    private val pending = ArrayList<() -> Unit>()
+
+    fun prepare(onReady: () -> Unit) {
+        val wv = webView ?: return onReady()
+        if (ready) return onReady()
+        pending.add(onReady)
+        if (pending.size > 1) return
+        runCatching {
+            wv.settings.apply {
+                javaScriptEnabled = true
+                domStorageEnabled = true
+                databaseEnabled = true
+                allowFileAccess = false
+                allowContentAccess = false
+            }
+            wv.webViewClient = object : WebViewClient() {
+                override fun onPageFinished(view: WebView?, url: String?) {
+                    if (!ready) {
+                        ready = true
+                        val callbacks = pending.toList()
+                        pending.clear()
+                        handler.post { callbacks.forEach { runCatching { it() } } }
+                    }
+                }
+            }
+            wv.loadDataWithBaseURL(
+                "https://music.youtube.com/",
+                "<!doctype html><html><body></body></html>",
+                "text/html",
+                "utf-8",
+                null,
+            )
+        }.onFailure {
+            pending.clear()
+            onReady()
+        }
+    }
+
+    private fun jsString(value: String): String =
+        "'" + value.replace("\\", "\\\\").replace("'", "\\'") + "'"
+
+    private fun decodeString(raw: String?): String? {
+        val text = raw?.trim() ?: return null
+        if (text == "null") return null
+        if (text.length >= 2 && text.startsWith('"') && text.endsWith('"')) {
+            return runCatching {
+                org.json.JSONTokener(text).nextValue() as? String
+            }.getOrNull()
+        }
+        return text
+    }
+
+    private fun decodeRead(raw: String?): ProbeStorageRead {
+        val text = raw?.trim() ?: return ProbeStorageRead(false, null)
+        if (text == "null") return ProbeStorageRead(true, null)
+        val value = decodeString(text) ?: return ProbeStorageRead(false, null)
+        return ProbeStorageRead(true, value)
+    }
+
+    fun read(key: String, onResult: (ProbeStorageRead) -> Unit) {
+        val wv = webView
+        if (wv == null) {
+            onResult(ProbeStorageRead(false, null))
+            return
+        }
+        val js = "(function(){try{return localStorage.getItem(${jsString(key)})}catch(e){return null}})()"
+        runCatching {
+            wv.evaluateJavascript(js) { raw -> handler.post { onResult(decodeRead(raw)) } }
+        }.onFailure { onResult(ProbeStorageRead(false, null)) }
+    }
+
+    fun write(key: String, value: String, onResult: (Boolean) -> Unit) {
+        val wv = webView
+        if (wv == null) {
+            onResult(false)
+            return
+        }
+        val js = "(function(){try{localStorage.setItem(${jsString(key)},${jsString(value)});" +
+            "return localStorage.getItem(${jsString(key)})}catch(e){return null}})()"
+        runCatching {
+            wv.evaluateJavascript(js) { raw -> handler.post { onResult(decodeString(raw) == value) } }
+        }.onFailure { onResult(false) }
+    }
+}
 
 /** Service data only (theme, quality, YouTube visitorData); audio never goes here. */
 class SharedPrefs(c: Context) : Prefs {
@@ -180,23 +279,41 @@ class XMusicApp : Application() {
      * on the API-36 emulator: seeds a probe cookie via the real WebView CookieManager, runs the production cleanup
      * path, then verifies after force-stop/process restart that the cookie stays removed.
      */
-    fun debugWebViewCookieCleanupProbe(mode: String) {
+    fun debugWebViewCookieCleanupProbe(mode: String, probeWebView: WebView? = null) {
         val url = "https://music.youtube.com"
         val probeCookie = "xmusic_probe_cookie=1"
+        val storageKey = "xmusic_probe_storage"
+        val storageValue = "1"
         // Persistent cookie (expiry present): must survive a process restart before cleanup is tested.
         val probeSetCookie = "$probeCookie; Max-Age=86400; Expires=Wed, 31 Dec 2099 23:59:59 GMT; Path=/"
         fun hasProbeCookie(): Boolean? = runCatching {
             CookieManager.getInstance().getCookie(url)?.contains(probeCookie) == true
         }.getOrNull()
-        fun logCleanup(prefix: String, report: CookieCleanupReport) {
+        val handler = android.os.Handler(android.os.Looper.getMainLooper())
+        val webStorage = ProbeWebStorageWindow(probeWebView, handler)
+        fun logCleanup(prefix: String, report: CookieCleanupReport, storageRemaining: Boolean) {
             val remaining = hasProbeCookie()
             xlog(
                 "cookie_probe: $prefix requested=${report.requested} completed=${report.completed} " +
                     "flushed=${report.flushed} removedAny=${report.removedAny} " +
-                    "webStorageCleared=${report.webStorageCleared} ok=${report.ok} remaining=$remaining",
+                    "webStorageCleared=${report.webStorageCleared} ok=${report.ok} remaining=$remaining " +
+                    "storage_remaining=$storageRemaining",
             )
         }
-        val handler = android.os.Handler(android.os.Looper.getMainLooper())
+        fun pollStorageCleared(remaining: Int, onDone: (Boolean) -> Unit) {
+            webStorage.read(storageKey) { storageAfter ->
+                when {
+                    storageAfter.ok && storageAfter.value == null -> onDone(false)
+                    remaining <= 0 -> onDone(true)
+                    else -> handler.postDelayed({ pollStorageCleared(remaining - 1, onDone) }, 200)
+                }
+            }
+        }
+        fun logCleanupAfterStorage(prefix: String, report: CookieCleanupReport) {
+            // WebStorage.deleteAllData is asynchronous inside Chromium; poll briefly for the JS-visible removal.
+            // Fail closed: after the bounded wait an unreadable or still-present probe counts as remaining storage.
+            pollStorageCleared(15) { storageRemaining -> logCleanup(prefix, report, storageRemaining) }
+        }
         fun afterStartupCleanup(action: () -> Unit) {
             var attempts = 0
             fun poll() {
@@ -206,8 +323,8 @@ class XMusicApp : Application() {
         }
         when (mode) {
             "seed" -> {
-                // Let the normal startup sweep finish first, then seed a persistent cookie and arm the two
-                // debug-only startup-sweep skips needed to observe survival and post-cleanup deletion on restarts.
+                // Let the normal startup sweep finish first, then seed a persistent cookie + localStorage and arm the
+                // two debug-only startup-sweep skips needed to observe survival and deletion on restarts.
                 afterStartupCleanup {
                     val seededWrite = runCatching {
                         val cm = CookieManager.getInstance()
@@ -215,29 +332,50 @@ class XMusicApp : Application() {
                         cm.flush()
                         true
                     }.getOrDefault(false)
-                    handler.postDelayed({
-                        val present = hasProbeCookie()
-                        val seeded = seededWrite && present == true
-                        val skipRestarts = if (seeded && runCatching {
-                                prefs.putDurable(PREF_DEBUG_COOKIE_PROBE_SKIP_SWEEPS, "2")
-                            }.getOrDefault(false)
-                        ) 2 else 0
-                        xlog("cookie_probe: seed seeded=$seeded present=$present skip_restarts=$skipRestarts")
-                    }, 300)
+                    webStorage.prepare {
+                        webStorage.write(storageKey, storageValue) { storageWritten ->
+                            handler.postDelayed({
+                                val present = hasProbeCookie()
+                                val seeded = seededWrite && present == true
+                                webStorage.read(storageKey) { storageRead ->
+                                    val storageSeeded = storageWritten && storageRead.ok &&
+                                        storageRead.value == storageValue
+                                    val skipRestarts = if (seeded && storageSeeded && runCatching {
+                                            prefs.putDurable(PREF_DEBUG_COOKIE_PROBE_SKIP_SWEEPS, "2")
+                                        }.getOrDefault(false)
+                                    ) 2 else 0
+                                    xlog(
+                                        "cookie_probe: seed seeded=$seeded present=$present " +
+                                            "storage_seeded=$storageSeeded skip_restarts=$skipRestarts",
+                                    )
+                                }
+                            }, 1_200)
+                        }
+                    }
                 }
             }
             "survive" -> {
                 handler.postDelayed({
-                    val present = hasProbeCookie()
-                    xlog("cookie_probe: survive present=$present")
-                    cleanupWebViewCookies { report -> logCleanup("cleanup", report) }
+                    webStorage.prepare {
+                        val cookiePresent = hasProbeCookie()
+                        webStorage.read(storageKey) { storageNow ->
+                            val storagePresent: Boolean? = if (storageNow.ok) storageNow.value == storageValue else null
+                            xlog("cookie_probe: survive present=$cookiePresent storage_present=$storagePresent")
+                            cleanupWebViewCookies { report -> logCleanupAfterStorage("cleanup", report) }
+                        }
+                    }
                 }, 300)
             }
             "verify" -> {
                 handler.postDelayed({
-                    val present = hasProbeCookie()
-                    xlog("cookie_probe: verify present=$present")
-                    cleanupWebViewCookies { report -> logCleanup("verify_cleanup", report) }
+                    webStorage.prepare {
+                        val cookiePresent = hasProbeCookie()
+                        webStorage.read(storageKey) { storageNow ->
+                            val storagePresent: Boolean? = if (storageNow.ok) storageNow.value == storageValue else null
+                            xlog("cookie_probe: verify present=$cookiePresent storage_present=$storagePresent")
+                            cleanupWebViewCookies { report -> logCleanupAfterStorage("verify_cleanup", report) }
+                        }
+                    }
                 }, 300)
             }
             else -> xlog("cookie_probe: ignored mode")
@@ -472,7 +610,6 @@ class XMusicApp : Application() {
         Thread({ LocalFocusEngine.pruneStaleFiles(this) }, "xmusic-prune").apply { isDaemon = true }.start()
         startAutoSave()
         startAnalyticsUpload()
-        connect.onPrefsState = { msg -> applyRemotePrefs(msg) }
         startPrefsSyncLoop()
         audioMood.start()
         startCapabilityPublishing()
@@ -811,20 +948,98 @@ class XMusicApp : Application() {
             if (valid == null) xlog("connect: ignored invalid broker URL")
         }
 
-    private val connectSecrets: DurableKeystoreSecretStore by lazy {
-        val endpointUrl = validatedConnectUrl() ?: DEFAULT_URL
-        connectScopedSecretStore(this, AndroidConnectConfig.endpointId(endpointUrl))
-    }
+    private data class ConnectBinding(
+        val endpointUrl: String?,
+        val endpointId: String?,
+        val client: ConnectClient,
+        val close: () -> Unit,
+    )
 
-    /** The Connect link (docs/ARCHITECTURE.md §6): one per app, created and started with the first access. */
-    val connect: ConnectClient by lazy {
-        ConnectClient(
-            http = connectHttpClient(),
-            secrets = connectSecrets,
+    private val connectBindingLock = Any()
+    @Volatile private var connectBinding: ConnectBinding? = null
+
+    /**
+     * The Connect link (docs/ARCHITECTURE.md §6): URL, credential store and pending sign-out marker are bound to one
+     * immutable endpoint snapshot. Changing the configured endpoint closes the old client and creates a new one with
+     * the new endpoint's storage/key, so credentials can never cross broker boundaries.
+     */
+    val connect: ConnectClient
+        get() {
+            val endpointUrl = validatedConnectUrl()
+            val endpointId = endpointUrl?.let { AndroidConnectConfig.endpointId(it) }
+            val current = connectBinding
+            if (current != null && current.endpointUrl == endpointUrl && current.endpointId == endpointId) {
+                return current.client
+            }
+            synchronized(connectBindingLock) {
+                val existing = connectBinding
+                if (existing != null && existing.endpointUrl == endpointUrl && existing.endpointId == endpointId) {
+                    return existing.client
+                }
+                val http = connectHttpClient()
+                val client = buildConnectClient(endpointUrl, endpointId, http)
+                val binding = ConnectBinding(
+                    endpointUrl = endpointUrl,
+                    endpointId = endpointId,
+                    client = client,
+                    close = {
+                        runCatching { client.close() }
+                        runCatching { http.close() }
+                    },
+                )
+                connectBinding = binding
+                if (existing != null) {
+                    runCatching { player.detachConnect(existing.client) }
+                    existing.close()
+                }
+                return client
+            }
+        }
+
+    private fun buildConnectClient(
+        endpointUrl: String?,
+        endpointId: String?,
+        http: io.ktor.client.HttpClient,
+    ): ConnectClient {
+        val pendingPrefix = CONNECT_SIGNOUT_PENDING_KEY_PREFIX
+        val scopedMarkerKey = if (endpointId != null) "$pendingPrefix.$endpointId" else "$pendingPrefix.disabled"
+        if (endpointId != null) {
+            // Old builds kept one global marker. Recovery is all-or-nothing across legacy/scoped credentials; while
+            // it fails, the selected endpoint also stays fail-closed instead of silently consuming another endpoint's
+            // pending sign-out marker.
+            if (prefs.get(pendingPrefix) == "1") {
+                if (recoverLegacyConnectSignOut(this)) {
+                    prefs.putDurable(pendingPrefix, null)
+                } else {
+                    prefs.putDurable(scopedMarkerKey, "1")
+                }
+            }
+        }
+        val defaultEndpointId = AndroidConnectConfig.endpointId(DEFAULT_URL)
+        // Legacy unscoped credentials have no broker provenance; migrate only into the built-in default endpoint.
+        val trustedDefault = endpointId == defaultEndpointId
+        val markerPresent = prefs.get(scopedMarkerKey) == "1"
+        val legacyGlobalPending = prefs.get(pendingPrefix) == "1"
+        val allowLegacyMigration = endpointId != null && trustedDefault && !markerPresent && !legacyGlobalPending
+        val ownsLegacyData = endpointId != null && trustedDefault
+        val secrets = if (endpointUrl != null && endpointId != null) {
+            connectScopedSecretStore(
+                this,
+                endpointId,
+                allowLegacyMigration = allowLegacyMigration,
+                ownsLegacyData = ownsLegacyData,
+            )
+        } else {
+            DisabledConnectSecretStore
+        }
+        return ConnectClient(
+            http = http,
+            secrets = secrets,
             prefs = prefs,
             device = { deviceInfo() },
-            urlProvider = { validatedConnectUrl().orEmpty() },
+            urlProvider = { endpointUrl.orEmpty() },
             userAgent = "xMusic/$version (android)",
+            signOutPendingKey = scopedMarkerKey,
         ).also {
             it.verifyConfigSignature = { body, sigHex ->
                 val pub = win.milmanart.xmusic.app.update.FEED_PUBLIC_KEY_HEX
@@ -838,6 +1053,7 @@ class XMusicApp : Application() {
                 params.forEach { (k, v) -> prefs.put("config.$k", v) }
                 xlog("connect: applied ${params.size} signed config overrides")
             }
+            it.onPrefsState = { msg -> applyRemotePrefs(msg) }
             player.attachConnect(it)
             it.start()
         }
