@@ -204,6 +204,8 @@ suspend fun downloadTrackAudioDetailed(
     quality: Quality,
     maxBytes: Long,
     exclude: Set<FileIdentity> = emptySet(),
+    /** Transport for CDN range GETs; production wires a non-redirecting/no-retry client for consent-bound transfers. */
+    transferHttp: HttpClient = http,
     authorize: () -> Boolean = { true },
     writeChunk: (ByteArray, Int) -> Unit,
 ): DownloadedStream? {
@@ -244,7 +246,7 @@ suspend fun downloadTrackAudioDetailed(
         if (!authorize()) return null
         val end = minOf(offset + DOWNLOAD_CHUNK_BYTES - 1L, totalLength - 1L)
         try {
-            http.prepareGet(stream.url) {
+            transferHttp.prepareGet(stream.url) {
                 header(HttpHeaders.Range, "bytes=$offset-$end")
                 header(HttpHeaders.UserAgent, stream.userAgent)
             }.execute { resp ->
@@ -350,10 +352,12 @@ suspend fun downloadTrackAudio(
     maxBytes: Long,
     writeChunk: (ByteArray, Int) -> Unit,
     authorize: () -> Boolean = { true },
+    transferHttp: HttpClient = http,
 ): Long {
     return try {
         downloadTrackAudioDetailed(
-            yt, http, videoId, quality, maxBytes, authorize = authorize, writeChunk = writeChunk,
+            yt, http, videoId, quality, maxBytes,
+            transferHttp = transferHttp, authorize = authorize, writeChunk = writeChunk,
         )?.bytes ?: 0L
     } catch (_: DownloadRepresentationLost) {
         0L

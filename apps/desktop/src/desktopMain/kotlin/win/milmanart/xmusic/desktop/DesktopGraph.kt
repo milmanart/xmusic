@@ -259,6 +259,12 @@ class DesktopGraph private constructor(
 
     private val folderCommandLock = Any()
     private val folderPublishLock = Any()
+    private val folderCommandSubmitLock = Any()
+    private val folderCommandQueue = DesktopFolderCommandQueue()
+    private var folderCommandAcceptanceClosed = false
+    private var folderCommandConsumerJob: Job? = null
+    /** Test seam: runs once on the graph-owned folder command consumer before it drains (to hold it suspended). */
+    @Volatile internal var folderCommandConsumerPauseForTest: (suspend () -> Unit)? = null
     @Volatile private var folderSelectionEpoch = 0L
     /** Root generation whose transitional snapshot must not inherit transient flags from the previous folder. */
     @Volatile private var folderTransitionGeneration: Long? = null
@@ -271,6 +277,8 @@ class DesktopGraph private constructor(
     @Volatile internal var afterFolderSnapshotComputeForTest: ((DesktopFolderSnapshot) -> Unit)? = null
     /** Test seam: runs before selection completion clears its transitional generation marker. */
     @Volatile internal var beforeFolderTransitionClearForTest: (() -> Unit)? = null
+    internal val folderTransitionMarkerForTest: Long?
+        get() = synchronized(folderCommandLock) { folderTransitionGeneration }
 
     /** Invoked exactly once when shutdown starts so owners can dismiss modal picker requests immediately. */
     @Volatile internal var onShutdownStart: (() -> Unit)? = null
@@ -388,7 +396,7 @@ class DesktopGraph private constructor(
         selectionToken: Long?,
     ): FolderCommandStart? {
         synchronized(folderCommandLock) {
-            if (isShuttingDown()) return null
+            if (isFolderShutdownGateClosed()) return null
             if (expectedGeneration != null && downloads.folderGeneration != expectedGeneration) return null
             if (selectionToken != null && selectionToken != folderSelectionEpoch) return null
             ignoreInvalidRootNotice = false
@@ -405,7 +413,9 @@ class DesktopGraph private constructor(
     private suspend fun finishSelectMusicFolder(start: FolderCommandStart) {
         start.job?.join()
         beforeFolderTransitionClearForTest?.invoke()
-        if (folderTransitionGeneration == start.startedGen) folderTransitionGeneration = null
+        synchronized(folderCommandLock) {
+            if (folderTransitionGeneration == start.startedGen) folderTransitionGeneration = null
+        }
         if (downloads.folderGeneration == start.startedGen) {
             ignoreInvalidRootNotice = false
             folderNoticeOverride = null
@@ -442,7 +452,7 @@ class DesktopGraph private constructor(
 
     private fun startClearMusicFolder(expectedGeneration: Long?): FolderCommandStart? {
         synchronized(folderCommandLock) {
-            if (isShuttingDown()) return null
+            if (isFolderShutdownGateClosed()) return null
             // Obsolete disconnect controls are rejected: a stale generation must not clear a newer root.
             if (expectedGeneration != null && downloads.folderGeneration != expectedGeneration) return null
             val beforeGen = downloads.folderGeneration
@@ -459,7 +469,9 @@ class DesktopGraph private constructor(
 
     private suspend fun finishClearMusicFolder(start: FolderCommandStart) {
         start.job?.join()
-        if (folderTransitionGeneration == start.startedGen) folderTransitionGeneration = null
+        synchronized(folderCommandLock) {
+            if (folderTransitionGeneration == start.startedGen) folderTransitionGeneration = null
+        }
         if (downloads.folderGeneration == start.startedGen) {
             ignoreInvalidRootNotice = false
             folderNoticeOverride = null
@@ -483,7 +495,7 @@ class DesktopGraph private constructor(
 
     private fun startRescanMusicFolder(expectedGeneration: Long?): FolderCommandStart? {
         synchronized(folderCommandLock) {
-            if (isShuttingDown()) return null
+            if (isFolderShutdownGateClosed()) return null
             if (expectedGeneration != null && downloads.folderGeneration != expectedGeneration) return null
             val job = downloads.rescanMusicFolder(expectedGeneration = expectedGeneration) ?: return null
             return FolderCommandStart(job, downloads.folderGeneration)
@@ -509,7 +521,7 @@ class DesktopGraph private constructor(
 
     private fun startSetFolderNetworkFallback(enabled: Boolean, expectedGeneration: Long?): FolderCommandStart? {
         synchronized(folderCommandLock) {
-            if (isShuttingDown()) return null
+            if (isFolderShutdownGateClosed()) return null
             // Every consent mutation is bound to the displayed root generation; stale controls are rejected.
             if (expectedGeneration != null && downloads.folderGeneration != expectedGeneration) return null
             ignoreInvalidRootNotice = false
@@ -589,6 +601,7 @@ class DesktopGraph private constructor(
         get() = synchronized(decoderReprobeLock) { decoderReprobeRunning || decoderReprobeRerun }
     /** Test seam: widen the debounce window so shutdown can be exercised deterministically during a queued probe. */
     @Volatile internal var decoderReprobeDebounceMs: Long = DECODER_REPROBE_DEBOUNCE_MS
+    private var shutdownRequested = false
     private var shutdownStarted = false
     private var shutdownComplete = false
     private val shutdownCompletion = CompletableDeferred<Boolean>()
@@ -1421,14 +1434,26 @@ class DesktopGraph private constructor(
 
     private fun beginShutdown() {
         val launch = synchronized(shutdownLock) {
-            shutdownStarted = true
+            shutdownRequested = true
             shutdownLaunchOnce.compareAndSet(false, true)
         }
         if (!launch) return
+        synchronized(folderCommandSubmitLock) {
+            folderCommandAcceptanceClosed = true
+            folderCommandQueue.close()
+        }
         runCatching { onShutdownStart?.invoke() }
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
             val ok = try {
-                withContext(NonCancellable) { runCleanup() }
+                withContext(NonCancellable) {
+                    // Accepted folder commands are graph-owned: drain them before shutdown begins rejecting
+                    // folder submissions, even if the Compose UI consumer was disposed.
+                    folderCommandQueue.drainPendingUntilEmpty { queued ->
+                        withContext(Dispatchers.IO) { runCatching { queued() } }
+                    }
+                    synchronized(shutdownLock) { shutdownStarted = true }
+                    runCleanup()
+                }
             } catch (t: Throwable) {
                 xlog("desktop: shutdown failed (${t::class.simpleName})")
                 false
@@ -1682,6 +1707,9 @@ class DesktopGraph private constructor(
             if (downloadsResult == null) {
                 ok = false
                 xlog("desktop: downloads shutdown timed out after $DOWNLOADS_SHUTDOWN_TIMEOUT_MS ms")
+            } else if (!downloadsResult) {
+                ok = false
+                xlog("desktop: downloads shutdown incomplete (unfinished revocation or worker timeout)")
             }
         } catch (t: Throwable) {
             recordFailure("downloads shutdown", t)
@@ -1826,7 +1854,27 @@ class DesktopGraph private constructor(
 
     private fun isShutdownComplete(): Boolean = synchronized(shutdownLock) { shutdownComplete }
 
-    private fun isShuttingDown(): Boolean = synchronized(shutdownLock) { shutdownStarted || shutdownComplete }
+    private fun isShuttingDown(): Boolean =
+        synchronized(shutdownLock) { shutdownRequested || shutdownStarted || shutdownComplete }
+
+    /** Accepted folder commands continue during the short pre-shutdown drain, then this gate closes. */
+    private fun isFolderShutdownGateClosed(): Boolean =
+        synchronized(shutdownLock) { shutdownStarted || shutdownComplete }
+
+    /** Graph-owned ordered folder command submission (survives Compose disposal; drained by shutdown). */
+    internal fun enqueueFolderCommand(command: () -> Unit): Boolean = synchronized(folderCommandSubmitLock) {
+        if (folderCommandAcceptanceClosed || isShuttingDown()) return false
+        val accepted = folderCommandQueue.enqueue(command)
+        if (accepted && folderCommandConsumerJob == null) {
+            folderCommandConsumerJob = graphScope.launch {
+                folderCommandConsumerPauseForTest?.invoke()
+                folderCommandQueue.drain { queued ->
+                    withContext(Dispatchers.IO) { runCatching { queued() } }
+                }
+            }
+        }
+        accepted
+    }
 
     override fun close() {
         shutdownBlocking()
@@ -2135,6 +2183,7 @@ class DesktopGraph private constructor(
                         (smoke || !isNativeDecoderEngine(engine)),
                     folderSettings = folderSettings,
                     scanner = folderScanner ?: DesktopMusicFolderScanner(fs = folderFileSystem),
+                    consentHttp = httpNoRedirect,
                 )
                 createdDownloads = downloads
 
