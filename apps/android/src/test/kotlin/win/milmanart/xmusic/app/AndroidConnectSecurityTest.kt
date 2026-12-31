@@ -11,6 +11,7 @@ import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import win.milmanart.xmusic.connect.SECRET_STORE_TOMBSTONE
 
 class AndroidConnectSecurityTest {
     private class FakePrefs : SecurePreferences {
