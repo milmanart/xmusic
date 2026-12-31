@@ -14,6 +14,9 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import win.milmanart.xmusic.connect.SECRET_STORE_TOMBSTONE
 import win.milmanart.xmusic.connect.SecretReadResult
+import win.milmanart.xmusic.connect.SecretStore
+import win.milmanart.xmusic.connect.StrictSecretStore
+import win.milmanart.xmusic.connect.readStrict
 
 class DurableKeystoreSecretStoreTest {
     private class FakePrefs : SecurePreferences {
@@ -123,6 +126,23 @@ class DurableKeystoreSecretStoreTest {
         assertTrue(store.readStrict() is SecretReadResult.Unreadable)
         prefs.map.remove("token")
         assertTrue(store.readStrict() is SecretReadResult.Missing)
+    }
+
+    @Test
+    fun readStrictExtensionDispatchesStrictImplementationThroughSecretStoreReference() {
+        val store: SecretStore = object : StrictSecretStore {
+            override fun get(): String? = null
+            override fun put(json: String) = Unit
+            override fun clear() = Unit
+            override fun readStrict(): SecretReadResult =
+                SecretReadResult.Unreadable(IllegalStateException("simulated strict read failure"))
+        }
+        assertNull(store.get(), "compatibility get must stay null-compatible")
+        val result = store.readStrict()
+        assertTrue(
+            result is SecretReadResult.Unreadable,
+            "SecretStore.readStrict() must dispatch to StrictSecretStore instead of mapping get()==null to Missing",
+        )
     }
 
     @Test
