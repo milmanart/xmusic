@@ -25,13 +25,21 @@ internal enum class FolderSettingsError {
     CLEAR_FAILED,
 }
 
+/** Result of reading the independent revocation store; UNAVAILABLE must fail closed, never like NOT_REVOKED. */
+internal enum class FolderRevocationState {
+    REVOKED,
+    NOT_REVOKED,
+    UNAVAILABLE,
+}
+
 /**
  * Independent persistence seam for consent revocation (outside the profile directory). The default uses the
  * JVM user-preferences store (Windows registry / user home), so a read-only or full profile directory cannot
  * make both the prefs write and the profile-local tombstone vanish without a durable revocation.
  */
 internal interface FolderRevocationPersistence {
-    fun isRevoked(profileKey: String): Boolean
+    /** Reads the durable state, explicitly distinguishing an inaccessible backing store from a verified absence. */
+    fun read(profileKey: String): FolderRevocationState
     fun markRevoked(profileKey: String): Boolean
     fun clearRevoked(profileKey: String): Boolean
 }
@@ -41,9 +49,19 @@ private const val PREF_FOLDER_REVOCATION_NODE = "xmusic-folder-consent-revoked"
 internal class PreferencesFolderRevocationPersistence(
     private val preferences: () -> Preferences = { Preferences.userRoot().node(PREF_FOLDER_REVOCATION_NODE) },
 ) : FolderRevocationPersistence {
-    override fun isRevoked(profileKey: String): Boolean = runCatching {
-        preferences().get(profileKey, "0") == "1"
-    }.getOrDefault(true)
+    override fun read(profileKey: String): FolderRevocationState = try {
+        val n = preferences()
+        // Preferences.get returns its default value when the backing store is inaccessible; sync() makes that
+        // availability failure explicit so an unavailable store is never mistaken for a verified "not revoked".
+        n.sync()
+        when (n.get(profileKey, "0")) {
+            "1" -> FolderRevocationState.REVOKED
+            "0" -> FolderRevocationState.NOT_REVOKED
+            else -> FolderRevocationState.UNAVAILABLE
+        }
+    } catch (_: Throwable) {
+        FolderRevocationState.UNAVAILABLE
+    }
 
     override fun markRevoked(profileKey: String): Boolean = runCatching {
         val n = preferences()
@@ -277,6 +295,32 @@ internal class DesktopFolderSettings(
                 message = saveFailedMessage(),
             )
         }
+        val grantStillDesired = if (networkValue == "1" && stillDesired != null) {
+            try {
+                stillDesired()
+            } catch (e: Error) {
+                throw e
+            } catch (_: Throwable) {
+                false
+            }
+        } else {
+            true
+        }
+        if (networkValue == "1" && !grantStillDesired) {
+            // The grant passed the pre-move guard and reached disk, but withdrawal superseded it at/after commit:
+            // compensate immediately (durable "0" when possible plus revocation layers) so recovery cannot grant.
+            val reverted = try {
+                prefs.putBatch(mapOf(KEY_NETWORK to "0"))
+            } catch (_: Throwable) {
+                false
+            }
+            if (!reverted) prefs.stageFailClosed(KEY_NETWORK, "0")
+            fallbackRevokedInMemory = true
+            writeDurableRevocationLocked()
+            lastErrorValue = FolderSettingsError.WRITE_FAILED
+            noticeValue = saveFailedMessage()
+            return false
+        }
         if (networkValue == "1" && !clearDurableRevocationsLocked()) {
             // The prefs write alone cannot authorize consent while a durable revocation remains: restore "0"
             // best-effort, keep revocation fail-closed, and report failure instead of a phantom success.
@@ -363,11 +407,23 @@ internal class DesktopFolderSettings(
 
     private fun hasDurableRevocationLocked(): Boolean {
         if (FolderConsentSessionRevocations.isRevoked(profileKey)) return true
-        val independent = runCatching { independentRevocation.isRevoked(preferenceKey) }.getOrDefault(true)
-        if (independent) return true
+        val independent = try {
+            independentRevocation.read(preferenceKey)
+        } catch (_: Throwable) {
+            FolderRevocationState.UNAVAILABLE
+        }
+        when (independent) {
+            FolderRevocationState.REVOKED, FolderRevocationState.UNAVAILABLE -> return true
+            FolderRevocationState.NOT_REVOKED -> Unit
+        }
         return try {
-            val exists = Files.exists(revocationMarker)
-            if (exists) true else !Files.notExists(revocationMarker)
+            if (DesktopPathSafety.pathTraversesLinkOrReparsePoint(revocationMarker)) {
+                // A linked/ambiguous marker location must fail closed and must never be treated as cleared.
+                true
+            } else {
+                val exists = Files.exists(revocationMarker, LinkOption.NOFOLLOW_LINKS)
+                if (exists) true else !Files.notExists(revocationMarker, LinkOption.NOFOLLOW_LINKS)
+            }
         } catch (_: Throwable) {
             true
         }
@@ -385,27 +441,64 @@ internal class DesktopFolderSettings(
     }
 
     private fun writeRevocationMarkerFileLocked(): Boolean {
-        if (runCatching { revocationMarkerFailureForTest?.invoke() == true }.getOrDefault(false)) return false
+        val failure = revocationMarkerFailureForTest
+        if (failure != null) {
+            val failed = try {
+                failure()
+            } catch (e: Error) {
+                throw e
+            } catch (_: Throwable) {
+                true
+            }
+            if (failed) return false
+        }
         var tmp: Path? = null
         return try {
             val target = revocationMarker
+            if (!DesktopPathSafety.prepareSafeParentDirectoryForFile(target)) return false
+            if (!DesktopPathSafety.isRegularFileOrAbsent(target)) return false
             val dir = target.parent ?: return false
-            Files.createDirectories(dir)
-            val created = Files.createTempFile(dir, "${target.fileName}.", ".tmp")
+            val posix = dir.fileSystem.supportedFileAttributeViews().contains("posix")
+            val created = if (posix) {
+                Files.createTempFile(
+                    dir,
+                    "${target.fileName}.",
+                    ".tmp",
+                    java.nio.file.attribute.PosixFilePermissions.asFileAttribute(
+                        java.nio.file.attribute.PosixFilePermissions.fromString("rw-------"),
+                    ),
+                )
+            } else {
+                Files.createTempFile(dir, "${target.fileName}.", ".tmp")
+            }
             tmp = created
             FileChannel.open(created, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING).use { channel ->
                 val buffer = ByteBuffer.wrap(REVOCATION_MARKER_BYTES)
                 while (buffer.hasRemaining()) channel.write(buffer)
                 channel.force(true)
             }
+            if (DesktopPathSafety.pathTraversesLinkOrReparsePoint(target) ||
+                !DesktopPathSafety.isRegularFileOrAbsent(target)
+            ) {
+                Files.deleteIfExists(created)
+                tmp = null
+                return false
+            }
             try {
                 Files.move(created, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
             } catch (e: IOException) {
                 if (!Files.exists(created)) throw e
+                if (DesktopPathSafety.pathTraversesLinkOrReparsePoint(target) ||
+                    !DesktopPathSafety.isRegularFileOrAbsent(target)
+                ) {
+                    throw e
+                }
                 Files.move(created, target, StandardCopyOption.REPLACE_EXISTING)
             }
             tmp = null
             true
+        } catch (e: Error) {
+            throw e
         } catch (_: Throwable) {
             false
         } finally {
@@ -413,17 +506,26 @@ internal class DesktopFolderSettings(
         }
     }
 
-    private fun clearDurableRevocationsLocked(): Boolean {
-        val markerOk = try {
-            if (!Files.exists(revocationMarker, LinkOption.NOFOLLOW_LINKS) && !Files.exists(revocationMarker)) {
-                true
-            } else {
-                Files.deleteIfExists(revocationMarker)
-                !Files.exists(revocationMarker, LinkOption.NOFOLLOW_LINKS)
+    private fun clearRevocationMarkerFileLocked(): Boolean {
+        val target = revocationMarker
+        return try {
+            if (DesktopPathSafety.pathTraversesLinkOrReparsePoint(target)) return false
+            if (!Files.exists(target, LinkOption.NOFOLLOW_LINKS)) return true
+            // Never delete a directory, link, junction or device sitting at the marker path.
+            if (!Files.isRegularFile(target, LinkOption.NOFOLLOW_LINKS) ||
+                !DesktopPathSafety.isRegularFileOrAbsent(target)
+            ) {
+                return false
             }
+            Files.deleteIfExists(target)
+            !Files.exists(target, LinkOption.NOFOLLOW_LINKS)
         } catch (_: Throwable) {
             false
         }
+    }
+
+    private fun clearDurableRevocationsLocked(): Boolean {
+        val markerOk = clearRevocationMarkerFileLocked()
         val independentOk = runCatching { independentRevocation.clearRevoked(preferenceKey) }.getOrDefault(false)
         if (markerOk && independentOk) {
             FolderConsentSessionRevocations.clear(profileKey)

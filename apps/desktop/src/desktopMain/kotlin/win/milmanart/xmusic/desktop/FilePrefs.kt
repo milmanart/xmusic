@@ -47,6 +47,8 @@ class FilePrefs(val file: Path) : Prefs {
     @Volatile internal var writeFailureForTest: (() -> Boolean)? = null
     /** Test seam: runs immediately before each snapshot write to deterministically hold or reorder concurrent writes. */
     @Volatile internal var beforeWriteSnapshotForTest: (() -> Unit)? = null
+    /** Test seam: runs after the temp snapshot is written and force(true)'d, immediately before commit validation/move. */
+    @Volatile internal var afterTempFileSyncForTest: (() -> Unit)? = null
 
     init {
         loadFromDisk()
@@ -186,7 +188,7 @@ class FilePrefs(val file: Path) : Prefs {
             values.clear()
             pendingFailClosed.clear()
             dirty = false
-            if (pathTraversesLinkOrReparsePoint(file)) {
+            if (DesktopPathSafety.pathTraversesLinkOrReparsePoint(file)) {
                 xlog("prefs: ${file.fileName} is a symbolic link/reparse point; starting with empty preferences")
                 return
             }
@@ -223,16 +225,9 @@ class FilePrefs(val file: Path) : Prefs {
         }
     }
 
-    private fun pathTraversesLinkOrReparsePoint(path: Path): Boolean {
-        val absolute = path.toAbsolutePath()
-        if (DesktopPathSafety.isLinkOrReparsePoint(absolute)) return true
-        val parent = absolute.parent
-        return parent != null && DesktopPathSafety.isLinkOrReparsePoint(parent)
-    }
-
     /** Moves a corrupt file to `<name>.corrupt-<timestamp>`; if that fails the corrupt file is simply ignored. */
     private fun quarantineCorruptLocked() {
-        if (pathTraversesLinkOrReparsePoint(file)) return
+        if (DesktopPathSafety.pathTraversesLinkOrReparsePoint(file)) return
         if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) return
         val stamp = System.currentTimeMillis()
         var target = file.resolveSibling("${file.fileName}.corrupt-$stamp")
@@ -257,22 +252,56 @@ class FilePrefs(val file: Path) : Prefs {
         return JsonObject(obj).toString()
     }
 
+    private fun invokeHook(hook: (() -> Unit)?, label: String) {
+        if (hook == null) return
+        try {
+            hook()
+        } catch (e: Error) {
+            // Never swallow assertion failures (or fatal errors) thrown by test hooks.
+            throw e
+        } catch (t: Throwable) {
+            xlog("prefs: failed to save ${file.fileName} ($label hook: ${t::class.simpleName})")
+            throw HookFailure()
+        }
+    }
+
+    private class HookFailure : Exception()
+
+    private fun writeGuardAllows(writeGuard: (() -> Boolean)?): Boolean {
+        if (writeGuard == null) return true
+        return try {
+            writeGuard()
+        } catch (e: Error) {
+            throw e
+        } catch (t: Throwable) {
+            xlog("prefs: failed to save ${file.fileName} (write guard: ${t::class.simpleName})")
+            false
+        }
+    }
+
     /** Writes [snapshot] atomically without touching the in-memory maps. Must be called under [lock]. */
     private fun writeSnapshotLocked(snapshot: Map<String, String>, writeGuard: (() -> Boolean)? = null): Boolean {
-        if (runCatching { writeFailureForTest?.invoke() == true }.getOrDefault(false)) {
-            xlog("prefs: failed to save ${file.fileName} (simulated write failure)")
-            return false
-        }
-        val hook = beforeWriteSnapshotForTest
-        if (hook != null) {
-            try {
-                hook()
+        val failureHook = writeFailureForTest
+        if (failureHook != null) {
+            val failed = try {
+                failureHook()
+            } catch (e: Error) {
+                throw e
             } catch (t: Throwable) {
-                xlog("prefs: failed to save ${file.fileName} (write hook: ${t::class.simpleName})")
+                xlog("prefs: failed to save ${file.fileName} (write failure hook: ${t::class.simpleName})")
+                true
+            }
+            if (failed) {
+                xlog("prefs: failed to save ${file.fileName} (simulated write failure)")
                 return false
             }
         }
-        if (writeGuard != null && runCatching { writeGuard() }.getOrDefault(false).not()) {
+        try {
+            invokeHook(beforeWriteSnapshotForTest, "before-write")
+        } catch (_: HookFailure) {
+            return false
+        }
+        if (!writeGuardAllows(writeGuard)) {
             xlog("prefs: skipped stale superseded write of ${file.fileName}")
             return false
         }
@@ -281,19 +310,10 @@ class FilePrefs(val file: Path) : Prefs {
         return try {
             val absolute = file.toAbsolutePath()
             val dir = absolute.parent ?: throw IOException("prefs file has no parent directory: $file")
-            if (pathTraversesLinkOrReparsePoint(absolute)) {
-                throw IOException("refusing to write preferences through a symbolic link or reparse point")
+            if (!DesktopPathSafety.prepareSafeParentDirectoryForFile(absolute)) {
+                throw IOException("refusing to write preferences through a link/reparse point or non-directory parent")
             }
-            if (Files.exists(dir, LinkOption.NOFOLLOW_LINKS) && !Files.isDirectory(dir, LinkOption.NOFOLLOW_LINKS)) {
-                throw IOException("prefs directory is not a real directory")
-            }
-            Files.createDirectories(dir)
-            if (pathTraversesLinkOrReparsePoint(absolute)) {
-                throw IOException("prefs path became a link during directory creation")
-            }
-            if (Files.exists(absolute, LinkOption.NOFOLLOW_LINKS) &&
-                !Files.isRegularFile(absolute, LinkOption.NOFOLLOW_LINKS)
-            ) {
+            if (!DesktopPathSafety.isRegularFileOrAbsent(absolute)) {
                 throw IOException("prefs path is not a regular file")
             }
             val posix = dir.fileSystem.supportedFileAttributeViews().contains("posix")
@@ -314,6 +334,26 @@ class FilePrefs(val file: Path) : Prefs {
                 channel.force(true)
             }
             try {
+                invokeHook(afterTempFileSyncForTest, "after-temp-sync")
+            } catch (_: HookFailure) {
+                Files.deleteIfExists(created)
+                tmp = null
+                return false
+            }
+            // Commit-time revalidation: a grant superseded while the temp file was being written/synced must never
+            // be moved over the durable preference file.
+            if (!writeGuardAllows(writeGuard)) {
+                xlog("prefs: skipped stale superseded write of ${file.fileName} at commit")
+                Files.deleteIfExists(created)
+                tmp = null
+                return false
+            }
+            if (DesktopPathSafety.pathTraversesLinkOrReparsePoint(absolute) ||
+                !DesktopPathSafety.isRegularFileOrAbsent(absolute)
+            ) {
+                throw IOException("prefs path became a non-regular entry before commit")
+            }
+            try {
                 Files.move(created, absolute, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
             } catch (e: IOException) {
                 // Some file systems / antivirus filters refuse ATOMIC_MOVE (or atomic replace of an existing file):
@@ -323,6 +363,9 @@ class FilePrefs(val file: Path) : Prefs {
             }
             tmp = null
             true
+        } catch (e: Error) {
+            if (tmp != null) runCatching { Files.deleteIfExists(tmp) }
+            throw e
         } catch (t: Throwable) {
             xlog("prefs: failed to save ${file.fileName} (${t::class.simpleName})")
             if (tmp != null) runCatching { Files.deleteIfExists(tmp) }

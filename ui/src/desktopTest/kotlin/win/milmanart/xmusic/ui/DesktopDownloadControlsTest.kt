@@ -593,6 +593,49 @@ class DesktopDownloadControlsTest {
     }
 
     @Test
+    fun rapidOnThenOffAgainstSameCompositionForwardsBothSelections() {
+        val previous = Lang.current
+        Lang.set("ru")
+        try {
+            runDesktopComposeUiTest(width = 900, height = 1800) {
+                val fallbackCalls = mutableListOf<Boolean>()
+                var folder by mutableStateOf(
+                    DesktopFolderActions(
+                        choose = {},
+                        clear = {},
+                        rescan = {},
+                        setNetworkFallback = { fallbackCalls.add(it) },
+                        name = "Музыка",
+                        status = FolderStatus.READY,
+                        networkFallback = false,
+                        networkFallbackRequested = false,
+                    ),
+                )
+                val fake = newFake()
+                setContent {
+                    DownloadTestTheme {
+                        Box(Modifier.fillMaxSize()) {
+                            DesktopDownloadSettings(fake, folder = folder)
+                        }
+                    }
+                }
+                waitForIdle()
+                // Both clicks happen before any recomposition/state publication from the first click.
+                onNodeWithText("Вкл").performClick()
+                onNodeWithText("Выкл").performClick()
+                waitForIdle()
+                assertEquals(
+                    listOf(true, false),
+                    fallbackCalls,
+                    "Off must be forwarded even while the composed requested state is still false",
+                )
+            }
+        } finally {
+            Lang.set(previous)
+        }
+    }
+
+    @Test
     fun nullDesktopKeepsLegacyWholeGbSettings() {
         val previous = Lang.current
         Lang.set("ru")

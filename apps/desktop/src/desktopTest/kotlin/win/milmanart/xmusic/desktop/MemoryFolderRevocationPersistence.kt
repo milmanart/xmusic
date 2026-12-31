@@ -8,7 +8,9 @@ internal class MemoryFolderRevocationPersistence : FolderRevocationPersistence {
     private val lock = Any()
     private val revoked = HashSet<String>()
 
-    override fun isRevoked(profileKey: String): Boolean = synchronized(lock) { profileKey in revoked }
+    override fun read(profileKey: String): FolderRevocationState = synchronized(lock) {
+        if (profileKey in revoked) FolderRevocationState.REVOKED else FolderRevocationState.NOT_REVOKED
+    }
 
     override fun markRevoked(profileKey: String): Boolean = synchronized(lock) {
         revoked.add(profileKey)

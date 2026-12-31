@@ -2,6 +2,7 @@ package win.milmanart.xmusic.desktop
 
 import win.milmanart.xmusic.tr
 import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.security.MessageDigest
 import java.util.Base64
@@ -569,7 +570,9 @@ class DesktopFolderSettingsTest {
     private class FakeIndependentRevocation : FolderRevocationPersistence {
         private val lock = Any()
         private val revoked = HashSet<String>()
-        override fun isRevoked(profileKey: String): Boolean = synchronized(lock) { profileKey in revoked }
+        override fun read(profileKey: String): FolderRevocationState = synchronized(lock) {
+            if (profileKey in revoked) FolderRevocationState.REVOKED else FolderRevocationState.NOT_REVOKED
+        }
         override fun markRevoked(profileKey: String): Boolean = synchronized(lock) {
             revoked.add(profileKey)
             true
@@ -590,10 +593,21 @@ class DesktopFolderSettingsTest {
             Files.createDirectories(prefsFile.parent)
             val protector = FakeProtector()
             var independentFailing = false
+            val independentRevoked = HashSet<String>()
             val failingIndependent = object : FolderRevocationPersistence {
-                override fun isRevoked(profileKey: String): Boolean = false
-                override fun markRevoked(profileKey: String): Boolean = !independentFailing
-                override fun clearRevoked(profileKey: String): Boolean = !independentFailing
+                override fun read(profileKey: String): FolderRevocationState =
+                    if (profileKey in independentRevoked) FolderRevocationState.REVOKED
+                    else FolderRevocationState.NOT_REVOKED
+                override fun markRevoked(profileKey: String): Boolean {
+                    if (independentFailing) return false
+                    independentRevoked.add(profileKey)
+                    return true
+                }
+                override fun clearRevoked(profileKey: String): Boolean {
+                    if (independentFailing) return false
+                    independentRevoked.remove(profileKey)
+                    return true
+                }
             }
             val prefs = FilePrefs(prefsFile)
             val settings = DesktopFolderSettings(prefs, protector, failingIndependent, LocalAccess)
@@ -698,6 +712,19 @@ class DesktopFolderSettingsTest {
         }
     }
 
+    private class WorkingRevocationPreferences : AbstractPreferences(null, "") {
+        private val values = HashMap<String, String>()
+        override fun putSpi(key: String, value: String) { values[key] = value }
+        override fun getSpi(key: String): String? = values[key]
+        override fun removeSpi(key: String) { values.remove(key) }
+        override fun removeNodeSpi() = Unit
+        override fun childSpi(name: String): AbstractPreferences = throw UnsupportedOperationException("no children")
+        override fun keysSpi(): Array<String> = values.keys.toTypedArray()
+        override fun childrenNamesSpi(): Array<String> = emptyArray()
+        override fun flushSpi() = Unit
+        override fun syncSpi() = Unit
+    }
+
     private class FailingFlushPreferences : AbstractPreferences(null, "") {
         private val values = HashMap<String, String>()
         var flushAttempts = 0
@@ -728,8 +755,187 @@ class DesktopFolderSettingsTest {
     }
 
     @Test
+    fun preferencesRevocationReadDistinguishesUnavailableStoreFromVerifiedAbsent() {
+        val unavailable = FailingFlushPreferences()
+        val persistence = PreferencesFolderRevocationPersistence { unavailable }
+        assertEquals(
+            FolderRevocationState.UNAVAILABLE,
+            persistence.read("profile-key"),
+            "inaccessible backing store must not be reported as verified NOT_REVOKED",
+        )
+        val working = WorkingRevocationPreferences()
+        val healthy = PreferencesFolderRevocationPersistence { working }
+        assertEquals(FolderRevocationState.NOT_REVOKED, healthy.read("profile-key"))
+        assertTrue(healthy.markRevoked("profile-key"))
+        assertEquals(FolderRevocationState.REVOKED, healthy.read("profile-key"))
+    }
+
+    @Test
+    fun freshProcessUnavailableIndependentStoreFailsClosed() {
+        val base = tempDir("xmusic-folder-unavailable-prefs-")
+        val folder = tempDir("xmusic-folder-unavailable-music-")
+        val prefsFile = base.resolve("profile").resolve("prefs.json")
+        try {
+            Files.createDirectories(prefsFile.parent)
+            val protector = FakeProtector()
+            val canonical = folder.toRealPath()
+            val settings = newSettings(base, protector, prefsFile, access = LocalAccess).first
+            assertTrue(settings.save(FolderConfig(canonical, allowNetwork = false)))
+            assertTrue(settings.save(FolderConfig(canonical, allowNetwork = true)))
+            assertEquals("1", FilePrefs(prefsFile).get(DesktopFolderSettings.KEY_NETWORK))
+
+            DesktopFolderSettings.clearSessionRevocationsForTest(prefsFile)
+            val unavailable = PreferencesFolderRevocationPersistence { FailingFlushPreferences() }
+            val fresh = DesktopFolderSettings(
+                FilePrefs(prefsFile),
+                protector,
+                unavailable,
+                LocalAccess,
+            ).load()
+            assertEquals(canonical, fresh.root)
+            assertFalse(fresh.allowNetwork, "fresh process with unavailable independent store must fail closed")
+            assertFalse(fresh.blocked)
+        } finally {
+            DesktopFolderSettings.clearSessionRevocationsForTest(prefsFile)
+            deleteRecursively(base)
+            deleteRecursively(folder)
+        }
+    }
+
+    @Test
+    fun revocationMarkerDirectoryIsRejectedAndPreserved() {
+        val base = tempDir("xmusic-folder-marker-dir-")
+        val folder = tempDir("xmusic-folder-marker-dir-music-")
+        val prefsFile = base.resolve("profile").resolve("prefs.json")
+        try {
+            Files.createDirectories(prefsFile.parent)
+            val protector = FakeProtector()
+            val canonical = folder.toRealPath()
+            val independent = MemoryFolderRevocationPersistence()
+            val prefs = FilePrefs(prefsFile)
+            val settings = DesktopFolderSettings(prefs, protector, independent, LocalAccess)
+            assertTrue(settings.save(FolderConfig(canonical, allowNetwork = false)))
+            val marker = prefsFile.parent.resolve(DesktopFolderSettings.REVOCATION_MARKER_FILE)
+            Files.createDirectory(marker)
+
+            assertFalse(
+                settings.save(FolderConfig(canonical, allowNetwork = true)),
+                "ambiguous directory at the marker path must prevent clearing durable revocation",
+            )
+            assertTrue(Files.isDirectory(marker, LinkOption.NOFOLLOW_LINKS), "marker directory must be preserved")
+            assertEquals("0", FilePrefs(prefsFile).get(DesktopFolderSettings.KEY_NETWORK))
+            val fresh = DesktopFolderSettings(FilePrefs(prefsFile), protector, independent, LocalAccess).load()
+            assertEquals(canonical, fresh.root)
+            assertFalse(fresh.allowNetwork)
+        } finally {
+            deleteRecursively(base)
+            deleteRecursively(folder)
+        }
+    }
+
+    @Test
+    fun revocationMarkerSymlinkIsRejectedAndPreserved() {
+        val base = tempDir("xmusic-folder-marker-link-")
+        val folder = tempDir("xmusic-folder-marker-link-music-")
+        val outsideDir = tempDir("xmusic-folder-marker-outside-")
+        val prefsFile = base.resolve("profile").resolve("prefs.json")
+        try {
+            Files.createDirectories(prefsFile.parent)
+            val outside = outsideDir.resolve("outside.txt")
+            Files.writeString(outside, "external")
+            val marker = prefsFile.parent.resolve(DesktopFolderSettings.REVOCATION_MARKER_FILE)
+            FilesystemTestFixtures.createSymlinkOrSkip(marker, outside, "revocation-marker-target")
+            val protector = FakeProtector()
+            val canonical = folder.toRealPath()
+            val independent = MemoryFolderRevocationPersistence()
+            val settings = DesktopFolderSettings(FilePrefs(prefsFile), protector, independent, LocalAccess)
+            assertTrue(settings.save(FolderConfig(canonical, allowNetwork = false)))
+            assertFalse(
+                settings.save(FolderConfig(canonical, allowNetwork = true)),
+                "symlink at marker path must not be treated as cleared",
+            )
+            assertTrue(Files.isSymbolicLink(marker), "marker symlink must be preserved")
+            assertEquals("external", Files.readString(outside))
+            assertEquals("0", FilePrefs(prefsFile).get(DesktopFolderSettings.KEY_NETWORK))
+        } finally {
+            deleteRecursively(base)
+            deleteRecursively(folder)
+            deleteRecursively(outsideDir)
+        }
+    }
+
+    @Test
+    fun windowsJunctionRevocationMarkerIsRejectedAndPreserved() {
+        FilesystemTestFixtures.skipUnlessWindows("folder-revocation-marker-junction", kind = "windows-junction")
+        val base = tempDir("xmusic-folder-marker-junction-")
+        val folder = tempDir("xmusic-folder-marker-junction-music-")
+        val target = tempDir("xmusic-folder-marker-junction-target-")
+        val prefsFile = base.resolve("profile").resolve("prefs.json")
+        val marker = prefsFile.parent.resolve(DesktopFolderSettings.REVOCATION_MARKER_FILE)
+        try {
+            Files.createDirectories(prefsFile.parent)
+            assertTrue(
+                FilesystemTestFixtures.createJunctionOrFail(marker, target),
+                "Windows junction fixture creation must succeed in Windows CI",
+            )
+            val protector = FakeProtector()
+            val canonical = folder.toRealPath()
+            val independent = MemoryFolderRevocationPersistence()
+            val settings = DesktopFolderSettings(FilePrefs(prefsFile), protector, independent, LocalAccess)
+            assertTrue(settings.save(FolderConfig(canonical, allowNetwork = false)))
+            assertFalse(
+                settings.save(FolderConfig(canonical, allowNetwork = true)),
+                "junction at marker path must not be treated as cleared",
+            )
+            assertTrue(DesktopPathSafety.isLinkOrReparsePoint(marker), "junction must be preserved")
+            assertTrue(Files.isDirectory(target), "junction target must be preserved")
+        } finally {
+            runCatching {
+                val p = ProcessBuilder("cmd", "/c", "rmdir", marker.toString()).start()
+                p.waitFor()
+            }
+            deleteRecursively(base)
+            deleteRecursively(folder)
+            deleteRecursively(target)
+        }
+    }
+
+    @Test
+    fun supersededGrantAfterMoveIsCompensatedToZero() {
+        val base = tempDir("xmusic-folder-compensate-")
+        val folder = tempDir("xmusic-folder-compensate-music-")
+        val prefsFile = base.resolve("profile").resolve("prefs.json")
+        try {
+            Files.createDirectories(prefsFile.parent)
+            val protector = FakeProtector()
+            val canonical = folder.toRealPath()
+            val independent = MemoryFolderRevocationPersistence()
+            val settings = DesktopFolderSettings(FilePrefs(prefsFile), protector, independent, LocalAccess)
+            assertTrue(settings.save(FolderConfig(canonical, allowNetwork = false)))
+            var checks = 0
+            val saved = settings.save(
+                FolderConfig(canonical, allowNetwork = true),
+                stillDesired = {
+                    checks++
+                    // Allow pre-write and pre-move guards, then supersede immediately after the move.
+                    checks <= 2
+                },
+            )
+            assertFalse(saved, "superseded grant after commit must report failure")
+            assertTrue(checks >= 3, "post-commit revalidation must observe the superseded grant")
+            assertEquals("0", FilePrefs(prefsFile).get(DesktopFolderSettings.KEY_NETWORK))
+            val fresh = DesktopFolderSettings(FilePrefs(prefsFile), protector, independent, LocalAccess).load()
+            assertEquals(canonical, fresh.root)
+            assertFalse(fresh.allowNetwork, "compensated superseded grant must not authorize network")
+        } finally {
+            deleteRecursively(base)
+            deleteRecursively(folder)
+        }
+    }
+
+    @Test
     fun realDpapiRoundTripPersistsProtectedCanonicalPath() {
-        if (DesktopOs.current() != DesktopOs.WINDOWS) return
+        FilesystemTestFixtures.skipUnlessWindows("dpapi-roundtrip", kind = "windows-dpapi")
         val base = tempDir("xmusic-folder-settings-")
         val folder = tempDir("xmusic-folder-music-")
         try {

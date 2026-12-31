@@ -1,9 +1,12 @@
 package win.milmanart.xmusic.desktop
 
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -35,6 +38,7 @@ import java.util.Base64
 import java.util.Collections
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.test.Test
@@ -440,6 +444,8 @@ class DesktopFolderImportTest {
         @Volatile var gateOnListCall: Int? = null
         @Volatile var listEntered: CompletableDeferred<Unit>? = null
         @Volatile var listGate: CountDownLatch? = null
+        @Volatile var listGateOutcome: Boolean? = null
+        @Volatile var copyGateOutcome: Boolean? = null
 
         fun removeRoot(root: Path) {
             roots.keys.removeAll { FolderPathPolicy.samePath(it, root) }
@@ -483,7 +489,7 @@ class DesktopFolderImportTest {
             val call = listCalls.incrementAndGet()
             if (gateOnListCall == call) {
                 listEntered?.complete(Unit)
-                listGate?.await(10, TimeUnit.SECONDS)
+                listGateOutcome = listGate?.await(10, TimeUnit.SECONDS)
             }
             val (root, files) = locate(directory) ?: return null
             val rel = relative(root, directory)
@@ -553,7 +559,7 @@ class DesktopFolderImportTest {
             // Signal only after the part file exists with its bytes; the test inspects the in-flight part
             // while copy() is blocked on the gate below.
             copyStarted?.complete(Unit)
-            copyGate?.await(10, TimeUnit.SECONDS)
+            copyGateOutcome = copyGate?.await(10, TimeUnit.SECONDS)
             checkCancelled()
             if (!stillCurrent()) throw FolderException(SaveIssue.INVALID)
             return data.size.toLong()
@@ -682,12 +688,13 @@ class DesktopFolderImportTest {
             assertEquals(FolderStatus.READY, store.state.value.folder.status)
 
             store.save(listOf(Song("song", "Song")))
-            started.await()
+            withTimeout(10_000L) { started.await() }
             assertTrue(partCount(profile) >= 1L, "copy has an in-flight part")
             // User changes the folder while the copy is blocked inside H.
             store.selectMusicFolder(rootB)
             gate.countDown()
             store.awaitIdle()
+            assertTrue(fs.copyGateOutcome == true, "copy gate must be released by countDown, not timeout")
             assertTrue(store.state.value.saved.isEmpty(), "stale root A copy must not commit")
             assertEquals(FolderStatus.READY, store.state.value.folder.status)
             assertEquals("LibraryB", store.state.value.folder.name)
@@ -697,6 +704,7 @@ class DesktopFolderImportTest {
             // Fresh save after swap uses root B bytes.
             fs.copyStarted = null
             fs.copyGate = null
+            fs.copyGateOutcome = null
             store.save(listOf(Song("song", "Song")))
             store.awaitIdle()
             val row = assertNotNull(store.state.value.saved.singleOrNull())
@@ -716,10 +724,11 @@ class DesktopFolderImportTest {
             store.setFolderNetworkFallback(true)
             store.awaitIdle()
             store.save(listOf(Song("other", "Other")))
-            started2.await()
+            withTimeout(10_000L) { started2.await() }
             store.clearMusicFolder()
             gate2.countDown()
             store.awaitIdle()
+            assertTrue(fs.copyGateOutcome == true, "second copy gate must be released by countDown, not timeout")
             assertTrue(store.state.value.saved.none { it.song.videoId == "other" })
             assertEquals(FolderStatus.NONE, store.state.value.folder.status)
             assertNull(store.state.value.folder.name)
@@ -960,13 +969,14 @@ class DesktopFolderImportTest {
             fs.listEntered = entered
             fs.listGate = release
             store.save(listOf(Song("missing", "Missing")))
-            entered.await()
+            withTimeout(10_000L) { entered.await() }
             assertEquals(secondValidation, fs.listCalls.get(), "gate must hold the second root listing")
             // Withdraw consent while root revalidation is suspended.
             store.setFolderNetworkFallback(false)
             assertFalse(store.state.value.folder.networkFallback)
             release.countDown()
             store.awaitIdle()
+            assertTrue(fs.listGateOutcome == true, "list gate must be released by countDown, not timeout")
             assertTrue(store.state.value.saved.isEmpty())
             assertEquals(0, downloader.calls, "withdrawal during validation must prevent the network attempt")
         } finally {
@@ -984,6 +994,7 @@ class DesktopFolderImportTest {
         val profile = tempDir()
         val firstAttemptEntered = CompletableDeferred<Unit>()
         val releaseFirstAttempt = CountDownLatch(1)
+        val firstAttemptReleased = AtomicBoolean(false)
         val detailedCalls = AtomicInteger()
         val store = DesktopDownloads(
             profileDir = profile,
@@ -998,7 +1009,7 @@ class DesktopFolderImportTest {
             downloadDetailed = { videoId, _, _, _, _ ->
                 detailedCalls.incrementAndGet()
                 firstAttemptEntered.complete(Unit)
-                releaseFirstAttempt.await(10, TimeUnit.SECONDS)
+                if (releaseFirstAttempt.await(10, TimeUnit.SECONDS)) firstAttemptReleased.set(true)
                 throw DownloadRepresentationLost(
                     FileIdentity(videoId, 251, "opus", "webm", "opus", 1000L, 0L, "v1"),
                 )
@@ -1014,12 +1025,13 @@ class DesktopFolderImportTest {
             assertTrue(store.state.value.folder.networkFallback)
 
             store.save(listOf(Song("missing", "Missing")))
-            firstAttemptEntered.await()
+            withTimeout(10_000L) { firstAttemptEntered.await() }
             // Withdraw consent while the first network representation attempt is suspended.
             store.setFolderNetworkFallback(false)
             assertFalse(store.state.value.folder.networkFallback)
             releaseFirstAttempt.countDown()
             store.awaitIdle()
+            assertTrue(firstAttemptReleased.get(), "first attempt gate must be released by countDown, not timeout")
             assertEquals(1, detailedCalls.get(), "superseded consent must prevent the representation retry")
             assertTrue(store.state.value.saved.isEmpty())
         } finally {
@@ -1037,6 +1049,7 @@ class DesktopFolderImportTest {
             val profile = tempDir()
             val firstAttemptEntered = CompletableDeferred<Unit>()
             val releaseFirstAttempt = CountDownLatch(1)
+            val firstAttemptReleased = AtomicBoolean(false)
             val detailedCalls = AtomicInteger()
             val store = DesktopDownloads(
                 profileDir = profile,
@@ -1051,7 +1064,7 @@ class DesktopFolderImportTest {
                 downloadDetailed = { videoId, _, _, _, _ ->
                     detailedCalls.incrementAndGet()
                     firstAttemptEntered.complete(Unit)
-                    releaseFirstAttempt.await(10, TimeUnit.SECONDS)
+                    if (releaseFirstAttempt.await(10, TimeUnit.SECONDS)) firstAttemptReleased.set(true)
                     throw DownloadRepresentationLost(
                         FileIdentity(videoId, 251, "opus", "webm", "opus", 1000L, 0L, "v1"),
                     )
@@ -1067,7 +1080,7 @@ class DesktopFolderImportTest {
                 assertTrue(store.state.value.folder.networkFallback)
 
                 store.save(listOf(Song("missing", "Missing")))
-                firstAttemptEntered.await()
+                withTimeout(10_000L) { firstAttemptEntered.await() }
                 when (scenario) {
                     "denied" -> fs.deniedDirectories = setOf("")
                     "unplug" -> fs.removeRoot(root)
@@ -1081,6 +1094,7 @@ class DesktopFolderImportTest {
                 }
                 releaseFirstAttempt.countDown()
                 store.awaitIdle()
+                assertTrue(firstAttemptReleased.get(), "$scenario: first attempt gate must be released by countDown")
                 assertEquals(1, detailedCalls.get(), "$scenario: access loss must prevent the representation retry")
                 assertTrue(store.state.value.saved.isEmpty())
                 assertEquals(FolderStatus.UNAVAILABLE, store.state.value.folder.status)
@@ -1114,10 +1128,11 @@ class DesktopFolderImportTest {
                 val entered = CountDownLatch(1)
                 val release = CountDownLatch(1)
                 val blockFirst = java.util.concurrent.atomic.AtomicBoolean(true)
+                val releaseReturnedTrue = AtomicBoolean(false)
                 prefs.beforeWriteSnapshotForTest = {
                     if (blockFirst.compareAndSet(true, false)) {
                         entered.countDown()
-                        release.await(10, TimeUnit.SECONDS)
+                        if (release.await(10, TimeUnit.SECONDS)) releaseReturnedTrue.set(true)
                     }
                 }
                 val grantJob = assertNotNull(store.setFolderNetworkFallback(true, expectedGeneration = gen))
@@ -1141,6 +1156,7 @@ class DesktopFolderImportTest {
                 grantJob.join()
                 withdrawJob.join()
                 store.awaitIdle()
+                assertTrue(releaseReturnedTrue.get(), "grant write gate must be released by countDown, not timeout")
                 assertFalse(store.state.value.folder.networkFallback)
                 assertEquals("0", FilePrefs(prefsFile).get(DesktopFolderSettings.KEY_NETWORK))
                 val restarted = DesktopFolderSettings(FilePrefs(prefsFile), protector, MemoryFolderRevocationPersistence()).load()
@@ -1153,6 +1169,89 @@ class DesktopFolderImportTest {
         } finally {
             deleteRecursively(profile)
             deleteRecursively(root)
+        }
+    }
+
+    @Test
+    fun acceptedWithdrawalCompletesAcrossShutdownAndFailedReplacementAfterTempSync() = runBlocking<Unit> {
+        for (mode in listOf("shutdown", "failed-replacement")) {
+            val profile = tempDir()
+            val root = tempDir("xmusic-h6-root-")
+            val prefsFile = profile.resolve("prefs.json")
+            val prefs = FilePrefs(prefsFile)
+            val protector = FakeProtector()
+            val fs = LocalTestMusicFileSystem()
+            val settings = DesktopFolderSettings(prefs, protector, MemoryFolderRevocationPersistence(), access = fs)
+            val store = store(
+                profile,
+                RecordingDownloader(),
+                scanner = scanner(fs, freeSpace = { Long.MAX_VALUE }),
+                folderSettings = settings,
+            )
+            val entered = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            val blockFirst = AtomicBoolean(true)
+            val releaseReturnedTrue = AtomicBoolean(false)
+            try {
+                assertEquals(DownloadsInitState.READY, store.awaitInitialized())
+                store.selectMusicFolder(root)
+                store.awaitIdle()
+                assertEquals(FolderStatus.READY, store.state.value.folder.status)
+                val gen = store.folderGeneration
+
+                prefs.afterTempFileSyncForTest = {
+                    if (blockFirst.compareAndSet(true, false)) {
+                        entered.countDown()
+                        if (release.await(10, TimeUnit.SECONDS)) releaseReturnedTrue.set(true)
+                    }
+                }
+                val grantJob = assertNotNull(store.setFolderNetworkFallback(true, expectedGeneration = gen))
+                assertTrue(entered.await(10, TimeUnit.SECONDS), "$mode: grant should reach temp-file sync")
+                // The grant has passed the pre-write guard and synced a temp file; withdraw before commit.
+                val withdrawJob = assertNotNull(store.setFolderNetworkFallback(false, expectedGeneration = gen))
+                assertFalse(store.state.value.folder.networkFallback)
+                assertFalse(store.state.value.folder.networkFallbackRequested)
+
+                when (mode) {
+                    "shutdown" -> {
+                        val closing = async(start = CoroutineStart.UNDISPATCHED) {
+                            store.closeAndJoin(5_000L)
+                        }
+                        release.countDown()
+                        withTimeout(10_000L) { closing.await() }
+                        grantJob.join()
+                        withdrawJob.join()
+                    }
+                    else -> {
+                        val missing = profile.resolve("missing-replacement-root")
+                        val replacement = store.selectMusicFolder(missing, expectedGeneration = gen)
+                        release.countDown()
+                        replacement?.join()
+                        store.awaitIdle()
+                    }
+                }
+                assertTrue(releaseReturnedTrue.get(), "$mode: temp-sync gate must be released by countDown, not timeout")
+                assertFalse(grantJob.isActive, "$mode: grant job must finish")
+                assertFalse(withdrawJob.isActive, "$mode: withdrawal job must finish")
+
+                // Reconstruct from disk without an intervening manual flush.
+                val reconstructed = DesktopFolderSettings(
+                    FilePrefs(prefsFile),
+                    protector,
+                    MemoryFolderRevocationPersistence(),
+                    access = fs,
+                ).load()
+                assertEquals(root.toRealPath(), reconstructed.root, "$mode: old root stays configured")
+                assertFalse(reconstructed.allowNetwork, "$mode: accepted withdrawal must survive reconstruction")
+                assertFalse(reconstructed.blocked)
+                assertEquals("0", FilePrefs(prefsFile).get(DesktopFolderSettings.KEY_NETWORK))
+            } finally {
+                prefs.afterTempFileSyncForTest = null
+                release.countDown()
+                runCatching { store.closeAndJoin(5_000L) }
+                deleteRecursively(profile)
+                deleteRecursively(root)
+            }
         }
     }
 
@@ -1178,10 +1277,11 @@ class DesktopFolderImportTest {
                 val entered = CountDownLatch(1)
                 val release = CountDownLatch(1)
                 val blockFirst = java.util.concurrent.atomic.AtomicBoolean(true)
+                val releaseReturnedTrue = AtomicBoolean(false)
                 prefs.beforeWriteSnapshotForTest = {
                     if (blockFirst.compareAndSet(true, false)) {
                         entered.countDown()
-                        release.await(10, TimeUnit.SECONDS)
+                        if (release.await(10, TimeUnit.SECONDS)) releaseReturnedTrue.set(true)
                     }
                 }
                 val clearJob = assertNotNull(store.clearMusicFolder())
@@ -1192,6 +1292,7 @@ class DesktopFolderImportTest {
                 clearJob.join()
                 selectJob.join()
                 store.awaitIdle()
+                assertTrue(releaseReturnedTrue.get(), "clear write gate must be released by countDown, not timeout")
 
                 val persisted = DesktopFolderSettings(FilePrefs(prefsFile), protector, MemoryFolderRevocationPersistence()).load()
                 assertEquals(rootB.toRealPath(), persisted.root)
@@ -1273,7 +1374,7 @@ class DesktopFolderImportTest {
         store.selectMusicFolder(root)
         store.awaitIdle()
         store.save(listOf(Song("slow", "Slow")))
-        started.await()
+        withTimeout(10_000L) { started.await() }
         assertTrue(partCount(profile) >= 1L)
         val closer = launch {
             val begin = System.nanoTime()
@@ -1282,6 +1383,7 @@ class DesktopFolderImportTest {
         }
         gate.countDown()
         closer.join()
+        assertTrue(fs.copyGateOutcome == true, "copy gate must be released by countDown, not timeout")
         assertTrue(store.state.value.saved.isEmpty())
         assertEquals(0L, partCount(profile), "closing cancels folder copy and removes owned part")
         deleteRecursively(profile)
@@ -1300,11 +1402,12 @@ class DesktopFolderImportTest {
             val fs = FakeMusicFs(mapOf(canonicalRoot to linkedMapOf("slow.wav" to wavBytes("slow"))))
             val listEntered = CompletableDeferred<Unit>()
             val release = CountDownLatch(1)
+            val releaseReturnedTrue = AtomicBoolean(false)
             // Wrap listDirectory so root listing blocks until the test releases it.
             val gateFs = object : MusicFileSystem by fs {
                 override fun listDirectory(directory: Path): List<String>? {
                     listEntered.complete(Unit)
-                    release.await(10, TimeUnit.SECONDS)
+                    if (release.await(10, TimeUnit.SECONDS)) releaseReturnedTrue.set(true)
                     return fs.listDirectory(directory)
                 }
             }
@@ -1313,11 +1416,12 @@ class DesktopFolderImportTest {
             try {
                 // Cache init reaches READY while the folder tree walk is still blocked.
                 assertEquals(DownloadsInitState.READY, store.awaitInitialized())
-                listEntered.await()
+                withTimeout(10_000L) { listEntered.await() }
                 assertEquals(FolderStatus.SCANNING, store.state.value.folder.status)
                 assertEquals(canonicalRoot.fileName.toString(), store.state.value.folder.name)
                 release.countDown()
                 store.awaitIdle()
+                assertTrue(releaseReturnedTrue.get(), "restore scan gate must be released by countDown, not timeout")
                 assertEquals(FolderStatus.READY, store.state.value.folder.status)
             } finally {
                 release.countDown()

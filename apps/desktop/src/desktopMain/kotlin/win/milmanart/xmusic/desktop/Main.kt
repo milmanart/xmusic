@@ -35,7 +35,6 @@ import androidx.compose.ui.window.Window
 import androidx.compose.ui.window.application
 import androidx.compose.ui.window.rememberWindowState
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collect
@@ -807,16 +806,14 @@ private fun DesktopApplicationContent(
         val folderSnapshot by graph.folderSnapshot.collectAsState()
         // Immutable snapshot for this composition: controls built from an older snapshot capture its exact generation.
         val folderUiSnapshot = folderSnapshot
-        // Single ordered folder-command queue: UI submissions (including delayed On -> Off consent reversals)
-        // reach the graph in exact click order instead of racing independent Dispatchers.IO launches.
-        val folderCommandChannel = remember(graph) { Channel<() -> Unit>(Channel.UNLIMITED) }
-        LaunchedEffect(graph, folderCommandChannel) {
-            for (command in folderCommandChannel) {
-                // Keep sequential click ordering but never run persistence/filesystem command work on the
-                // Compose UI thread; the graph submit path is also lock-free wrt settings I/O.
-                withContext(Dispatchers.IO) {
-                    runCatching { command() }
-                }
+        // Single ordered folder-command queue: UI submissions (including rapid On -> Off consent clicks against
+        // one composition) reach the graph in exact click order off the Compose UI thread.
+        val folderCommandQueue = remember(graph) { DesktopFolderCommandQueue() }
+        LaunchedEffect(graph, folderCommandQueue) {
+            try {
+                folderCommandQueue.drain()
+            } finally {
+                folderCommandQueue.close()
             }
         }
         val folderPickerRegistration = remember(graph) { DesktopFolderPickerRegistration() }
@@ -905,7 +902,7 @@ private fun DesktopApplicationContent(
                                 folderPickerRegistration.release(handle)
                             }
                             if (picked != null) {
-                                folderCommandChannel.trySend {
+                                folderCommandQueue.enqueue {
                                     // Re-check and bind at the actual mutation, not only before dispatch:
                                     // the graph validates the token/generation atomically under its command lock.
                                     if (folderPickerRegistration.isCurrent(requestId) &&
@@ -939,7 +936,7 @@ private fun DesktopApplicationContent(
                         // control is bound to the generation it was constructed from.
                         val expectedGeneration = folderUiSnapshot.generation
                         cancelFolderPicker()
-                        folderCommandChannel.trySend {
+                        folderCommandQueue.enqueue {
                             runCatching { graph.submitClearMusicFolder(expectedGeneration = expectedGeneration) }
                         }
                     }
@@ -947,7 +944,7 @@ private fun DesktopApplicationContent(
                 rescan = {
                     if (!smoke) {
                         val expectedGeneration = folderUiSnapshot.generation
-                        folderCommandChannel.trySend {
+                        folderCommandQueue.enqueue {
                             runCatching { graph.submitRescanMusicFolder(expectedGeneration = expectedGeneration) }
                         }
                     }
@@ -955,7 +952,7 @@ private fun DesktopApplicationContent(
                 setNetworkFallback = { enabled ->
                     if (!smoke) {
                         val expectedGeneration = folderUiSnapshot.generation
-                        folderCommandChannel.trySend {
+                        folderCommandQueue.enqueue {
                             runCatching {
                                 graph.submitSetFolderNetworkFallback(enabled, expectedGeneration = expectedGeneration)
                             }

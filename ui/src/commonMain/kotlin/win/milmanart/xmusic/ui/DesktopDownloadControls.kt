@@ -380,8 +380,9 @@ private fun DesktopMusicFolderCard(folder: DesktopFolderActions) {
                     listOf(false to tr("Выкл", "Off"), true to tr("Вкл", "On")),
                     requestedFallback,
                 ) { on ->
-                    // Compare against requested (not effective) so Off is accepted while an On grant is pending.
-                    if (on != requestedFallback) folder.setNetworkFallback(on)
+                    // Forward every explicit selection to the ordered command owner. Filtering against the last
+                    // composed state drops a rapid Off click made before an earlier On recomposes.
+                    folder.setNetworkFallback(on)
                 }
             }
         }

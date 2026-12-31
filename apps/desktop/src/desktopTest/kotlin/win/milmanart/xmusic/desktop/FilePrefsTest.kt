@@ -476,4 +476,22 @@ class FilePrefsTest {
             deleteRecursively(dir)
         }
     }
+
+    @Test
+    fun testHookAssertionFailuresAreNeverSwallowed() {
+        val dir = tempDir()
+        try {
+            val prefs = FilePrefs(dir.resolve("prefs.json"))
+            prefs.beforeWriteSnapshotForTest = { throw AssertionError("before-write hook assertion") }
+            val first = assertFailsWith<AssertionError> { prefs.put("ui.theme", "dark") }
+            assertEquals("before-write hook assertion", first.message)
+            prefs.beforeWriteSnapshotForTest = null
+
+            prefs.afterTempFileSyncForTest = { throw AssertionError("after-temp-sync hook assertion") }
+            val second = assertFailsWith<AssertionError> { prefs.put("ui.theme", "light") }
+            assertEquals("after-temp-sync hook assertion", second.message)
+        } finally {
+            deleteRecursively(dir)
+        }
+    }
 }
