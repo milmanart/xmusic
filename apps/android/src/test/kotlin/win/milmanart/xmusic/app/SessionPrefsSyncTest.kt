@@ -9,10 +9,12 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import kotlin.concurrent.withLock
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
+import win.milmanart.xmusic.app.personalization.PREFS_BROKER_OWNER_ID_KEY
 import win.milmanart.xmusic.app.personalization.PrefsMetadataBackend
 import win.milmanart.xmusic.app.personalization.PrefsMetadataTx
 import win.milmanart.xmusic.app.personalization.SessionPrefsTransactions
@@ -41,7 +43,7 @@ class SessionPrefsSyncTest {
         override fun read(key: String): String? = meta[key]
 
         @Synchronized
-        override fun transaction(block: (PrefsMetadataTx) -> Boolean): Boolean {
+        override fun transaction(block: (PrefsMetadataTx) -> Boolean, commitGuard: () -> Boolean): Boolean {
             val metaSnapshot = LinkedHashMap(meta)
             val historySnapshot = history.toList()
             onTxBegin?.invoke()
@@ -63,8 +65,18 @@ class SessionPrefsSyncTest {
                 restore(metaSnapshot, historySnapshot)
                 throw t
             }
-            if (!ok) restore(metaSnapshot, historySnapshot)
-            return ok
+            if (!ok) {
+                restore(metaSnapshot, historySnapshot)
+                return false
+            }
+            val committed = try {
+                commitGuard()
+            } catch (t: Throwable) {
+                restore(metaSnapshot, historySnapshot)
+                throw t
+            }
+            if (!committed) restore(metaSnapshot, historySnapshot)
+            return committed
         }
 
         private fun restore(metaSnapshot: Map<String, String>, historySnapshot: List<String>) {
@@ -76,6 +88,7 @@ class SessionPrefsSyncTest {
 
     private class FakeSessionStore(val backend: FakeBackend = FakeBackend()) : PrefsSyncStore {
         private val tx = SessionPrefsTransactions(backend)
+        private val lock = Any()
         val events = mutableListOf<AnalyticsEvent>()
         var historyConsent = true
         var confirmCalls = 0
@@ -86,20 +99,83 @@ class SessionPrefsSyncTest {
         override fun eventsAfter(ts: Long, eventId: String, limit: Int): List<AnalyticsEvent> =
             events.filter { it.createdUtcMs > ts || (it.createdUtcMs == ts && it.eventId > eventId) }.take(limit)
 
+        private fun eventsAfterLocked(ts: Long, eventId: String, limit: Int): List<AnalyticsEvent> =
+            events.filter { it.createdUtcMs > ts || (it.createdUtcMs == ts && it.eventId > eventId) }
+                .sortedWith(compareBy({ it.createdUtcMs }, { it.eventId }))
+                .take(limit)
+
         override fun pendingClearEpoch(): Long = backend.read("prefs_pending_clear_epoch")?.toLongOrNull() ?: 0L
         override fun prefsEraseEpoch(): Long = backend.read("prefs_erase_epoch")?.toLongOrNull() ?: 0L
 
-        override fun setAccountIdForSession(accountId: String, guard: () -> Boolean): Boolean =
-            tx.setAccountId(accountId, guard)
+        private fun ownerMatchesLocked(accountId: String, brokerOwnerId: String): Boolean =
+            (backend.read("prefs_account_id") ?: "") == accountId.trim() &&
+                (backend.read(PREFS_BROKER_OWNER_ID_KEY) ?: "") == brokerOwnerId.trim()
+
+        override fun historyOwnerCurrentForSession(
+            accountId: String,
+            brokerOwnerId: String,
+            guard: () -> Boolean,
+        ): Boolean = synchronized(lock) { guard() && ownerMatchesLocked(accountId, brokerOwnerId) }
+
+        override fun eventsAfterForSession(
+            accountId: String,
+            brokerOwnerId: String,
+            ts: Long,
+            eventId: String,
+            limit: Int,
+            guard: () -> Boolean,
+        ): List<AnalyticsEvent> = synchronized(lock) {
+            if (!guard() || !ownerMatchesLocked(accountId, brokerOwnerId)) emptyList()
+            else eventsAfterLocked(ts, eventId, limit)
+        }
+
+        override fun commitAnalyticsCursorForSession(
+            accountId: String,
+            brokerOwnerId: String,
+            cursor: String,
+            guard: () -> Boolean,
+            write: () -> Unit,
+        ): Boolean = synchronized(lock) {
+            if (!guard() || !ownerMatchesLocked(accountId, brokerOwnerId)) return@synchronized false
+            write()
+            true
+        }
+
+        override fun setAccountIdForSession(
+            accountId: String,
+            brokerOwnerId: String,
+            guard: () -> Boolean,
+            withOwnership: (() -> Boolean) -> Boolean,
+        ): Boolean = withOwnership {
+            synchronized(lock) {
+                tx.setAccountId(
+                    accountId = accountId,
+                    guard = guard,
+                    brokerOwnerId = brokerOwnerId,
+                    withOwnership = { it() },
+                )
+            }
+        }
 
         override fun confirmPrefsClearForSession(
             accountId: String,
+            brokerOwnerId: String?,
             serverEpoch: Long,
             serverRev: Long,
             guard: () -> Boolean,
-        ): Boolean {
+            withOwnership: (() -> Boolean) -> Boolean,
+        ): Boolean = withOwnership {
             confirmCalls++
-            return tx.confirmPrefsClear(accountId, serverEpoch, serverRev, guard)
+            synchronized(lock) {
+                tx.confirmPrefsClear(
+                    accountId = accountId,
+                    serverEpoch = serverEpoch,
+                    serverRev = serverRev,
+                    guard = guard,
+                    brokerOwnerId = brokerOwnerId,
+                    withOwnership = { it() },
+                )
+            }
         }
 
         fun buildLocalPreferenceBucket(nowUtcMs: Long, deviceId: String): DevicePreferenceBucket =
@@ -113,27 +189,51 @@ class SessionPrefsSyncTest {
             nowUtcMs: Long,
             deviceId: String,
             accountId: String,
+            brokerOwnerId: String?,
             guard: () -> Boolean,
-        ): DevicePreferenceBucket? {
-            if (!guard()) return null
+        ): DevicePreferenceBucket? = synchronized(lock) {
+            if (!guard()) return@synchronized null
+            val expected = accountId.trim()
             val stored = backend.read("prefs_account_id") ?: ""
-            if (stored.isNotEmpty() && stored != accountId.trim()) return null
+            if (stored.isNotEmpty() && stored != expected) return@synchronized null
+            val expectedBroker = brokerOwnerId?.trim()
+            if (expectedBroker != null) {
+                val storedBroker = backend.read(PREFS_BROKER_OWNER_ID_KEY) ?: ""
+                if (storedBroker.isNotEmpty() && storedBroker != expectedBroker) return@synchronized null
+            }
             val bucket = buildLocalPreferenceBucket(nowUtcMs, deviceId)
             onBuildBucket?.invoke()
-            if (!guard()) return null
+            if (!guard()) return@synchronized null
             val storedAfter = backend.read("prefs_account_id") ?: ""
-            if (storedAfter.isNotEmpty() && storedAfter != accountId.trim()) return null
-            return bucket
+            if (storedAfter.isNotEmpty() && storedAfter != expected) return@synchronized null
+            if (expectedBroker != null) {
+                val storedBrokerAfter = backend.read(PREFS_BROKER_OWNER_ID_KEY) ?: ""
+                if (storedBrokerAfter.isNotEmpty() && storedBrokerAfter != expectedBroker) return@synchronized null
+            }
+            bucket
         }
 
         override fun applyRemotePreferenceStateForSession(
             state: AccountPreferenceState,
             accountId: String,
+            brokerOwnerId: String?,
             guard: () -> Boolean,
-        ): Boolean = tx.applyRemotePreferenceState(state, accountId, guard)
+            withOwnership: (() -> Boolean) -> Boolean,
+        ): Boolean = withOwnership {
+            synchronized(lock) {
+                tx.applyRemotePreferenceState(
+                    state = state,
+                    accountId = accountId,
+                    guard = guard,
+                    brokerOwnerId = brokerOwnerId,
+                    withOwnership = { it() },
+                )
+            }
+        }
 
         fun seedAccount(accountId: String, vararg historyRows: String) {
             backend.meta["prefs_account_id"] = accountId
+            backend.meta[PREFS_BROKER_OWNER_ID_KEY] = "broker-$accountId"
             backend.history = historyRows.toMutableList()
         }
 
@@ -154,16 +254,28 @@ class SessionPrefsSyncTest {
         private val broker: FakeBroker,
         override val accountId: String,
         override val deviceId: String = "device-$accountId",
+        override val brokerOwnerId: String = "broker-$accountId",
     ) : PrefsSyncSession {
         @Volatile var active = true
+        @Volatile var signOutInitiated = false
+        @Volatile var revokeOutstanding = false
         @Volatile override var isReady: Boolean = true
+        private val ownershipLock = java.util.concurrent.locks.ReentrantLock()
         var onGetPrefs: suspend (FakeSession) -> JsonObject = { prefsState() }
         var onPutPrefs: suspend (FakeSession, JsonObject) -> JsonObject = { _, _ -> prefsState(stateRev = 1L) }
         var onClearPrefs: suspend (FakeSession, Long) -> JsonObject = { _, epoch -> clearedReply(epoch, 1L) }
         var onUploadAnalytics: suspend (FakeSession, List<JsonObject>) -> Int = { _, events -> events.size }
         var onClearAnalytics: suspend (FakeSession) -> Unit = {}
 
-        override fun isCurrent(): Boolean = active && isReady
+        override fun isCurrent(): Boolean = active && !signOutInitiated && isReady
+
+        override fun <T> withOwnership(block: () -> T): T = ownershipLock.withLock(block)
+
+        /** Models ConnectClient sign-out initiation: the ticket epoch is invalidated while device.revoke is pending. */
+        fun initiateSignOut(revokePending: Boolean = true) {
+            signOutInitiated = true
+            revokeOutstanding = revokePending
+        }
         override suspend fun getPrefs(): JsonObject {
             broker.record(accountId, "prefs.get")
             return onGetPrefs(this)
@@ -242,8 +354,8 @@ class SessionPrefsSyncTest {
         sessionA.active = false
         val sessionB = FakeSession(broker, "B")
         // A's stale operation cannot switch metadata/history after ownership was lost.
-        assertFalse(store.setAccountIdForSession("A", { sessionA.isCurrent() }))
-        assertTrue(store.setAccountIdForSession("B", { sessionB.isCurrent() }))
+        assertFalse(store.setAccountIdForSession("A", sessionA.brokerOwnerId, { sessionA.isCurrent() }) { it() })
+        assertTrue(store.setAccountIdForSession("B", sessionB.brokerOwnerId, { sessionB.isCurrent() }) { it() })
         store.seedHistory("B-history")
         val metaB = LinkedHashMap(store.backend.meta)
 
@@ -269,7 +381,7 @@ class SessionPrefsSyncTest {
             store.onBuildBucket = null
             sessionA.active = false
             val sessionB = FakeSession(broker, "B")
-            assertTrue(store.setAccountIdForSession("B", { sessionB.isCurrent() }))
+            assertTrue(store.setAccountIdForSession("B", sessionB.brokerOwnerId, { sessionB.isCurrent() }) { it() })
             store.seedHistory("B-history")
             metaB = LinkedHashMap(store.backend.meta)
         }
@@ -300,7 +412,7 @@ class SessionPrefsSyncTest {
 
         sessionA.active = false
         val sessionB = FakeSession(broker, "B")
-        assertTrue(store.setAccountIdForSession("B", { sessionB.isCurrent() }))
+        assertTrue(store.setAccountIdForSession("B", sessionB.brokerOwnerId, { sessionB.isCurrent() }) { it() })
         store.seedHistory("B-history")
         val metaB = LinkedHashMap(store.backend.meta)
 
@@ -334,7 +446,7 @@ class SessionPrefsSyncTest {
 
         sessionA.active = false
         val sessionB = FakeSession(broker, "B")
-        assertTrue(store.setAccountIdForSession("B", { sessionB.isCurrent() }))
+        assertTrue(store.setAccountIdForSession("B", sessionB.brokerOwnerId, { sessionB.isCurrent() }) { it() })
         store.seedHistory("B-history")
         val metaB = LinkedHashMap(store.backend.meta)
 
@@ -365,7 +477,7 @@ class SessionPrefsSyncTest {
 
         sessionA.active = false
         val sessionB = FakeSession(broker, "B")
-        assertTrue(store.setAccountIdForSession("B", { sessionB.isCurrent() }))
+        assertTrue(store.setAccountIdForSession("B", sessionB.brokerOwnerId, { sessionB.isCurrent() }) { it() })
         store.seedHistory("B-history")
         val metaB = LinkedHashMap(store.backend.meta)
 
@@ -399,7 +511,7 @@ class SessionPrefsSyncTest {
 
         sessionA.active = false
         val sessionB = FakeSession(broker, "B")
-        assertTrue(store.setAccountIdForSession("B", { sessionB.isCurrent() }))
+        assertTrue(store.setAccountIdForSession("B", sessionB.brokerOwnerId, { sessionB.isCurrent() }) { it() })
         store.seedHistory("B-history")
         val metaB = LinkedHashMap(store.backend.meta)
 
@@ -474,5 +586,225 @@ class SessionPrefsSyncTest {
         assertEquals("4", backend.meta["prefs_state_rev"])
         assertEquals("5", backend.meta["data_generation"])
         assertEquals(listOf("A-history"), backend.history)
+    }
+
+    @Test
+    fun analyticsUploadRejectsHistoryOwnedByAnotherAccountWithoutPreferenceSync() = runBlocking {
+        val store = FakeSessionStore()
+        store.seedAccount("A", "A-history")
+        store.events += analyticsEvent("a-event", 10L)
+        val prefs = MapPrefs()
+        val broker = FakeBroker()
+        val sessionB = FakeSession(broker, "B")
+
+        coordinator(store, prefs).uploadAnalyticsOnce(sessionB, flushTelemetry = {})
+
+        assertTrue(broker.calls.isEmpty(), "B's session must never upload A-owned events: ${broker.calls}")
+        assertEquals(null, prefs.get(ANALYTICS_UPLOAD_CURSOR_KEY), "rejected upload must not advance the cursor")
+        assertEquals("A", store.backend.meta["prefs_account_id"])
+        assertEquals("broker-A", store.backend.meta[PREFS_BROKER_OWNER_ID_KEY])
+        assertEquals(listOf("A-history"), store.backend.history)
+    }
+
+    @Test
+    fun analyticsUploadRejectsEqualAccountIdOnDifferentBrokerOwner() = runBlocking {
+        val store = FakeSessionStore()
+        store.backend.meta["prefs_account_id"] = "A"
+        store.backend.meta[PREFS_BROKER_OWNER_ID_KEY] = "endpoint-one"
+        store.backend.history = mutableListOf("A-history")
+        store.events += analyticsEvent("a-event", 10L)
+        val prefs = MapPrefs()
+        val broker = FakeBroker()
+        val sameAccountOtherEndpoint = FakeSession(
+            broker,
+            accountId = "A",
+            brokerOwnerId = "endpoint-two",
+        )
+
+        coordinator(store, prefs).uploadAnalyticsOnce(sameAccountOtherEndpoint, flushTelemetry = {})
+
+        assertTrue(broker.calls.isEmpty(), "equal account IDs on different endpoints must not share history")
+        assertEquals(null, prefs.get(ANALYTICS_UPLOAD_CURSOR_KEY))
+        assertEquals("endpoint-one", store.backend.meta[PREFS_BROKER_OWNER_ID_KEY])
+
+        // Establishing the new endpoint owner clears the old endpoint's history and bumps the generation.
+        assertTrue(
+            store.setAccountIdForSession(
+                accountId = "A",
+                brokerOwnerId = "endpoint-two",
+                guard = { true },
+            ) { it() },
+        )
+        assertEquals("endpoint-two", store.backend.meta[PREFS_BROKER_OWNER_ID_KEY])
+        assertEquals("2", store.backend.meta["data_generation"])
+        assertTrue(store.backend.history.isEmpty())
+    }
+
+    @Test
+    fun analyticsUploadAdvancesCursorOnlyForMatchingOwner() = runBlocking {
+        val store = FakeSessionStore()
+        store.seedAccount("A", "A-history")
+        store.events += analyticsEvent("e1", 10L)
+        val prefs = MapPrefs()
+        val broker = FakeBroker()
+        val sessionA = FakeSession(broker, "A")
+
+        coordinator(store, prefs).uploadAnalyticsOnce(sessionA, flushTelemetry = {})
+
+        assertEquals(listOf("A:analytics"), broker.calls)
+        assertEquals("10|e1", prefs.get(ANALYTICS_UPLOAD_CURSOR_KEY))
+    }
+
+    @Test
+    fun transactionGateAfterFinalGuardBeforeCommitRollsBackWhenOwnershipIsInvalidated() {
+        val backend = FakeBackend()
+        backend.meta["prefs_account_id"] = "A"
+        backend.meta[PREFS_BROKER_OWNER_ID_KEY] = "broker-A"
+        backend.meta["prefs_erase_epoch"] = "0"
+        backend.meta["prefs_state_rev"] = "0"
+        backend.meta["data_generation"] = "1"
+        backend.history = mutableListOf("A-history")
+        var owner = "A"
+        var ownershipHeld = false
+        val tx = SessionPrefsTransactions(backend) {
+            assertTrue(ownershipHeld, "final guard and commit decision must run inside the ownership wrapper")
+            // Simulated invalidation immediately after the final successful guard, before commitment.
+            owner = "B"
+        }
+        val applied = tx.applyRemotePreferenceState(
+            state = AccountPreferenceState(eraseEpoch = 2L, stateRev = 3L, devices = emptyMap()),
+            accountId = "A",
+            guard = { owner == "A" },
+            brokerOwnerId = "broker-A",
+            withOwnership = { block ->
+                ownershipHeld = true
+                try {
+                    block()
+                } finally {
+                    ownershipHeld = false
+                }
+            },
+        )
+
+        assertFalse(applied, "ownership loss after the final guard must roll back before commitment")
+        assertEquals("0", backend.meta["prefs_erase_epoch"])
+        assertEquals("0", backend.meta["prefs_state_rev"])
+        assertEquals("1", backend.meta["data_generation"])
+        assertEquals(listOf("A-history"), backend.history)
+        assertFalse(ownershipHeld)
+    }
+
+    @Test
+    fun accountSwitchGateAfterFinalGuardWithoutOwnershipLossCommitsInsideWrapper() {
+        val backend = FakeBackend()
+        backend.meta["prefs_account_id"] = "A"
+        backend.meta[PREFS_BROKER_OWNER_ID_KEY] = "broker-A"
+        backend.meta["data_generation"] = "1"
+        backend.history = mutableListOf("A-history")
+        var hookRan = false
+        var ownershipHeld = false
+        val tx = SessionPrefsTransactions(backend) {
+            assertTrue(ownershipHeld)
+            hookRan = true
+        }
+        val switched = tx.setAccountId(
+            accountId = "B",
+            guard = { true },
+            brokerOwnerId = "broker-B",
+            withOwnership = { block ->
+                ownershipHeld = true
+                try {
+                    block()
+                } finally {
+                    ownershipHeld = false
+                }
+            },
+        )
+        assertTrue(switched)
+        assertTrue(hookRan)
+        assertEquals("B", backend.meta["prefs_account_id"])
+        assertEquals("broker-B", backend.meta[PREFS_BROKER_OWNER_ID_KEY])
+        assertEquals("2", backend.meta["data_generation"])
+        assertTrue(backend.history.isEmpty())
+    }
+
+    @Test
+    fun preferenceHandlerApplyRollsBackWhenSignOutEpochInvalidatedWithRevokeOutstanding() {
+        val store = FakeSessionStore()
+        store.seedAccount("A", "A-history")
+        store.backend.meta["prefs_erase_epoch"] = "0"
+        store.backend.meta["prefs_state_rev"] = "0"
+        store.backend.meta["data_generation"] = "1"
+        val broker = FakeBroker()
+        val sessionA = FakeSession(broker, "A")
+        var ownershipHeld = false
+        val tx = SessionPrefsTransactions(store.backend) {
+            assertTrue(ownershipHeld, "preference handler commit must be inside session ownership")
+            // Sign-out initiation invalidates the ticket epoch while device.revoke remains outstanding.
+            sessionA.initiateSignOut(revokePending = true)
+        }
+        val applied = tx.applyRemotePreferenceState(
+            state = AccountPreferenceState(eraseEpoch = 2L, stateRev = 3L, devices = emptyMap()),
+            accountId = "A",
+            guard = { sessionA.isCurrent() },
+            brokerOwnerId = sessionA.brokerOwnerId,
+            withOwnership = { block ->
+                sessionA.withOwnership {
+                    ownershipHeld = true
+                    try {
+                        block()
+                    } finally {
+                        ownershipHeld = false
+                    }
+                }
+            },
+        )
+        assertFalse(applied)
+        assertTrue(sessionA.revokeOutstanding)
+        assertFalse(sessionA.isCurrent())
+        assertFalse(ownershipHeld)
+        assertEquals("0", store.backend.meta["prefs_erase_epoch"])
+        assertEquals("0", store.backend.meta["prefs_state_rev"])
+        assertEquals("1", store.backend.meta["data_generation"])
+        assertEquals(listOf("A-history"), store.backend.history)
+    }
+
+    @Test
+    fun existingPreferenceHandlerRollsBackWhenSignOutInitiatedWithRevokeOutstanding() = runBlocking {
+        val store = FakeSessionStore()
+        store.seedAccount("A", "A-history")
+        store.backend.meta["data_generation"] = "3"
+        store.backend.meta["prefs_pending_clear_epoch"] = "2"
+        store.backend.meta["prefs_erase_epoch"] = "2"
+        store.backend.meta["prefs_state_rev"] = "4"
+        val broker = FakeBroker()
+        val sessionA = FakeSession(broker, "A")
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        sessionA.onClearPrefs = { _, epoch ->
+            entered.complete(Unit)
+            release.await()
+            FakeSession.clearedReply(epoch, stateRev = 9L)
+        }
+        val job = async(Dispatchers.Default) { coordinator(store).syncPrefsOnce(sessionA) }
+        withTimeout(5_000) { entered.await() }
+
+        // Sign-out initiation invalidates the ticket epoch immediately while device.revoke is still outstanding.
+        sessionA.initiateSignOut(revokePending = true)
+        assertTrue(sessionA.revokeOutstanding)
+        assertFalse(sessionA.isCurrent())
+        val metaDuringSignOut = LinkedHashMap(store.backend.meta)
+
+        release.complete(Unit)
+        withTimeout(5_000) { job.await() }
+
+        assertEquals(listOf("A:prefs.clear"), broker.calls)
+        assertEquals(0, store.confirmCalls, "resumed preference handler must not commit after sign-out initiation")
+        assertEquals(metaDuringSignOut, store.backend.meta)
+        assertEquals("2", store.backend.meta["prefs_pending_clear_epoch"])
+        assertEquals("2", store.backend.meta["prefs_erase_epoch"])
+        assertEquals("4", store.backend.meta["prefs_state_rev"])
+        assertEquals("3", store.backend.meta["data_generation"])
+        assertEquals(listOf("A-history"), store.backend.history)
     }
 }

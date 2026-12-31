@@ -490,13 +490,14 @@ class MainActivity : ComponentActivity() {
                                 }
                             },
                             onEraseHistory = {
+                                val request = app.acceptHistoryErase()
                                 lifecycleScope.launch(app.personalizationDispatcher) {
-                                    app.flushTelemetry()
-                                    app.homeSession.eraseHistoryAndModels()
-                                    app.clearServerAnalytics()
-                                    withContext(Dispatchers.Main) {
-                                        dataGen = app.personalizationStore.dataGeneration()
-                                        app.player.showToast(tr("История очищена", "History erased"))
+                                    val erased = app.runHistoryErase(request)
+                                    if (erased) {
+                                        withContext(Dispatchers.Main) {
+                                            dataGen = app.personalizationStore.dataGeneration()
+                                            app.player.showToast(tr("История очищена", "History erased"))
+                                        }
                                     }
                                 }
                             },
