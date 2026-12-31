@@ -5,7 +5,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -168,6 +170,13 @@ class DesktopFocusHostController(
     internal var afterRtcSendSettledForTest: ((t: String, sid: String, sent: Boolean) -> Unit)? = null
     /** Test seam invoked after a Connect binding callback has fully settled (never set in production). */
     internal var onBindingCallbackFinishedForTest: ((kind: String) -> Unit)? = null
+    /** Per-message completion seam (never set in production). */
+    internal var onRtcMessageFinishedForTest: ((t: String, sid: String) -> Unit)? = null
+    /** Test seams around the session-ticket collector observation (never set in production). */
+    internal var beforeBindingTicketObservationForTest: (suspend (ConnectClient.SyncSession?) -> Unit)? = null
+    internal var afterBindingTicketObservationForTest: ((ConnectClient.SyncSession?) -> Unit)? = null
+
+    internal fun pendingOffersForTest(): Int = synchronized(lock) { pendingFrom.size }
 
     private class Offer(
         val sid: String,
@@ -175,7 +184,9 @@ class DesktopFocusHostController(
         val connect: ConnectClient?,
         val ticket: ConnectClient.SyncSession?,
         val bindingGen: Long?,
-    )
+    ) {
+        var deliveryJob: Job? = null
+    }
 
     private data class PendingIce(val from: String, val candidate: String, val mid: String?, val index: Int)
 
@@ -307,13 +318,22 @@ class DesktopFocusHostController(
         runCatching { if (client.onHostRelease === bound.releaseHandler) client.onHostRelease = null }
     }
 
-    private fun onBindingTicketChanged(bound: BoundConnect, ticket: ConnectClient.SyncSession?) {
-        synchronized(lock) {
-            if (closed || boundConnect !== bound) return
-            if (bound.ticket === ticket) return
-            bound.ticket = ticket
-            // Sign-out or a replacement account on the same client loses every old offer, peer and channel.
-            invalidateSignallingLocked()
+    private suspend fun onBindingTicketChanged(bound: BoundConnect, ticket: ConnectClient.SyncSession?) {
+        try {
+            beforeBindingTicketObservationForTest?.invoke(ticket)
+            synchronized(lock) {
+                if (closed || boundConnect !== bound) return
+                // A collector callback can be suspended past a newer message-driven observation. Never let a stale
+                // ticket observation invalidate offers or peers established under the current session.
+                val current = runCatching { bound.client.syncSession.value }.getOrNull()
+                if (current !== ticket) return
+                if (bound.ticket === ticket) return
+                bound.ticket = ticket
+                // Sign-out or a replacement account on the same client loses every old offer, peer and channel.
+                invalidateSignallingLocked()
+            }
+        } finally {
+            runCatching { afterBindingTicketObservationForTest?.invoke(ticket) }
         }
     }
 
@@ -539,9 +559,11 @@ class DesktopFocusHostController(
 
     private fun invalidateSignallingLocked() {
         controllerGen += 1
+        val offers = offerOwners.values.toList()
+        offerOwners.clear()
+        for (offer in offers) offer.deliveryJob?.cancel()
         pendingFrom.clear()
         pendingIce.clear()
-        offerOwners.clear()
         val pending = pendingAnswerers.values.toList()
         pendingAnswerers.clear()
         for (answerer in pending) runCatching { answerer.close() }
@@ -629,6 +651,17 @@ class DesktopFocusHostController(
         return true
     }
 
+    private fun isPendingOfferBrokerOwnerLocked(
+        offer: Offer,
+        client: ConnectClient?,
+        ticket: ConnectClient.SyncSession?,
+        bindingGen: Long?,
+    ): Boolean {
+        if (!enabled || closed || client == null || ticket == null) return false
+        if (offer.connect !== client || offer.ticket !== ticket || offer.bindingGen != bindingGen) return false
+        return isTicketOwnerLocked(client, ticket, bindingGen)
+    }
+
     private fun isAnswerAuthorizedLocked(
         offer: Offer,
         myGen: Long,
@@ -688,6 +721,9 @@ class DesktopFocusHostController(
             onRtcHostInternal(msg, client, ticket, bindingGen)
         } finally {
             runCatching { onBindingCallbackFinishedForTest?.invoke("rtc") }
+            val t = msg.str("t") ?: ""
+            val sid = msg.str("sid") ?: ""
+            runCatching { onRtcMessageFinishedForTest?.invoke(t, sid) }
         }
     }
 
@@ -752,6 +788,10 @@ class DesktopFocusHostController(
                 if (msg.str("from") == null) {
                     synchronized(lock) {
                         if (!isMessageOwnerLocked(connect, ticket, bindingGen)) return
+                        val pending = offerOwners[sid]
+                        if (pending != null && isPendingOfferBrokerOwnerLocked(pending, connect, ticket, bindingGen)) {
+                            detachLocked(sid)
+                        }
                         val peer = answerers[sid]
                         if (peer != null) {
                             if (isPeerMessageOwnerLocked(peer, connect, ticket, bindingGen)) {
@@ -795,140 +835,161 @@ class DesktopFocusHostController(
                 pendingIce[sid] = mutableListOf()
             }
         }
-        val answerer = answererFactory()
-        if (answerer == null) {
-            var stillCurrent = false
-            synchronized(lock) {
-                stillCurrent = isOfferCurrentLocked(offer, myGen, connect, ticket, bindingGen)
-                removeOwnedOfferLocked(offer)
-            }
-            if (stillCurrent) {
-                rtcReady = false
-                refreshAvailability()
-                pushCaps(hostTakeover = false)
-            }
-            return
+        val delivery = scope.launch(start = CoroutineStart.LAZY) {
+            deliverOffer(offer, myGen, sdp)
         }
-        val admitted = synchronized(lock) {
-            if (!isOfferCurrentLocked(offer, myGen, connect, ticket, bindingGen)) {
-                removeOwnedOfferLocked(offer)
-                false
-            } else {
-                pendingAnswerers[sid] = answerer
+        val owned = synchronized(lock) {
+            if (offerOwners[sid] === offer) {
+                offer.deliveryJob = delivery
                 true
+            } else {
+                false
             }
         }
-        if (!admitted) {
-            answerer.close()
+        if (!owned) {
+            delivery.cancel()
             return
         }
-        val answer = try {
-            answerer.accept(sdp)
-        } catch (e: CancellationException) {
-            removePendingAnswerer(offer, answerer)
-            answerer.close()
-            throw e
-        } catch (_: Throwable) {
-            removePendingAnswerer(offer, answerer)
-            answerer.close()
-            return
-        }
-        // Keep the reservation and answerer owned through answer delivery: ICE queues, rtc.close/rebinding can
-        // cancel it immediately, and it still counts against MAX_PEERS until registration or terminal cleanup.
-        val authorized = synchronized(lock) {
-            isOfferCurrentLocked(offer, myGen, connect, ticket, bindingGen) &&
-                pendingAnswerers[sid] === answerer
-        }
-        if (!authorized) {
-            removePendingAnswerer(offer, answerer)
-            answerer.close()
-            return
-        }
-        val sendAllowed = synchronized(lock) {
-            isAnswerAuthorizedLocked(offer, myGen, connect, ticket, bindingGen) &&
-                pendingAnswerers[sid] === answerer &&
-                pendingFrom[sid] == from
-        }
-        if (!sendAllowed) {
-            removePendingAnswerer(offer, answerer)
-            answerer.close()
-            return
-        }
-        val answered = sendScoped(
-            connect = connect,
-            ticket = ticket,
-            t = "rtc.answer",
-            to = from,
-            sid = sid,
-            extra = buildJsonObject { put("sdp", answer) },
-            stillAllowed = {
+        delivery.start()
+        delivery.join()
+    }
+
+    private suspend fun deliverOffer(offer: Offer, myGen: Long, sdp: String) {
+        val from = offer.from
+        val sid = offer.sid
+        val connect = offer.connect ?: return
+        val ticket = offer.ticket
+        val bindingGen = offer.bindingGen
+        var answerer: RtcAnswerer? = null
+        var registered = false
+        try {
+            val created = answererFactory()
+            if (created == null) {
+                var stillCurrent = false
                 synchronized(lock) {
-                    isAnswerAuthorizedLocked(offer, myGen, connect, ticket, bindingGen) &&
-                        offerOwners[sid] === offer &&
-                        pendingAnswerers[sid] === answerer &&
-                        pendingFrom[sid] == from
+                    stillCurrent = isOfferCurrentLocked(offer, myGen, connect, ticket, bindingGen)
+                    removeOwnedOfferLocked(offer)
                 }
-            },
-        )
-        if (!answered) {
-            removePendingAnswerer(offer, answerer)
-            answerer.close()
-            return
-        }
-        var early: List<PendingIce> = emptyList()
-        val registered = synchronized(lock) {
-            val stillOwned = isAnswerAuthorizedLocked(offer, myGen, connect, ticket, bindingGen) &&
-                offerOwners[sid] === offer &&
-                pendingAnswerers[sid] === answerer &&
-                pendingFrom[sid] == from
-            if (!stillOwned) {
-                if (pendingAnswerers[sid] === answerer) pendingAnswerers.remove(sid)
-                removeOwnedOfferLocked(offer)
-                false
-            } else {
-                val session = ticket
-                if (session == null) {
-                    if (pendingAnswerers[sid] === answerer) pendingAnswerers.remove(sid)
+                if (stillCurrent) {
+                    rtcReady = false
+                    refreshAvailability()
+                    pushCaps(hostTakeover = false)
+                }
+                return
+            }
+            answerer = created
+            val admitted = synchronized(lock) {
+                if (!isOfferCurrentLocked(offer, myGen, connect, ticket, bindingGen)) {
                     removeOwnedOfferLocked(offer)
                     false
                 } else {
-                    early = pendingIce.remove(sid) ?: emptyList()
-                    pendingFrom.remove(sid)
-                    pendingAnswerers.remove(sid)
-                    val iceJob = scope.launch(start = CoroutineStart.LAZY) {
-                        try {
-                            answerer.localIce.collect { candidate ->
-                                sendIce(connect, ticket, bindingGen, answerer, from, sid, candidate)
-                            }
-                        } catch (e: CancellationException) {
-                            throw e
-                        } catch (_: Throwable) {
-                            log("ICE signalling failed")
-                        }
-                    }
-                    val stateJob = scope.launch(start = CoroutineStart.LAZY) {
-                        answerer.state.collect { state ->
-                            if (state == LinkState.FAILED || state == LinkState.CLOSED) {
-                                synchronized(lock) { if (answerers[sid]?.answerer === answerer) detachLocked(sid) }
-                            }
-                        }
-                    }
-                    val peer = Peer(sid, from, answerer, iceJob, stateJob, connect, session, bindingGen)
-                    answerers[sid] = peer
-                    offerOwners.remove(sid)
-                    for (p in early) if (p.from == from) answerer.addRemoteIce(p.candidate, p.mid, p.index)
-                    core.attach(from, sid, AnswererHostLink(answerer), isAuthorized = { isPeerAuthorized(sid, peer) })
-                    iceJob.start()
-                    stateJob.start()
+                    pendingAnswerers[sid] = created
                     true
                 }
             }
+            if (!admitted) return
+            val answer = try {
+                created.accept(sdp)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                return
+            }
+            // Keep the reservation and answerer owned through answer delivery: ICE queues, rtc.close/rebinding can
+            // cancel it immediately, and it still counts against MAX_PEERS until registration or terminal cleanup.
+            val authorized = synchronized(lock) {
+                isOfferCurrentLocked(offer, myGen, connect, ticket, bindingGen) &&
+                    pendingAnswerers[sid] === created &&
+                    pendingFrom[sid] == from
+            }
+            if (!authorized) return
+            val sendAllowed = synchronized(lock) {
+                isAnswerAuthorizedLocked(offer, myGen, connect, ticket, bindingGen) &&
+                    pendingAnswerers[sid] === created &&
+                    pendingFrom[sid] == from
+            }
+            if (!sendAllowed) return
+            val answered = sendScoped(
+                connect = connect,
+                ticket = ticket,
+                t = "rtc.answer",
+                to = from,
+                sid = sid,
+                extra = buildJsonObject { put("sdp", answer) },
+                stillAllowed = {
+                    synchronized(lock) {
+                        isAnswerAuthorizedLocked(offer, myGen, connect, ticket, bindingGen) &&
+                            offerOwners[sid] === offer &&
+                            pendingAnswerers[sid] === created &&
+                            pendingFrom[sid] == from
+                    }
+                },
+            )
+            if (!answered) return
+            var early: List<PendingIce> = emptyList()
+            val didRegister = synchronized(lock) {
+                val stillOwned = isAnswerAuthorizedLocked(offer, myGen, connect, ticket, bindingGen) &&
+                    offerOwners[sid] === offer &&
+                    pendingAnswerers[sid] === created &&
+                    pendingFrom[sid] == from
+                if (!stillOwned) {
+                    false
+                } else {
+                    val session = ticket
+                    if (session == null) {
+                        false
+                    } else {
+                        early = pendingIce.remove(sid) ?: emptyList()
+                        pendingFrom.remove(sid)
+                        pendingAnswerers.remove(sid)
+                        val iceJob = scope.launch(start = CoroutineStart.LAZY) {
+                            try {
+                                created.localIce.collect { candidate ->
+                                    sendIce(connect, ticket, bindingGen, created, from, sid, candidate)
+                                }
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (_: Throwable) {
+                                log("ICE signalling failed")
+                            }
+                        }
+                        val stateJob = scope.launch(start = CoroutineStart.LAZY) {
+                            created.state.collect { state ->
+                                if (state == LinkState.FAILED || state == LinkState.CLOSED) {
+                                    synchronized(lock) { if (answerers[sid]?.answerer === created) detachLocked(sid) }
+                                }
+                            }
+                        }
+                        val peer = Peer(sid, from, created, iceJob, stateJob, connect, session, bindingGen)
+                        answerers[sid] = peer
+                        offerOwners.remove(sid)
+                        offer.deliveryJob = null
+                        for (p in early) if (p.from == from) created.addRemoteIce(p.candidate, p.mid, p.index)
+                        core.attach(from, sid, AnswererHostLink(created), isAuthorized = { isPeerAuthorized(sid, peer) })
+                        iceJob.start()
+                        stateJob.start()
+                        true
+                    }
+                }
+            }
+            if (!didRegister) return
+            registered = true
+            log("answered offer")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            // Failed attempt; finally removes our reservation and closes our answerer.
+        } finally {
+            if (!registered) {
+                val a = answerer
+                if (a != null) {
+                    removePendingAnswerer(offer, a)
+                    runCatching { a.close() }
+                } else {
+                    synchronized(lock) { removeOwnedOfferLocked(offer) }
+                }
+            }
         }
-        if (!registered) {
-            answerer.close()
-            return
-        }
-        log("answered offer")
     }
 
     private fun removePendingAnswerer(offer: Offer, answerer: RtcAnswerer) {
@@ -956,8 +1017,16 @@ class DesktopFocusHostController(
         var sent = false
         try {
             beforeRtcSendAdmissionForTest?.invoke(t, sid)
+            currentCoroutineContext().ensureActive()
             if (stillAllowed()) {
-                sent = runCatching { connect.sendRtcScoped(session, t, to, sid, extra) }.isSuccess
+                sent = try {
+                    connect.sendRtcScoped(session, t, to, sid, extra)
+                    true
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Throwable) {
+                    false
+                }
             }
         } finally {
             runCatching { afterRtcSendSettledForTest?.invoke(t, sid, sent) }
@@ -1004,7 +1073,7 @@ class DesktopFocusHostController(
     }
 
     private fun detachLocked(sid: String) {
-        offerOwners.remove(sid)
+        offerOwners.remove(sid)?.deliveryJob?.cancel()
         pendingFrom.remove(sid)
         pendingIce.remove(sid)
         pendingAnswerers.remove(sid)?.let { answerer -> runCatching { answerer.close() } }
