@@ -21,6 +21,7 @@ import win.milmanart.xmusic.innertube.InnerTube
 import win.milmanart.xmusic.innertube.InnerTubeException
 import win.milmanart.xmusic.innertube.Quality
 import win.milmanart.xmusic.innertube.Song
+import win.milmanart.xmusic.innertube.StreamAuthorizationRevoked
 import win.milmanart.xmusic.innertube.StreamInfo
 
 @Serializable
@@ -213,7 +214,9 @@ suspend fun downloadTrackAudioDetailed(
     val supportRevision = yt.streamSupportRevision
     if (!authorize()) return null
     var stream = try {
-        yt.stream(videoId, quality, tier, exclude = exclude)
+        yt.stream(videoId, quality, tier, exclude = exclude, authorize = authorize)
+    } catch (_: StreamAuthorizationRevoked) {
+        return null
     } catch (e: CancellationException) {
         throw e
     } catch (e: InnerTubeException) {
@@ -296,7 +299,13 @@ suspend fun downloadTrackAudioDetailed(
             val revBefore = yt.streamSupportRevision
             if (!authorize()) return null
             val fresh = try {
-                yt.stream(videoId, quality, tier, skip = refusedClients, sameFileAs = old, exclude = exclude)
+                yt.stream(
+                    videoId, quality, tier,
+                    skip = refusedClients, sameFileAs = old, exclude = exclude,
+                    authorize = authorize,
+                )
+            } catch (_: StreamAuthorizationRevoked) {
+                return null
             } catch (e2: CancellationException) {
                 throw e2
             } catch (e2: InnerTubeException) {

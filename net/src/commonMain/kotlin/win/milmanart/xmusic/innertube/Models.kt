@@ -233,6 +233,9 @@ class InnerTubeException(
 /** The shared resolution was invalidated repeatedly before it could be delivered; no stale URL is returned. */
 class StreamStaleException : Exception("stream_stale")
 
+/** The caller's authorization for this resolution was withdrawn before the next resolver/network request. */
+class StreamAuthorizationRevoked : Exception("stream_authorization_revoked")
+
 /** The catalog session generation changed before or during a metadata request; no stale result is returned. */
 class CatalogStaleException(
     val expectedGeneration: Long,

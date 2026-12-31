@@ -68,13 +68,28 @@ import win.milmanart.xmusic.ui.SubtitleTranslator
 /** Service data only (theme, quality, YouTube visitorData); audio never goes here. */
 class SharedPrefs(c: Context) : Prefs {
     private val sp = c.getSharedPreferences("xmusic", Context.MODE_PRIVATE)
-    override fun get(key: String): String? = sp.getString(key, null)
+    /**
+     * SharedPreferencesImpl updates RAM before commit() reports disk failure. A failed durable removal therefore
+     * leaves get() null while the old marker is still on disk; keep returning the last marker value until a later
+     * checked removal succeeds so login/marker recovery cannot falsely report success in the same process.
+     */
+    private val failedDurableRemovals = java.util.concurrent.ConcurrentHashMap<String, String>()
+    override fun get(key: String): String? = failedDurableRemovals[key] ?: sp.getString(key, null)
     override fun put(key: String, value: String?) {
+        if (value != null) failedDurableRemovals.remove(key)
         sp.edit().apply { if (value == null) remove(key) else putString(key, value) }.apply()
     }
 
-    override fun putDurable(key: String, value: String?): Boolean =
-        sp.edit().apply { if (value == null) remove(key) else putString(key, value) }.commit()
+    override fun putDurable(key: String, value: String?): Boolean {
+        val previous = sp.getString(key, null)
+        val ok = sp.edit().apply { if (value == null) remove(key) else putString(key, value) }.commit()
+        if (ok) {
+            failedDurableRemovals.remove(key)
+        } else if (value == null && previous != null) {
+            failedDurableRemovals[key] = previous
+        }
+        return ok
+    }
 }
 
 class XMusicApp : Application() {
@@ -168,54 +183,61 @@ class XMusicApp : Application() {
     fun debugWebViewCookieCleanupProbe(mode: String) {
         val url = "https://music.youtube.com"
         val probeCookie = "xmusic_probe_cookie=1"
+        // Persistent cookie (expiry present): must survive a process restart before cleanup is tested.
+        val probeSetCookie = "$probeCookie; Max-Age=86400; Expires=Wed, 31 Dec 2099 23:59:59 GMT; Path=/"
         fun hasProbeCookie(): Boolean? = runCatching {
             CookieManager.getInstance().getCookie(url)?.contains(probeCookie) == true
         }.getOrNull()
+        fun logCleanup(prefix: String, report: CookieCleanupReport) {
+            val remaining = hasProbeCookie()
+            xlog(
+                "cookie_probe: $prefix requested=${report.requested} completed=${report.completed} " +
+                    "flushed=${report.flushed} removedAny=${report.removedAny} " +
+                    "webStorageCleared=${report.webStorageCleared} ok=${report.ok} remaining=$remaining",
+            )
+        }
         val handler = android.os.Handler(android.os.Looper.getMainLooper())
+        fun afterStartupCleanup(action: () -> Unit) {
+            var attempts = 0
+            fun poll() {
+                if (startupCookieCleanupDone || attempts++ >= 50) action() else handler.postDelayed({ poll() }, 100)
+            }
+            poll()
+        }
         when (mode) {
             "seed" -> {
-                fun seedAfterStartupSweep() {
+                // Let the normal startup sweep finish first, then seed a persistent cookie and arm the two
+                // debug-only startup-sweep skips needed to observe survival and post-cleanup deletion on restarts.
+                afterStartupCleanup {
                     val seededWrite = runCatching {
                         val cm = CookieManager.getInstance()
-                        cm.setCookie(url, "$probeCookie; Path=/")
+                        cm.setCookie(url, probeSetCookie)
                         cm.flush()
                         true
                     }.getOrDefault(false)
                     handler.postDelayed({
-                        val seeded = seededWrite && hasProbeCookie() == true
-                        xlog("cookie_probe: seed seeded=$seeded")
-                        cleanupWebViewCookies { report ->
-                            val remaining = hasProbeCookie()
-                            xlog(
-                                "cookie_probe: cleanup requested=${report.requested} completed=${report.completed} " +
-                                    "flushed=${report.flushed} removedAny=${report.removedAny} " +
-                                    "webStorageCleared=${report.webStorageCleared} ok=${report.ok} remaining=$remaining",
-                            )
-                        }
+                        val present = hasProbeCookie()
+                        val seeded = seededWrite && present == true
+                        val skipRestarts = if (seeded && runCatching {
+                                prefs.putDurable(PREF_DEBUG_COOKIE_PROBE_SKIP_SWEEPS, "2")
+                            }.getOrDefault(false)
+                        ) 2 else 0
+                        xlog("cookie_probe: seed seeded=$seeded present=$present skip_restarts=$skipRestarts")
                     }, 300)
                 }
-                var waitAttempts = 0
-                fun waitForStartupSweep() {
-                    if (startupCookieCleanupDone || waitAttempts++ >= 30) {
-                        seedAfterStartupSweep()
-                    } else {
-                        handler.postDelayed({ waitForStartupSweep() }, 100)
-                    }
-                }
-                waitForStartupSweep()
+            }
+            "survive" -> {
+                handler.postDelayed({
+                    val present = hasProbeCookie()
+                    xlog("cookie_probe: survive present=$present")
+                    cleanupWebViewCookies { report -> logCleanup("cleanup", report) }
+                }, 300)
             }
             "verify" -> {
                 handler.postDelayed({
                     val present = hasProbeCookie()
                     xlog("cookie_probe: verify present=$present")
-                    cleanupWebViewCookies { report ->
-                        val remaining = hasProbeCookie()
-                        xlog(
-                            "cookie_probe: verify_cleanup requested=${report.requested} completed=${report.completed} " +
-                                "flushed=${report.flushed} removedAny=${report.removedAny} " +
-                                "webStorageCleared=${report.webStorageCleared} ok=${report.ok} remaining=$remaining",
-                        )
-                    }
+                    cleanupWebViewCookies { report -> logCleanup("verify_cleanup", report) }
                 }, 300)
             }
             else -> xlog("cookie_probe: ignored mode")
@@ -411,7 +433,22 @@ class XMusicApp : Application() {
         // First: every later string (notification, InnerTube hl) reads the app language.
         win.milmanart.xmusic.AppLanguage.init(this)
         // Sweep leftover WebView cookies/WebStorage from a killed or interrupted login before normal startup.
-        cleanupWebViewCookies { startupCookieCleanupDone = true }
+        // Dev-only cookie probe arms two one-shot skips so it can observe a persistent cookie across restarts.
+        val skipStartupSweep = BuildConfig.DEV_EXTRAS && runCatching {
+            val remaining = prefs.get(PREF_DEBUG_COOKIE_PROBE_SKIP_SWEEPS)?.toIntOrNull() ?: 0
+            if (remaining > 0) {
+                if (remaining == 1) prefs.putDurable(PREF_DEBUG_COOKIE_PROBE_SKIP_SWEEPS, null)
+                else prefs.putDurable(PREF_DEBUG_COOKIE_PROBE_SKIP_SWEEPS, (remaining - 1).toString())
+                true
+            } else {
+                false
+            }
+        }.getOrDefault(false)
+        if (skipStartupSweep) {
+            startupCookieCleanupDone = true
+        } else {
+            cleanupWebViewCookies { startupCookieCleanupDone = true }
+        }
         Telemetry.install(
             Telemetry.Config(
                 // Single-owner phase (owner decision, 24.12.2026): full detailed logs for everyone.
@@ -817,6 +854,7 @@ class XMusicApp : Application() {
         const val PREF_FOCUS = "focus.on"
         const val PREF_CANDIDATES = "personalization.candidates"
         const val PREF_NAME = "connect.name"
+        private const val PREF_DEBUG_COOKIE_PROBE_SKIP_SWEEPS = "debug.cookie_probe.skip_sweeps"
         private const val PREF_ANALYTICS_CURSOR = "telemetry.upload.cursor"
         const val DEFAULT_URL = "wss://xmusic.milmanart.win/v1/ws"
         private const val AUTO_SAVE_TICK_MS = 30_000L

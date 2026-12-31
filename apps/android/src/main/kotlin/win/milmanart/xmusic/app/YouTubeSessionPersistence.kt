@@ -19,10 +19,16 @@ internal class YouTubeSessionPersistence(
     var recoveryRequired: Boolean = false
         private set
 
+    /**
+     * SharedPreferences.commit() can update the in-memory map even when disk persistence fails. Once a durable
+     * marker removal has failed, never trust a null in-memory marker again until a checked durable removal succeeds.
+     */
+    private var pendingClearMarkerLatched: Boolean = false
+
     @Synchronized
     fun restore(): String? {
         recoveryRequired = false
-        if (prefs.get(PREF_YOUTUBE_CLEAR_PENDING) == "1") {
+        if (pendingClearMarkerPresent()) {
             val cleared = runCatching { secrets.clear() }
             if (cleared.isSuccess) {
                 if (!clearPendingMarkerIfPresent()) {
@@ -47,7 +53,7 @@ internal class YouTubeSessionPersistence(
     @Synchronized
     fun current(): String? {
         if (recoveryRequired) return null
-        if (prefs.get(PREF_YOUTUBE_CLEAR_PENDING) == "1") return null
+        if (pendingClearMarkerPresent()) return null
         val stored = runCatching { secrets.get() }.getOrNull() ?: return null
         if (isSecretStoreTombstone(stored)) return null
         return sanitizeYouTubeCookieHeader(stored)?.takeIf(::hasYouTubeSessionCookie)
@@ -95,11 +101,21 @@ internal class YouTubeSessionPersistence(
         return false
     }
 
-    private fun pendingClearMarkerPresent(): Boolean =
-        runCatching { prefs.get(PREF_YOUTUBE_CLEAR_PENDING) == "1" }.getOrDefault(true)
+    private fun pendingClearMarkerPresent(): Boolean {
+        if (pendingClearMarkerLatched) return true
+        return runCatching { prefs.get(PREF_YOUTUBE_CLEAR_PENDING) == "1" }.getOrDefault(true)
+    }
 
     private fun clearPendingMarkerIfPresent(): Boolean {
-        if (prefs.get(PREF_YOUTUBE_CLEAR_PENDING) != "1") return true
-        return runCatching { prefs.putDurable(PREF_YOUTUBE_CLEAR_PENDING, null) }.getOrDefault(false)
+        val markerPresent = pendingClearMarkerLatched ||
+            runCatching { prefs.get(PREF_YOUTUBE_CLEAR_PENDING) == "1" }.getOrDefault(true)
+        if (!markerPresent) return true
+        val removed = runCatching { prefs.putDurable(PREF_YOUTUBE_CLEAR_PENDING, null) }.getOrDefault(false)
+        if (removed) {
+            pendingClearMarkerLatched = false
+            return true
+        }
+        pendingClearMarkerLatched = true
+        return false
     }
 }

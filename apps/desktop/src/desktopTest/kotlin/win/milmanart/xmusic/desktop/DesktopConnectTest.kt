@@ -3,6 +3,7 @@ package win.milmanart.xmusic.desktop
 import io.ktor.client.HttpClient
 import io.ktor.client.plugins.websocket.WebSockets
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
@@ -32,6 +33,7 @@ import win.milmanart.xmusic.connect.ConnectClient
 import win.milmanart.xmusic.connect.ConnectException
 import win.milmanart.xmusic.connect.ConnectUi
 import win.milmanart.xmusic.connect.DeviceInfo
+import win.milmanart.xmusic.connect.SECRET_STORE_TOMBSTONE
 import win.milmanart.xmusic.innertube.Prefs
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
@@ -81,10 +83,13 @@ class DesktopConnectTest {
     private class BlockingSecretStore(private var value: String? = null) : DesktopSecretStore {
         override val isPersistent: Boolean = true
         @Volatile var blockNextPut = false
+        @Volatile var failClear = false
+        @Volatile var failTombstone = false
         val putEntered = CountDownLatch(1)
         val releasePut = CountDownLatch(1)
         val putCalls = AtomicInteger()
         val clearCalls = AtomicInteger()
+        val tombstoneCalls = AtomicInteger()
         @Synchronized override fun get(): String? = value
         @Synchronized override fun put(json: String) {
             putCalls.incrementAndGet()
@@ -97,7 +102,14 @@ class DesktopConnectTest {
         }
         @Synchronized override fun clear() {
             clearCalls.incrementAndGet()
+            if (failClear) throw java.io.IOException("simulated clear failure")
             value = null
+        }
+        @Synchronized override fun tombstone(): Boolean {
+            tombstoneCalls.incrementAndGet()
+            if (failTombstone) return false
+            value = SECRET_STORE_TOMBSTONE
+            return value == SECRET_STORE_TOMBSTONE
         }
         override fun close() = Unit
     }
@@ -573,17 +585,19 @@ class DesktopConnectTest {
             val prefs = MemoryPrefs()
             val client = clientFor(broker, secrets, prefs)
             val gate = broker.gateNextAuthReply("auth.pair")
+            val teardown = CompletableDeferred<Long>()
+            client.onSessionTeardown = { gen -> if (teardown.isActive) teardown.complete(gen) }
             try {
                 val pair = async(Dispatchers.Default) { client.pair("123456") }
                 assertTrue(gate.awaitEntered(15_000), "broker must hold auth.pair reply before storeCreds")
                 assertTrue(broker.receivedMessages("auth.pair").isNotEmpty())
                 withTimeout(15_000) { client.signOut() }
                 assertEquals("1", prefs.get("connect.manual.unlink"), "signOut marks manual unlink before reply")
-                gate.release()
+                assertTrue(gate.releaseAndAwaitFinished(15_000), "auth.pair gate must finish released")
                 val pairResult = withTimeout(15_000) { pair.await() }
                 assertTrue(pairResult.isFailure, "pairing cancelled before broker reply must fail")
+                withTimeout(10_000) { teardown.await() }
                 assertTrue(awaitTrue(10_000) { broker.liveConnections() == 0 }, "gated auth socket must tear down")
-                delay(200)
 
                 assertEquals(0, secrets.putCalls.get(), "signOut before broker reply must skip secrets.put")
                 assertNull(secrets.get(), "no credential may be persisted")
@@ -616,6 +630,8 @@ class DesktopConnectTest {
             val prefs = MemoryPrefs()
             val client = clientFor(broker, secrets, prefs)
             val gate = broker.gateNextAuthReply("auth.google")
+            val teardown = CompletableDeferred<Long>()
+            client.onSessionTeardown = { gen -> if (teardown.isActive) teardown.complete(gen) }
             try {
                 val auth = async(Dispatchers.Default) {
                     client.signInGoogle(syntheticGoogleIdToken("google-sub-late-reply"), "challenge-late")
@@ -624,11 +640,11 @@ class DesktopConnectTest {
                 assertTrue(broker.receivedMessages("auth.google").isNotEmpty())
                 withTimeout(15_000) { client.signOut() }
                 assertEquals("1", prefs.get("connect.manual.unlink"), "signOut marks manual unlink before reply")
-                gate.release()
+                assertTrue(gate.releaseAndAwaitFinished(15_000), "auth.google gate must finish released")
                 val authResult = withTimeout(15_000) { auth.await() }
                 assertTrue(authResult.isFailure, "Google auth cancelled before broker reply must fail")
+                withTimeout(10_000) { teardown.await() }
                 assertTrue(awaitTrue(10_000) { broker.liveConnections() == 0 }, "gated auth socket must tear down")
-                delay(200)
 
                 assertEquals(0, secrets.putCalls.get(), "signOut before broker reply must skip secrets.put")
                 assertNull(secrets.get(), "no Google credential may be persisted")
@@ -732,6 +748,309 @@ class DesktopConnectTest {
             try {
                 assertFalse(fresh.ui.value.linked, "fresh client must not restore rolled-back Google auth")
                 assertNull(secrets.get())
+            } finally {
+                fresh.close()
+            }
+        }
+    }
+
+    @Test
+    fun savedTokenReconnectCannotRepersistAfterOfflineSignOut() = runBlocking<Unit> {
+        DesktopTestBroker().use { broker ->
+            val saved = """{"device_token":"tok-secret","account_id":"a1","device_id":"me"}"""
+            val secrets = BlockingSecretStore(saved)
+            val prefs = MemoryPrefs()
+            val urlEntered = CountDownLatch(1)
+            val releaseUrl = CountDownLatch(1)
+            val idle = CountDownLatch(1)
+            val client = ConnectClient(
+                http = HttpClient { install(WebSockets) },
+                secrets = secrets,
+                prefs = prefs,
+                device = { DeviceInfo("pc", "windows", "model", "1.0") },
+                urlProvider = {
+                    urlEntered.countDown()
+                    releaseUrl.await(15, TimeUnit.SECONDS)
+                    broker.url()
+                },
+                userAgent = "xMusic/test",
+            )
+            client.onLoopWaitingForWork = { idle.countDown() }
+            try {
+                client.start()
+                assertTrue(urlEntered.await(15, TimeUnit.SECONDS), "reconnect must capture saved token then block URL resolution")
+                withTimeout(15_000) { client.signOut() }
+                assertEquals("1", prefs.get("connect.manual.unlink"), "offline signOut sets manual unlink")
+                releaseUrl.countDown()
+                assertTrue(idle.await(15, TimeUnit.SECONDS), "loop must settle without token after stale reconnect abort")
+                assertEquals(0, secrets.putCalls.get(), "stale reconnect must never write credentials")
+                assertNull(secrets.get(), "offline sign-out must stay deleted")
+                assertEquals(0, broker.connections.get(), "stale reconnect must not open a socket")
+                assertNull(client.ui.value.error, "stale reconnect must not pollute UI error")
+                assertFalse(client.ui.value.linked)
+                assertFalse(client.ui.value.connected)
+                assertFalse(client.ui.value.ready)
+                assertFalse(client.ui.value.signOutPending)
+                assertEquals("1", prefs.get("connect.manual.unlink"))
+            } finally {
+                releaseUrl.countDown()
+                client.close()
+            }
+            val fresh = clientFor(broker, secrets, prefs)
+            try {
+                assertFalse(fresh.ui.value.linked, "fresh client must stay unlinked after offline sign-out")
+                assertNull(secrets.get())
+                assertEquals("1", prefs.get("connect.manual.unlink"))
+            } finally {
+                fresh.close()
+            }
+        }
+    }
+
+    @Test
+    fun pairCancelDuringGatedHelloLeavesNoCredentialOrLinkedUi() = runBlocking<Unit> {
+        DesktopTestBroker().use { broker ->
+            val secrets = BlockingSecretStore()
+            val prefs = MemoryPrefs(mapOf("connect.manual.unlink" to "1"))
+            val client = clientFor(broker, secrets, prefs)
+            val helloGate = broker.gateNextReply("hello")
+            val teardown = CompletableDeferred<Long>()
+            client.onSessionTeardown = { gen -> if (teardown.isActive) teardown.complete(gen) }
+            try {
+                val pair = async(Dispatchers.Default) { client.pair("123456") }
+                assertTrue(helloGate.awaitEntered(15_000), "pairing must reach gated hello")
+                assertTrue(broker.receivedMessages("auth.pair").isNotEmpty())
+                assertEquals(1, secrets.putCalls.get(), "credentials are staged before hello, not linked yet")
+                assertFalse(client.ui.value.linked, "staged credentials must not link UI before terminal commit")
+                pair.cancelAndJoin()
+                assertTrue(helloGate.releaseAndAwaitFinished(15_000), "hello gate must finish released")
+                withTimeout(10_000) { teardown.await() }
+                assertEquals(1, secrets.putCalls.get(), "cancelled hello must roll back the staged credential")
+                assertTrue(secrets.clearCalls.get() >= 1, "rollback must delete the staged credential")
+                assertNull(secrets.get())
+                assertEquals("1", prefs.get("connect.manual.unlink"))
+                assertNull(client.ui.value.error)
+                assertFalse(client.ui.value.linked)
+                assertFalse(client.ui.value.connected)
+                assertFalse(client.ui.value.ready)
+                assertFalse(client.ui.value.signOutPending)
+            } finally {
+                helloGate.release()
+                client.close()
+            }
+            val fresh = clientFor(broker, secrets, prefs)
+            try {
+                assertFalse(fresh.ui.value.linked)
+                assertNull(secrets.get())
+                assertEquals("1", prefs.get("connect.manual.unlink"))
+            } finally {
+                fresh.close()
+            }
+        }
+    }
+
+    @Test
+    fun googleCancelDuringGatedHelloLeavesNoCredentialOrLinkedUi() = runBlocking<Unit> {
+        DesktopTestBroker().use { broker ->
+            val secrets = BlockingSecretStore()
+            val prefs = MemoryPrefs(mapOf("connect.manual.unlink" to "1"))
+            val client = clientFor(broker, secrets, prefs)
+            val helloGate = broker.gateNextReply("hello")
+            val teardown = CompletableDeferred<Long>()
+            client.onSessionTeardown = { gen -> if (teardown.isActive) teardown.complete(gen) }
+            try {
+                val auth = async(Dispatchers.Default) {
+                    client.signInGoogle(syntheticGoogleIdToken("google-sub-gated-hello"), "challenge-hello")
+                }
+                assertTrue(helloGate.awaitEntered(15_000), "Google auth must reach gated hello")
+                assertTrue(broker.receivedMessages("auth.google").isNotEmpty())
+                assertEquals(1, secrets.putCalls.get(), "Google credentials are staged before hello, not linked yet")
+                assertFalse(client.ui.value.linked, "staged Google credentials must not link UI before terminal commit")
+                auth.cancelAndJoin()
+                assertTrue(helloGate.releaseAndAwaitFinished(15_000), "hello gate must finish released")
+                withTimeout(10_000) { teardown.await() }
+                assertEquals(1, secrets.putCalls.get(), "cancelled Google hello must roll back the staged credential")
+                assertTrue(secrets.clearCalls.get() >= 1)
+                assertNull(secrets.get())
+                assertEquals("1", prefs.get("connect.manual.unlink"))
+                assertNull(client.ui.value.error)
+                assertFalse(client.ui.value.linked)
+                assertFalse(client.ui.value.connected)
+                assertFalse(client.ui.value.ready)
+                assertFalse(client.ui.value.signOutPending)
+            } finally {
+                helloGate.release()
+                client.close()
+            }
+            val fresh = clientFor(broker, secrets, prefs)
+            try {
+                assertFalse(fresh.ui.value.linked)
+                assertNull(secrets.get())
+                assertEquals("1", prefs.get("connect.manual.unlink"))
+            } finally {
+                fresh.close()
+            }
+        }
+    }
+
+    @Test
+    fun gatedHelloCancellationRollbackFailureRecordsDurableRecovery() = runBlocking<Unit> {
+        DesktopTestBroker().use { broker ->
+            val secrets = BlockingSecretStore().apply {
+                failClear = true
+                failTombstone = true
+            }
+            val prefs = MemoryPrefs(mapOf("connect.manual.unlink" to "1"))
+            val client = clientFor(broker, secrets, prefs)
+            val helloGate = broker.gateNextReply("hello")
+            val teardown = CompletableDeferred<Long>()
+            client.onSessionTeardown = { gen -> if (teardown.isActive) teardown.complete(gen) }
+            try {
+                val pair = async(Dispatchers.Default) { client.pair("123456") }
+                assertTrue(helloGate.awaitEntered(15_000), "pairing must reach gated hello after staging credentials")
+                assertEquals(1, secrets.putCalls.get(), "credential must be staged before gated hello")
+                assertFalse(client.ui.value.linked)
+                pair.cancelAndJoin()
+                assertTrue(helloGate.releaseAndAwaitFinished(15_000))
+                withTimeout(10_000) { teardown.await() }
+                assertTrue(secrets.clearCalls.get() >= 1 && secrets.tombstoneCalls.get() >= 1)
+                assertTrue(client.ui.value.signOutPending, "failed rollback must stay fail-closed")
+                assertFalse(client.ui.value.linked)
+                assertFalse(client.ui.value.connected)
+                assertFalse(client.ui.value.ready)
+                assertEquals("1", prefs.get("connect.signout.pending"), "failed rollback must durably record recovery")
+                assertEquals("1", prefs.get("connect.manual.unlink"))
+                assertNull(client.ui.value.error)
+            } finally {
+                helloGate.release()
+                client.close()
+            }
+            val fresh = clientFor(broker, secrets, prefs)
+            try {
+                assertFalse(fresh.ui.value.linked)
+                assertTrue(fresh.ui.value.signOutPending)
+                assertEquals("1", prefs.get("connect.signout.pending"))
+            } finally {
+                fresh.close()
+            }
+        }
+    }
+
+    @Test
+    fun cancellationRollbackFailureRecordsDurableRecovery() = runBlocking<Unit> {
+        DesktopTestBroker().use { broker ->
+            val secrets = BlockingSecretStore().apply {
+                failClear = true
+                failTombstone = true
+            }
+            val prefs = MemoryPrefs(mapOf("connect.manual.unlink" to "1"))
+            val client = clientFor(broker, secrets, prefs)
+            try {
+                secrets.blockNextPut = true
+                val pair = async(Dispatchers.Default) { client.pair("123456") }
+                assertTrue(secrets.putEntered.await(15, TimeUnit.SECONDS), "pairing must reach serialized commit put")
+                assertTrue(broker.receivedMessages("auth.pair").isNotEmpty())
+                pair.cancelAndJoin()
+                secrets.releasePut.countDown()
+                assertTrue(
+                    awaitTrue(10_000) { secrets.clearCalls.get() >= 1 && secrets.tombstoneCalls.get() >= 1 },
+                    "failed rollback must attempt clear and tombstone",
+                )
+                assertTrue(
+                    awaitTrue(5_000) {
+                        !client.ui.value.linked && !client.ui.value.connected && !client.ui.value.ready &&
+                            client.ui.value.signOutPending
+                    },
+                    "failed rollback must leave fail-closed UI",
+                )
+                assertEquals("1", prefs.get("connect.signout.pending"), "failed rollback must durably record recovery")
+                assertEquals("1", prefs.get("connect.manual.unlink"))
+                assertNull(client.ui.value.error)
+                assertNotNull(secrets.get(), "both clear and tombstone failures leave the store blob for retry")
+            } finally {
+                secrets.releasePut.countDown()
+                client.close()
+            }
+            // Fresh client sees the durable pending marker and stays fail-closed even while the store still fails.
+            val fresh = clientFor(broker, secrets, prefs)
+            try {
+                assertFalse(fresh.ui.value.linked)
+                assertTrue(fresh.ui.value.signOutPending)
+                assertEquals("1", prefs.get("connect.signout.pending"))
+            } finally {
+                fresh.close()
+            }
+        }
+    }
+
+    @Test
+    fun cancellationRollbackTombstoneFailureAndDeletionFailureAreHandled() = runBlocking<Unit> {
+        DesktopTestBroker().use { broker ->
+            val secrets = BlockingSecretStore().apply {
+                failClear = true
+                failTombstone = false
+            }
+            val prefs = MemoryPrefs(mapOf("connect.manual.unlink" to "1"))
+            val client = clientFor(broker, secrets, prefs)
+            try {
+                secrets.blockNextPut = true
+                val pair = async(Dispatchers.Default) { client.pair("123456") }
+                assertTrue(secrets.putEntered.await(15, TimeUnit.SECONDS))
+                pair.cancelAndJoin()
+                secrets.releasePut.countDown()
+                assertTrue(awaitTrue(10_000) { secrets.tombstoneCalls.get() >= 1 })
+                assertTrue(awaitTrue(5_000) { client.ui.value.signOutPending && !client.ui.value.linked })
+                assertEquals(SECRET_STORE_TOMBSTONE, secrets.get(), "tombstone fallback must invalidate the replacement")
+                assertEquals("1", prefs.get("connect.signout.pending"))
+            } finally {
+                secrets.releasePut.countDown()
+                client.close()
+            }
+            val fresh = clientFor(broker, secrets, prefs)
+            try {
+                assertFalse(fresh.ui.value.linked)
+                assertTrue(fresh.ui.value.signOutPending)
+            } finally {
+                fresh.close()
+            }
+        }
+    }
+
+    @Test
+    fun failedReplacementPreservesPriorValidCredentialsAndManualUnlink() = runBlocking<Unit> {
+        DesktopTestBroker().use { broker ->
+            val secrets = InMemorySecretStore()
+            val prefs = MemoryPrefs(mapOf("connect.manual.unlink" to "1"))
+            val client = clientFor(broker, secrets, prefs)
+            val teardowns = AtomicInteger()
+            client.onSessionTeardown = { teardowns.incrementAndGet() }
+            var previous: String? = null
+            try {
+                assertTrue(client.pair("123456").isSuccess)
+                assertTrue(awaitTrue { client.ui.value.linked && client.ui.value.ready })
+                previous = assertNotNull(secrets.get())
+                val helloGate = broker.gateNextReply("hello")
+                try {
+                    val replacement = async(Dispatchers.Default) { client.pair("654321") }
+                    assertTrue(helloGate.awaitEntered(15_000), "replacement must reach gated hello")
+                    replacement.cancelAndJoin()
+                    assertTrue(helloGate.releaseAndAwaitFinished(15_000))
+                    assertTrue(awaitTrue(10_000) { teardowns.get() >= 2 }, "replacement session must finish teardown")
+                } finally {
+                    helloGate.release()
+                }
+                assertEquals(previous, secrets.get(), "prior valid credential must be preserved on failed replacement")
+                assertEquals("1", prefs.get("connect.manual.unlink"), "manual unlink must be preserved")
+                assertTrue(client.ui.value.linked, "prior in-memory login must not be cleared by failed replacement")
+                assertNull(client.ui.value.error)
+            } finally {
+                client.close()
+            }
+            val fresh = clientFor(broker, secrets, prefs)
+            try {
+                assertTrue(fresh.ui.value.linked)
+                assertEquals(previous, secrets.get())
+                assertEquals("1", prefs.get("connect.manual.unlink"))
             } finally {
                 fresh.close()
             }

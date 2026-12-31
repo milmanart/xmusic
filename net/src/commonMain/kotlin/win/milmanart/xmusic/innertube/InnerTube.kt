@@ -1298,11 +1298,16 @@ open class InnerTube(
         sameFileAs: StreamInfo? = null,
         exclude: Set<FileIdentity> = emptySet(),
         bypassCache: Boolean = false,
+        authorize: (() -> Boolean)? = null,
     ): StreamInfo {
-        val cacheable = skip.isEmpty() && sameFileAs == null && exclude.isEmpty() && !bypassCache
+        // Calls with an authorization predicate resolve independently of shared/cached flights, so withdrawal
+        // stops only that caller and never revokes independent users' shared resolution work.
+        val cacheable = authorize == null && skip.isEmpty() && sameFileAs == null && exclude.isEmpty() && !bypassCache
         if (!cacheable) {
             return try {
-                resolveStream(videoId, quality, tier, skip, sameFileAs, exclude, sessionSnapshot(), null)
+                resolveStream(videoId, quality, tier, skip, sameFileAs, exclude, sessionSnapshot(), null, authorize)
+            } catch (e: StreamAuthorizationRevoked) {
+                throw e
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -1427,7 +1432,12 @@ open class InnerTube(
         exclude: Set<FileIdentity>,
         session: SessionSnapshot,
         flight: StreamFlight?,
+        authorize: (() -> Boolean)? = null,
     ): StreamInfo = withContext(Dispatchers.Default) {
+        fun ensureAuthorized() {
+            if (authorize != null && !authorize()) throw StreamAuthorizationRevoked()
+        }
+        ensureAuthorized()
         var last: Exception? = null
         var terminalRefusal: InnerTubeException? = null
         val fallbacks = mutableListOf<RetainedFallback>()
@@ -1486,6 +1496,7 @@ open class InnerTube(
         }
 
         suspend fun attemptOffer(entry: ObservedResponse, offer: AudioOffer): OfferOutcome {
+            ensureAuthorized()
             ledger.get(entry, offer)?.let { return it }
             val timing = entry.timing
             if (!timing.valid) {
@@ -1525,8 +1536,11 @@ open class InnerTube(
                     expiresAtMs = finalExpiresAt,
                 )
                 val resolved = OfferOutcome.Resolved(info)
+                ensureAuthorized()
                 ledger.put(entry, offer, resolved)
                 resolved
+            } catch (e: StreamAuthorizationRevoked) {
+                throw e
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -1537,13 +1551,16 @@ open class InnerTube(
         }
 
         suspend fun fetchClient(client: PlayerClient) {
+            ensureAuthorized()
             val usesAuth = client in authenticated &&
                 client.supportsCookies &&
                 !session.cookie.isNullOrBlank() &&
                 !session.sapisid.isNullOrBlank()
             try {
-                val visitor = if (usesAuth) null else ensureVisitor()
-                val (response, bundle) = playerResponse(client, videoId, visitor, session)
+                val visitor = if (usesAuth) null else ensureVisitor(authorize)
+                ensureAuthorized()
+                val (response, bundle) = playerResponse(client, videoId, visitor, session, authorize)
+                ensureAuthorized()
                 val receivedAt = nowMs()
                 val timing = responseTiming(response, receivedAt)
                 val offers = if (timing.valid) parseAudioOffers(response, videoId) else emptyList()
@@ -1614,6 +1631,8 @@ open class InnerTube(
                     last = e
                     xlog("yt: ${client.name} failed (${failureStatus(e)})")
                 }
+            } catch (e: StreamAuthorizationRevoked) {
+                throw e
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -1636,6 +1655,7 @@ open class InnerTube(
 
         suspend fun fetchClients() {
             while (stopReason == null && clientIndex < allClients.size) {
+                ensureAuthorized()
                 val client = allClients[clientIndex++]
                 if (client.name in skip) {
                     playbackEvent("${client.name}: skipped (previous_url_refused)")
@@ -1670,6 +1690,7 @@ open class InnerTube(
             }
             pending.sortBy { it.first }
             for ((_, pair) in pending) {
+                ensureAuthorized()
                 val (entry, offer) = pair
                 when (val prior = ledger.get(entry, offer)) {
                     is OfferOutcome.Resolved -> {
@@ -1718,6 +1739,7 @@ open class InnerTube(
         suspend fun finalizeStream(): StreamInfo {
             var chosen = pickLiveFallback(selected, fallbacks)
             while (true) {
+                ensureAuthorized()
                 if (chosen == null) {
                     val progressed = resumePlayback()
                     chosen = pickLiveFallback(selected, fallbacks)
@@ -1729,6 +1751,7 @@ open class InnerTube(
                 val bestFormat = computeBest(observed, chosen, support, exclude, videoId, ledger, memo, bestBudget)
                 // Check the actual winner after the last best-solving suspension.
                 if (isInfoLiveNow(chosen, nowMs())) {
+                    ensureAuthorized()
                     val finalInfo = chosen.copy(best = bestFormat)
                     if (selected == null) playbackEvent("selected fallback itag=${finalInfo.itag}")
                     return finalInfo
@@ -1821,16 +1844,22 @@ open class InnerTube(
         else -> InnerTubeException("resolution_failed", unplayable = true)
     }
 
-    private suspend fun getPlayerBundle(ua: String): PlayerBundle {
+    private suspend fun getPlayerBundle(ua: String, authorize: (() -> Boolean)? = null): PlayerBundle {
+        fun ensureAuthorized() {
+            if (authorize != null && !authorize()) throw StreamAuthorizationRevoked()
+        }
+        ensureAuthorized()
         val cached = playerBundle
         if (cached != null && Platform.monoMs() - cached.fetchedMonoMs < PLAYER_TTL_MS) {
             return cached
         }
         return playerMutex.withLock {
+            ensureAuthorized()
             val cur = playerBundle
             if (cur != null && Platform.monoMs() - cur.fetchedMonoMs < PLAYER_TTL_MS) {
                 return@withLock cur
             }
+            ensureAuthorized()
             val iframeResp = http.get("https://www.youtube.com/iframe_api") {
                 header("User-Agent", ua)
             }
@@ -1842,6 +1871,7 @@ open class InnerTube(
             var playerUrl = ""
             var code: String? = null
             for (variant in PLAYER_VARIANTS) {
+                ensureAuthorized()
                 val u = "https://www.youtube.com/s/player/$pid/$variant"
                 try {
                     val jsResp = http.get(u) { header("User-Agent", ua) }
@@ -1849,6 +1879,8 @@ open class InnerTube(
                     playerUrl = u
                     code = jsResp.bodyAsText()
                     break
+                } catch (e: StreamAuthorizationRevoked) {
+                    throw e
                 } catch (e: CancellationException) {
                     throw e
                 } catch (_: Throwable) {
@@ -1866,12 +1898,18 @@ open class InnerTube(
         videoId: String,
         visitor: String?,
         session: SessionSnapshot,
+        authorize: (() -> Boolean)? = null,
     ): Pair<JsonElement, PlayerBundle?> {
+        fun ensureAuthorized() {
+            if (authorize != null && !authorize()) throw StreamAuthorizationRevoked()
+        }
+        ensureAuthorized()
         val ck = if (c.supportsCookies) session.cookie?.takeIf { it.isNotBlank() } else null
         val sid = if (c.supportsCookies) session.sapisid?.takeIf { it.isNotBlank() } else null
         val useAuth = ck != null && sid != null
         val origin = "https://${c.host}"
-        val bundle = if (c.requiresJs) getPlayerBundle(c.userAgent) else null
+        val bundle = if (c.requiresJs) getPlayerBundle(c.userAgent, authorize) else null
+        ensureAuthorized()
 
         val body = buildJsonObject {
             putJsonObject("context") {
@@ -1892,6 +1930,7 @@ open class InnerTube(
                 }
             }
         }
+        ensureAuthorized()
         val resp = httpNoRedirect.post("$origin/youtubei/v1/player?prettyPrint=false") {
             contentType(ContentType.Application.Json)
             header("User-Agent", c.userAgent)
@@ -2516,7 +2555,11 @@ open class InnerTube(
 
     // ---- transport ----
 
-    private suspend fun ensureVisitor(): String? {
+    private suspend fun ensureVisitor(authorize: (() -> Boolean)? = null): String? {
+        fun ensureAuthorized() {
+            if (authorize != null && !authorize()) throw StreamAuthorizationRevoked()
+        }
+        ensureAuthorized()
         val cur = visitorData
         val ts = prefs?.get(KEY_VISITOR_TS)?.toLongOrNull() ?: 0L
         if (cur != null && (ts <= 0L || Platform.nowMs() - ts <= VISITOR_TTL_MS)) {
@@ -2524,6 +2567,7 @@ open class InnerTube(
             return cur
         }
         visitorMutex.withLock {
+            ensureAuthorized()
             val now = Platform.nowMs()
             val storedTs = prefs?.get(KEY_VISITOR_TS)?.toLongOrNull() ?: 0L
             if (visitorData != null && storedTs > 0L && now - storedTs > VISITOR_TTL_MS) {
@@ -2532,8 +2576,11 @@ open class InnerTube(
                 prefs?.put(KEY_VISITOR_TS, null)
             }
             if (visitorData == null) {
+                ensureAuthorized()
                 try {
-                    remix("music/get_search_suggestions") { put("input", "a") }
+                    remix("music/get_search_suggestions", authorize = authorize) { put("input", "a") }
+                } catch (e: StreamAuthorizationRevoked) {
+                    throw e
                 } catch (e: CancellationException) {
                     throw e
                 } catch (_: Exception) {
@@ -2541,6 +2588,7 @@ open class InnerTube(
                 }
             }
         }
+        ensureAuthorized()
         return visitorData
     }
 
@@ -2566,6 +2614,7 @@ open class InnerTube(
         continuationToken: String? = null,
         session: SessionSnapshot? = null,
         language: String? = null,
+        authorize: (() -> Boolean)? = null,
         fill: kotlinx.serialization.json.JsonObjectBuilder.() -> Unit,
     ): JsonElement {
         val snapshot = session ?: sessionSnapshot()
@@ -2584,6 +2633,7 @@ open class InnerTube(
         val ck = snapshot.cookie?.takeIf { it.isNotBlank() }
         val sid = snapshot.sapisid?.takeIf { it.isNotBlank() }
         val authorizedCall = authenticated && ck != null && sid != null
+        if (authorize != null && !authorize()) throw StreamAuthorizationRevoked()
         val resp = httpNoRedirect.post("https://music.youtube.com/youtubei/v1/$endpoint?prettyPrint=false") {
             if (continuationToken != null) {
                 parameter("ctoken", continuationToken)
