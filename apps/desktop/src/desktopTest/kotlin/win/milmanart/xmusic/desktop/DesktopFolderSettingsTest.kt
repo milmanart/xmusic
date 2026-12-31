@@ -829,6 +829,53 @@ class DesktopFolderSettingsTest {
     }
 
     @Test
+    fun earlyWithdrawalForSessionOnlyReplacementDoesNotRevokePreviousPersistedFolder() {
+        val base = tempDir("xmusic-folder-m5-")
+        val folderA = tempDir("xmusic-folder-m5-a-")
+        val folderB = tempDir("xmusic-folder-m5-b-")
+        val prefsFile = base.resolve("profile").resolve("prefs.json")
+        val marker = prefsFile.parent.resolve(DesktopFolderSettings.REVOCATION_MARKER_FILE)
+        try {
+            Files.createDirectories(prefsFile.parent)
+            val protector = FakeProtector()
+            val independent = MemoryFolderRevocationPersistence()
+            val settings = DesktopFolderSettings(FilePrefs(prefsFile), protector, independent, LocalAccess)
+            val canonicalA = folderA.toRealPath()
+            val canonicalB = folderB.toRealPath()
+            assertTrue(settings.save(FolderConfig(canonicalA, allowNetwork = false)))
+            assertTrue(settings.save(FolderConfig(canonicalA, allowNetwork = true)))
+            assertEquals("1", FilePrefs(prefsFile).get(DesktopFolderSettings.KEY_NETWORK))
+
+            // Failed persistence of B leaves B as a session-only replacement while durable A stays configured.
+            protector.failProtect.set(true)
+            assertFalse(settings.save(FolderConfig(canonicalB, allowNetwork = true)))
+            assertTrue(settings.sessionOnly)
+            settings.recordAcceptedWithdrawal(canonicalB)
+            assertTrue(settings.withdrawNetworkConsent(canonicalB))
+            assertTrue(FilePrefs(prefsFile).flush())
+
+            assertTrue(independent.keys().isEmpty(), "session-only B withdrawal must not revoke independent state")
+            assertFalse(Files.exists(marker), "session-only B withdrawal must not write profile-wide marker")
+            assertEquals("1", FilePrefs(prefsFile).get(DesktopFolderSettings.KEY_NETWORK))
+
+            protector.failProtect.set(false)
+            val restarted = DesktopFolderSettings(
+                FilePrefs(prefsFile),
+                protector,
+                MemoryFolderRevocationPersistence(),
+                LocalAccess,
+            ).load()
+            assertEquals(canonicalA, restarted.root)
+            assertTrue(restarted.allowNetwork, "durable A consent must survive Off on session-only B")
+            assertFalse(restarted.blocked)
+        } finally {
+            deleteRecursively(base)
+            deleteRecursively(folderA)
+            deleteRecursively(folderB)
+        }
+    }
+
+    @Test
     fun revocationMarkerDirectoryIsRejectedAndPreserved() {
         val base = tempDir("xmusic-folder-marker-dir-")
         val folder = tempDir("xmusic-folder-marker-dir-music-")

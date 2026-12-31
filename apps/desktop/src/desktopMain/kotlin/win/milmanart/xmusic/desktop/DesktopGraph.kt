@@ -254,6 +254,8 @@ class DesktopGraph private constructor(
 
     /** Snapshot-backed getters (no settings lock acquisition). */
     val folderSessionOnly: Boolean get() = _folderSnapshot.value.sessionOnly
+    /** Test access to configured folder settings seams. */
+    internal val folderSettingsForTest: DesktopFolderSettings? get() = folderSettings
     val folderNotice: String? get() = _folderSnapshot.value.notice
     val folderBlocked: Boolean get() = _folderSnapshot.value.blocked
 
