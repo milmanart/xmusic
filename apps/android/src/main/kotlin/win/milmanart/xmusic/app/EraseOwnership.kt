@@ -35,7 +35,50 @@ interface EraseGuardedPersonalizationStore {
         guard: () -> Boolean,
         ownerAccountId: String?,
         ownerBrokerOwnerId: String?,
-    ): EraseOutcome
+    ): EraseOutcome = eraseAllForOwner(guard, ownerAccountId, ownerBrokerOwnerId, false)
+
+    fun eraseAllForOwner(
+        guard: () -> Boolean,
+        ownerAccountId: String?,
+        ownerBrokerOwnerId: String?,
+        ownerLinked: Boolean,
+    ): EraseOutcome = eraseAllForOwner(guard, ownerAccountId, ownerBrokerOwnerId)
+}
+
+/** Stable owner identity captured at erase acceptance, even while a linked account is offline without a live ticket. */
+internal data class CapturedEraseIdentity(
+    val accountId: String?,
+    val brokerOwnerId: String?,
+    val linked: Boolean,
+) {
+    companion object {
+        val UNOWNED = CapturedEraseIdentity(null, null, linked = false)
+    }
+}
+
+/**
+ * Captures the accepted erase identity from either the live session ticket or the linked Connect UI/binding.
+ * A linked-but-offline account keeps its stable account ID and endpoint-derived broker identity; genuinely
+ * signed-out/unlinked history remains unowned/local-only.
+ */
+internal fun capturedHistoryEraseIdentity(
+    linked: Boolean,
+    uiAccountId: String?,
+    endpointId: String?,
+    endpointUrl: String?,
+    liveAccountId: String? = null,
+    liveBrokerOwnerId: String? = null,
+): CapturedEraseIdentity {
+    if (!liveAccountId.isNullOrBlank() && !liveBrokerOwnerId.isNullOrBlank()) {
+        return CapturedEraseIdentity(liveAccountId, liveBrokerOwnerId, linked = true)
+    }
+    if (!linked) return CapturedEraseIdentity.UNOWNED
+    val account = uiAccountId?.trim()?.takeIf { it.isNotEmpty() }
+    return CapturedEraseIdentity(
+        accountId = account,
+        brokerOwnerId = encodeBrokerOwnerId(endpointId, endpointUrl),
+        linked = true,
+    )
 }
 
 /** Thrown when ownership is lost during a guarded local history erase so the coordinator does not reset its state. */
@@ -54,6 +97,7 @@ internal class OwnershipGuardedPersonalizationStore(
         val guard: () -> Boolean,
         val ownerAccountId: String?,
         val ownerBrokerOwnerId: String?,
+        val ownerLinked: Boolean = false,
     ) {
         var outcome: EraseOutcome? = null
     }
@@ -81,7 +125,7 @@ internal class OwnershipGuardedPersonalizationStore(
         }
         val guarded = delegate as? EraseGuardedPersonalizationStore
         val outcome = if (guarded != null) {
-            guarded.eraseAllForOwner(scope.guard, scope.ownerAccountId, scope.ownerBrokerOwnerId)
+            guarded.eraseAllForOwner(scope.guard, scope.ownerAccountId, scope.ownerBrokerOwnerId, scope.ownerLinked)
         } else {
             val generation = delegate.eraseAll()
             if (scope.guard()) {

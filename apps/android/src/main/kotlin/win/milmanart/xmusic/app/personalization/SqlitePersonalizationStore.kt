@@ -24,6 +24,7 @@ import win.milmanart.xmusic.app.EraseGuardedPersonalizationStore
 import win.milmanart.xmusic.app.EraseOutcome
 import win.milmanart.xmusic.app.TelemetryAcceptance
 import win.milmanart.xmusic.app.TelemetryAcceptanceStore
+import win.milmanart.xmusic.app.TelemetryOrigin
 import win.milmanart.xmusic.personalization.FeatureSchemaV2
 import win.milmanart.xmusic.personalization.HabitSnapshot
 import win.milmanart.xmusic.personalization.HomeFilterRanker
@@ -47,6 +48,9 @@ import win.milmanart.xmusic.personalization.localCalendarOf
 internal const val PREFS_BROKER_OWNER_ID_KEY = "prefs_broker_owner_id"
 internal const val PREFS_PENDING_CLEAR_OWNER_ACCOUNT_KEY = "prefs_pending_clear_owner_account"
 internal const val PREFS_PENDING_CLEAR_OWNER_BROKER_KEY = "prefs_pending_clear_owner_broker"
+internal const val PREFS_PENDING_ANALYTICS_CLEAR_EPOCH_KEY = "prefs_pending_analytics_clear_epoch"
+internal const val PREFS_PENDING_ANALYTICS_CLEAR_OWNER_ACCOUNT_KEY = "prefs_pending_analytics_clear_owner_account"
+internal const val PREFS_PENDING_ANALYTICS_CLEAR_OWNER_BROKER_KEY = "prefs_pending_analytics_clear_owner_broker"
 internal const val PREFS_ANALYTICS_CURSOR_KEY = "prefs_analytics_cursor"
 internal const val PREFS_ANALYTICS_CURSOR_ACCOUNT_KEY = "prefs_analytics_cursor_account"
 internal const val PREFS_ANALYTICS_CURSOR_BROKER_KEY = "prefs_analytics_cursor_broker"
@@ -116,10 +120,32 @@ internal class SessionPrefsTransactions(
         return true
     }
 
+    private fun pendingAnalyticsOriginMatches(
+        tx: PrefsMetadataTx,
+        expectedAccount: String?,
+        expectedBroker: String?,
+    ): Boolean {
+        val pending = tx.get(PREFS_PENDING_ANALYTICS_CLEAR_EPOCH_KEY)?.toLongOrNull() ?: 0L
+        if (pending <= 0L) return true
+        if (expectedAccount != null &&
+            (tx.get(PREFS_PENDING_ANALYTICS_CLEAR_OWNER_ACCOUNT_KEY) ?: "") != expectedAccount
+        ) return false
+        if (expectedBroker != null &&
+            (tx.get(PREFS_PENDING_ANALYTICS_CLEAR_OWNER_BROKER_KEY) ?: "") != expectedBroker
+        ) return false
+        return true
+    }
+
     private fun clearPendingClear(tx: PrefsMetadataTx) {
         tx.set("prefs_pending_clear_epoch", "0")
         tx.set(PREFS_PENDING_CLEAR_OWNER_ACCOUNT_KEY, "")
         tx.set(PREFS_PENDING_CLEAR_OWNER_BROKER_KEY, "")
+    }
+
+    private fun clearPendingAnalyticsClear(tx: PrefsMetadataTx) {
+        tx.set(PREFS_PENDING_ANALYTICS_CLEAR_EPOCH_KEY, "0")
+        tx.set(PREFS_PENDING_ANALYTICS_CLEAR_OWNER_ACCOUNT_KEY, "")
+        tx.set(PREFS_PENDING_ANALYTICS_CLEAR_OWNER_BROKER_KEY, "")
     }
 
     private fun clearAnalyticsCursor(tx: PrefsMetadataTx) {
@@ -155,19 +181,29 @@ internal class SessionPrefsTransactions(
                             (tx.get(PREFS_PENDING_CLEAR_OWNER_ACCOUNT_KEY) ?: "") != prev ||
                             (tx.get(PREFS_PENDING_CLEAR_OWNER_BROKER_KEY) ?: "") != prevBroker
                         )
-                    if (!accountChanged && !brokerChanged && !legacyQuarantine && !pendingUntrusted) {
+                    val pendingAnalytics = tx.get(PREFS_PENDING_ANALYTICS_CLEAR_EPOCH_KEY)?.toLongOrNull() ?: 0L
+                    val pendingAnalyticsUntrusted = expectedBroker != null && pendingAnalytics > 0L && (
+                        prev.isEmpty() || prevBroker.isEmpty() ||
+                            (tx.get(PREFS_PENDING_ANALYTICS_CLEAR_OWNER_ACCOUNT_KEY) ?: "") != prev ||
+                            (tx.get(PREFS_PENDING_ANALYTICS_CLEAR_OWNER_BROKER_KEY) ?: "") != prevBroker
+                        )
+                    if (!accountChanged && !brokerChanged && !legacyQuarantine && !pendingUntrusted &&
+                        !pendingAnalyticsUntrusted
+                    ) {
                         return@transaction false
                     }
                     val accountSwitched = prev.isNotEmpty() && aid.isNotEmpty() && prev != aid
                     val brokerSwitched =
                         expectedBroker != null && prevBroker.isNotEmpty() && prevBroker != expectedBroker
                     val resetPrefsMetadata =
-                        (prev.isNotEmpty() && aid != prev) || brokerSwitched || legacyQuarantine || pendingUntrusted
+                        (prev.isNotEmpty() && aid != prev) || brokerSwitched || legacyQuarantine || pendingUntrusted ||
+                            pendingAnalyticsUntrusted
                     if (resetPrefsMetadata) {
                         tx.set("prefs_remote_state", "{}")
                         tx.set("prefs_state_rev", "0")
                         tx.set("prefs_erase_epoch", "0")
                         clearPendingClear(tx)
+                        clearPendingAnalyticsClear(tx)
                     }
                     val ownershipChanged = accountChanged || brokerChanged || legacyQuarantine
                     if (ownershipChanged) clearAnalyticsCursor(tx)
@@ -308,10 +344,25 @@ internal class SessionPrefsTransactions(
         sessionBrokerOwnerId: String?,
         guard: (() -> Boolean)? = null,
         withOwnership: (() -> Boolean) -> Boolean = { it() },
+    ): EraseOutcome = eraseHistoryLinked(
+        sessionAccountId = sessionAccountId,
+        sessionBrokerOwnerId = sessionBrokerOwnerId,
+        guard = guard,
+        withOwnership = withOwnership,
+        sessionLinked = false,
+    )
+
+    fun eraseHistoryLinked(
+        sessionAccountId: String?,
+        sessionBrokerOwnerId: String?,
+        guard: (() -> Boolean)? = null,
+        withOwnership: (() -> Boolean) -> Boolean = { it() },
+        sessionLinked: Boolean = false,
     ): EraseOutcome {
         val expectedAccount = sessionAccountId?.trim().orEmpty()
         val expectedBroker = sessionBrokerOwnerId?.trim().orEmpty()
-        val sessionPresent = expectedAccount.isNotEmpty() || expectedBroker.isNotEmpty()
+        val hasIdentity = expectedAccount.isNotEmpty() || expectedBroker.isNotEmpty()
+        val sessionPresent = hasIdentity || sessionLinked
         val trustedSession = expectedAccount.isNotEmpty() && expectedBroker.isNotEmpty()
         val initialGeneration = runCatching { backend.read("data_generation")?.toLongOrNull() }.getOrNull() ?: 1L
         var startGeneration = initialGeneration
@@ -347,9 +398,15 @@ internal class SessionPrefsTransactions(
                         tx.set("prefs_pending_clear_epoch", nextEpoch.toString())
                         tx.set(PREFS_PENDING_CLEAR_OWNER_ACCOUNT_KEY, expectedAccount)
                         tx.set(PREFS_PENDING_CLEAR_OWNER_BROKER_KEY, expectedBroker)
+                        tx.set(PREFS_PENDING_ANALYTICS_CLEAR_EPOCH_KEY, nextEpoch.toString())
+                        tx.set(PREFS_PENDING_ANALYTICS_CLEAR_OWNER_ACCOUNT_KEY, expectedAccount)
+                        tx.set(PREFS_PENDING_ANALYTICS_CLEAR_OWNER_BROKER_KEY, expectedBroker)
                         outcome = EraseOutcome.Owned(nextGen, nextEpoch, expectedAccount, expectedBroker)
                     } else {
-                        if (sessionPresent) clearPendingClear(tx)
+                        if (sessionPresent) {
+                            clearPendingClear(tx)
+                            clearPendingAnalyticsClear(tx)
+                        }
                         outcome = EraseOutcome.LocalOnly(nextGen)
                     }
                     true
@@ -375,6 +432,58 @@ internal class SessionPrefsTransactions(
         }
         if (!committed) return EraseOutcome.Preserved(startGeneration)
         return outcome ?: EraseOutcome.Preserved(startGeneration)
+    }
+
+    fun pendingAnalyticsClearEpochForSession(
+        accountId: String,
+        brokerOwnerId: String,
+        guard: () -> Boolean,
+    ): Long {
+        val expected = accountId.trim()
+        val broker = brokerOwnerId.trim()
+        if (expected.isEmpty() || broker.isEmpty()) return 0L
+        if (!guard()) return 0L
+        if ((backend.read("prefs_account_id") ?: "") != expected) return 0L
+        if ((backend.read(PREFS_BROKER_OWNER_ID_KEY) ?: "") != broker) return 0L
+        val pending = backend.read(PREFS_PENDING_ANALYTICS_CLEAR_EPOCH_KEY)?.toLongOrNull() ?: 0L
+        if (pending <= 0L) return 0L
+        if ((backend.read(PREFS_PENDING_ANALYTICS_CLEAR_OWNER_ACCOUNT_KEY) ?: "") != expected) return 0L
+        if ((backend.read(PREFS_PENDING_ANALYTICS_CLEAR_OWNER_BROKER_KEY) ?: "") != broker) return 0L
+        return pending
+    }
+
+    fun confirmAnalyticsClear(
+        accountId: String,
+        brokerOwnerId: String,
+        expectedEpoch: Long,
+        guard: (() -> Boolean)? = null,
+        withOwnership: (() -> Boolean) -> Boolean = { it() },
+    ): Boolean {
+        val expected = accountId.trim()
+        val expectedBroker = brokerOwnerId.trim()
+        if (expected.isEmpty() || expectedBroker.isEmpty() || expectedEpoch <= 0L) return false
+        var applied = false
+        var txRef: PrefsMetadataTx? = null
+        val committed = withOwnership {
+            backend.transaction(
+                block = { tx ->
+                    txRef = tx
+                    if (guard != null && !guard()) return@transaction false
+                    if (!ownerMatches(tx, expected, expectedBroker)) return@transaction false
+                    if (!pendingAnalyticsOriginMatches(tx, expected, expectedBroker)) return@transaction false
+                    val pending = tx.get(PREFS_PENDING_ANALYTICS_CLEAR_EPOCH_KEY)?.toLongOrNull() ?: 0L
+                    if (pending <= 0L || pending != expectedEpoch) return@transaction false
+                    clearPendingAnalyticsClear(tx)
+                    applied = true
+                    true
+                },
+                commitGuard = guardedCommit(guard) {
+                    val tx = txRef
+                    tx != null && ownerMatches(tx, expected, expectedBroker)
+                },
+            )
+        }
+        return committed && applied
     }
 
     fun pendingClearEpochForSession(
@@ -597,8 +706,15 @@ class SqlitePersonalizationStore(context: Context) :
         guard: () -> Boolean,
         ownerAccountId: String?,
         ownerBrokerOwnerId: String?,
+    ): EraseOutcome = eraseAllForOwner(guard, ownerAccountId, ownerBrokerOwnerId, false)
+
+    override fun eraseAllForOwner(
+        guard: () -> Boolean,
+        ownerAccountId: String?,
+        ownerBrokerOwnerId: String?,
+        ownerLinked: Boolean,
     ): EraseOutcome = synchronized(lock) {
-        prefsTx.eraseHistory(ownerAccountId, ownerBrokerOwnerId, guard)
+        prefsTx.eraseHistoryLinked(ownerAccountId, ownerBrokerOwnerId, guard, sessionLinked = ownerLinked)
     }
 
     override fun saveSession(sessionId: String, startedUtcMs: Long, entrySource: String, expectedGeneration: Long?) {
@@ -758,12 +874,13 @@ class SqlitePersonalizationStore(context: Context) :
         }
     }
 
-    override fun captureTelemetryAcceptance(): TelemetryAcceptance = synchronized(lock) {
+    override fun captureTelemetryAcceptance(origin: TelemetryOrigin): TelemetryAcceptance = synchronized(lock) {
         TelemetryAcceptance(
             generation = dataGenerationLocked(),
             accountId = getMeta("prefs_account_id", ""),
             brokerOwnerId = getMeta(PREFS_BROKER_OWNER_ID_KEY, ""),
             historyEnabled = getMeta("history_enabled", "1") == "1",
+            origin = origin,
         )
     }
 
@@ -1311,24 +1428,43 @@ class SqlitePersonalizationStore(context: Context) :
             }
         }
 
+    private fun recordMoodImpressionLocked(sessionId: String, canonicalKey: String, tsUtcMs: Long): Boolean {
+        if (!canWriteLocked(null) || canonicalKey == "podcasts" || canonicalKey !in MoodPriorV2.MOOD_KEYS) {
+            return false
+        }
+        val cv = ContentValues().apply {
+            put("imp_id", "${sessionId.take(80)}|$canonicalKey")
+            put("category_id", canonicalKey)
+            put("weight", 1.0)
+            put("ts_utc_ms", tsUtcMs)
+        }
+        val inserted = writableDatabase.insertWithOnConflict("mood_impressions", null, cv, SQLiteDatabase.CONFLICT_IGNORE) != -1L
+        if (inserted) {
+            val curSeq = getMeta("prefs_seq", "0").toLongOrNull() ?: 0L
+            setMeta(writableDatabase, "prefs_seq", (curSeq + 1L).toString())
+        }
+        return inserted
+    }
+
     override fun recordMoodImpression(sessionId: String, canonicalKey: String, rank: Int, tsUtcMs: Long): Boolean =
         synchronized(lock) {
-            if (!canWriteLocked(null) || canonicalKey == "podcasts" || canonicalKey !in MoodPriorV2.MOOD_KEYS) {
-                return@synchronized false
-            }
-            val cv = ContentValues().apply {
-                put("imp_id", "${sessionId.take(80)}|$canonicalKey")
-                put("category_id", canonicalKey)
-                put("weight", 1.0)
-                put("ts_utc_ms", tsUtcMs)
-            }
-            val inserted = writableDatabase.insertWithOnConflict("mood_impressions", null, cv, SQLiteDatabase.CONFLICT_IGNORE) != -1L
-            if (inserted) {
-                val curSeq = getMeta("prefs_seq", "0").toLongOrNull() ?: 0L
-                setMeta(writableDatabase, "prefs_seq", (curSeq + 1L).toString())
-            }
-            inserted
+            recordMoodImpressionLocked(sessionId, canonicalKey, tsUtcMs)
         }
+
+    override fun recordMoodImpressionIfAccepted(
+        sessionId: String,
+        canonicalKey: String,
+        rank: Int,
+        tsUtcMs: Long,
+        acceptance: TelemetryAcceptance,
+    ): Boolean = synchronized(lock) {
+        val generation = dataGenerationLocked()
+        val enabled = getMeta("history_enabled", "1") == "1"
+        val account = getMeta("prefs_account_id", "")
+        val broker = getMeta(PREFS_BROKER_OWNER_ID_KEY, "")
+        if (!acceptance.stillValid(generation, account, broker, enabled)) return@synchronized false
+        recordMoodImpressionLocked(sessionId, canonicalKey, tsUtcMs)
+    }
 
     override fun prefsEraseEpoch(): Long = synchronized(lock) { getMeta("prefs_erase_epoch", "0").toLongOrNull() ?: 0L }
 
@@ -1343,6 +1479,45 @@ class SqlitePersonalizationStore(context: Context) :
         guard: () -> Boolean,
     ): Long = synchronized(lock) {
         prefsTx.pendingClearEpochForSession(accountId, brokerOwnerId, guard)
+    }
+
+    override fun pendingAnalyticsClearEpochForSession(
+        accountId: String,
+        brokerOwnerId: String,
+        guard: () -> Boolean,
+    ): Long = synchronized(lock) {
+        prefsTx.pendingAnalyticsClearEpochForSession(accountId, brokerOwnerId, guard)
+    }
+
+    override fun confirmAnalyticsClearForSession(
+        accountId: String,
+        brokerOwnerId: String,
+        epoch: Long,
+        guard: () -> Boolean,
+        withOwnership: (() -> Boolean) -> Boolean,
+    ): Boolean = withOwnership {
+        synchronized(lock) {
+            prefsTx.confirmAnalyticsClear(
+                accountId = accountId,
+                brokerOwnerId = brokerOwnerId,
+                expectedEpoch = epoch,
+                guard = guard,
+                withOwnership = { it() },
+            )
+        }
+    }
+
+    override fun analyticsUploadAdmissionForSession(
+        accountId: String,
+        brokerOwnerId: String,
+        expectedGeneration: Long,
+        guard: () -> Boolean,
+    ): Boolean = synchronized(lock) {
+        if (!guard()) return@synchronized false
+        if (getMeta("history_enabled", "1") != "1") return@synchronized false
+        if (!historyOwnerMatchesLocked(accountId, brokerOwnerId)) return@synchronized false
+        if (dataGenerationLocked() != expectedGeneration) return@synchronized false
+        prefsTx.pendingAnalyticsClearEpochForSession(accountId, brokerOwnerId, guard) == 0L
     }
 
     override fun confirmPrefsClear(serverEpoch: Long, serverRev: Long) {
