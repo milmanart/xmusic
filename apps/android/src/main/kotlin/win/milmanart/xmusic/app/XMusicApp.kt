@@ -903,7 +903,7 @@ class XMusicApp : Application() {
                 val res = c.putPrefs(obj)
                 if (res != null && res["t"]?.let { (it as? kotlinx.serialization.json.JsonPrimitive)?.content } == "prefs.state") {
                     val state = decodeRemotePrefs(res)
-                    if (state != null && connectBinding?.client === c && c.ui.value.accountId == accountId) {
+                    if (state != null && accountId != null && connectBinding?.client === c && c.ui.value.accountId == accountId) {
                         if (personalizationStore.applyRemotePreferenceStateForSession(state, accountId) {
                                 connectBinding?.client === c && c.ui.value.ready && c.ui.value.accountId == accountId
                             }
