@@ -274,25 +274,27 @@ class DesktopGraph private constructor(
         val state = publication.folder
         val generation = publication.generation
         val transitional = folderTransitionGeneration == generation
-        // Transitional snapshots must never acquire the settings lock (persistence may be blocked on it).
+        // Read the settings' immutable @Volatile status snapshot: never acquire DesktopFolderSettings.lock here,
+        // so snapshot publication cannot block on in-flight DPAPI/disk persistence.
+        val status = settings?.statusSnapshot
         val sessionOnly = if (transitional) {
             false
         } else {
-            settings?.sessionOnly == true || (settings == null && state.status != FolderStatus.NONE)
+            status?.sessionOnly == true || (settings == null && state.status != FolderStatus.NONE)
         }
         val blocked = if (transitional) {
             state.status == FolderStatus.BLOCKED
         } else {
-            settings?.blocked == true || state.status == FolderStatus.BLOCKED
+            status?.blocked == true || state.status == FolderStatus.BLOCKED
         }
         val notice = if (transitional) {
             null
         } else {
-            val lastError = settings?.lastError
+            val lastError = status?.lastError
             folderNoticeOverride ?: if (ignoreInvalidRootNotice && lastError == FolderSettingsError.INVALID_ROOT) {
                 null
             } else {
-                settings?.notice
+                status?.notice
             }
         }
         val fallback = networkFallbackOverride ?: state.networkFallback
@@ -630,7 +632,7 @@ class DesktopGraph private constructor(
                 if (!isShuttingDown()) publishCapabilities()
             }
         }
-        // Coherent folder snapshot observer: settings locks are only touched on this background collector.
+        // Coherent folder snapshot observer: reads only lock-free status snapshots (safe on any thread).
         folderObserver = backgroundScope.launch {
             downloads.folderPublication
                 .collect {
@@ -1855,6 +1857,8 @@ class DesktopGraph private constructor(
             decoderCapabilityProvider: ((AudioEngine) -> DecoderCapabilitySnapshot)? = null,
             folderSecretProtector: SecretProtector? = null,
             folderScanner: DesktopMusicFolderScanner? = null,
+            folderFileSystem: MusicFileSystem = WindowsMusicFileAccess(),
+            folderRevocationPersistence: FolderRevocationPersistence = PreferencesFolderRevocationPersistence(),
             httpClientFactory: (() -> HttpClient)? = null,
             playerConfigurator: ((Player) -> Unit)? = null,
             discordOs: DesktopOs = DesktopOs.current(),
@@ -1886,7 +1890,12 @@ class DesktopGraph private constructor(
                 null
             } else {
                 try {
-                    DesktopFolderSettings(prefs, folderSecretProtector ?: DpapiSecretProtector)
+                    DesktopFolderSettings(
+                        prefs,
+                        folderSecretProtector ?: DpapiSecretProtector,
+                        independentRevocation = folderRevocationPersistence,
+                        access = folderFileSystem,
+                    )
                 } catch (t: Throwable) {
                     xlog("desktop: music folder settings unavailable (${t::class.simpleName}); session-only")
                     null
@@ -2083,7 +2092,7 @@ class DesktopGraph private constructor(
                     legacyWebmOnly = !adapterAvailable && engine !is UnavailableAudioEngine &&
                         (smoke || !isNativeDecoderEngine(engine)),
                     folderSettings = folderSettings,
-                    scanner = folderScanner ?: DesktopMusicFolderScanner(),
+                    scanner = folderScanner ?: DesktopMusicFolderScanner(fs = folderFileSystem),
                 )
                 createdDownloads = downloads
 

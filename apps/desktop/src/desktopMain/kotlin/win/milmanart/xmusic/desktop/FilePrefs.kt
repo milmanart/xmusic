@@ -95,7 +95,15 @@ class FilePrefs(val file: Path) : Prefs {
      * [applyInMemoryOnFailure] is true (non-consent settings that are intentionally volatile on a read-only
      * profile), the in-memory values are updated even if persistence fails and [dirty] remains set for retry.
      */
-    internal fun putBatch(changes: Map<String, String?>, applyInMemoryOnFailure: Boolean = false): Boolean {
+    internal fun putBatch(
+        changes: Map<String, String?>,
+        applyInMemoryOnFailure: Boolean = false,
+        /**
+         * Optional last-moment gate checked under the prefs lock immediately before the snapshot write.
+         * Returning false aborts the write without changing disk or in-memory values (stale/superseded writes).
+         */
+        writeGuard: (() -> Boolean)? = null,
+    ): Boolean {
         for (key in changes.keys) {
             require(!looksLikeSecretKey(key)) {
                 "FilePrefs stores plaintext service preferences only; key '$key' looks like a secret. " +
@@ -112,8 +120,8 @@ class FilePrefs(val file: Path) : Prefs {
             }
             val needsWrite = changed || pendingFailClosed.isNotEmpty() || dirty
             if (!needsWrite) return true
-            if (!changed && pendingFailClosed.isEmpty()) return persistLocked()
-            val persisted = writeSnapshotLocked(candidate)
+            if (!changed && pendingFailClosed.isEmpty()) return persistLocked(writeGuard)
+            val persisted = writeSnapshotLocked(candidate, writeGuard)
             if (persisted) {
                 values.clear()
                 values.putAll(candidate)
@@ -250,7 +258,7 @@ class FilePrefs(val file: Path) : Prefs {
     }
 
     /** Writes [snapshot] atomically without touching the in-memory maps. Must be called under [lock]. */
-    private fun writeSnapshotLocked(snapshot: Map<String, String>): Boolean {
+    private fun writeSnapshotLocked(snapshot: Map<String, String>, writeGuard: (() -> Boolean)? = null): Boolean {
         if (runCatching { writeFailureForTest?.invoke() == true }.getOrDefault(false)) {
             xlog("prefs: failed to save ${file.fileName} (simulated write failure)")
             return false
@@ -263,6 +271,10 @@ class FilePrefs(val file: Path) : Prefs {
                 xlog("prefs: failed to save ${file.fileName} (write hook: ${t::class.simpleName})")
                 return false
             }
+        }
+        if (writeGuard != null && runCatching { writeGuard() }.getOrDefault(false).not()) {
+            xlog("prefs: skipped stale superseded write of ${file.fileName}")
+            return false
         }
         val bytes = serializeSnapshot(snapshot).toByteArray(StandardCharsets.UTF_8)
         var tmp: Path? = null
@@ -319,10 +331,10 @@ class FilePrefs(val file: Path) : Prefs {
     }
 
     /** Must be called while holding [lock]. Returns true when the file was replaced successfully. */
-    private fun persistLocked(): Boolean {
+    private fun persistLocked(writeGuard: (() -> Boolean)? = null): Boolean {
         val snapshot = TreeMap(values)
         snapshot.putAll(pendingFailClosed)
-        val ok = writeSnapshotLocked(snapshot)
+        val ok = writeSnapshotLocked(snapshot, writeGuard)
         if (ok) {
             values.clear()
             values.putAll(snapshot)

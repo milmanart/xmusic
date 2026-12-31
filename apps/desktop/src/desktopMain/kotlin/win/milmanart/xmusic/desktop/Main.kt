@@ -812,7 +812,11 @@ private fun DesktopApplicationContent(
         val folderCommandChannel = remember(graph) { Channel<() -> Unit>(Channel.UNLIMITED) }
         LaunchedEffect(graph, folderCommandChannel) {
             for (command in folderCommandChannel) {
-                runCatching { command() }
+                // Keep sequential click ordering but never run persistence/filesystem command work on the
+                // Compose UI thread; the graph submit path is also lock-free wrt settings I/O.
+                withContext(Dispatchers.IO) {
+                    runCatching { command() }
+                }
             }
         }
         val folderPickerRegistration = remember(graph) { DesktopFolderPickerRegistration() }
