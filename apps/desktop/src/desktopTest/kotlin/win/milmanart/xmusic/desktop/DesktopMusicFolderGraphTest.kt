@@ -1211,6 +1211,206 @@ class DesktopMusicFolderGraphTest {
         }
     }
 
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun productionQueueForwardsRapidOnThenOffFromSameComposition() {
+        val previousLang = Lang.current
+        Lang.set("ru")
+        val profile = tempDir("xmusic-folder-queue-profile-")
+        val root = tempDir("xmusic-folder-queue-root-")
+        val prefsFile = profile.resolve("prefs.json")
+        val queue = DesktopFolderCommandQueue()
+        val graph = createGraph(profile, fileSystem = LocalTestMusicFileSystem())
+        try {
+            Files.write(root.resolve("keep.webm"), webmBytes("keep"))
+            runBlocking {
+                assertEquals(DownloadsInitState.READY, graph.downloads.awaitInitialized())
+                graph.selectMusicFolder(root)
+                assertTrue(awaitTrue { graph.folderSnapshot.value.folder.status == FolderStatus.READY })
+            }
+            runDesktopComposeUiTest(width = 900, height = 1800) {
+                setContent {
+                    XTheme("dark") {
+                        CompositionLocalProvider(
+                            LocalChrome provides ChromeState(),
+                            LocalWindowLayout provides WindowLayout.EXPANDED,
+                            LocalUriHandler provides object : UriHandler {
+                                override fun openUri(uri: String) = Unit
+                            },
+                        ) {
+                            val snapshotState = graph.folderSnapshot.collectAsState()
+                            val snapshot = snapshotState.value
+                            Box(Modifier.fillMaxSize()) {
+                                SettingsPage(
+                                    theme = "dark",
+                                    onTheme = {},
+                                    quality = Quality.AUTO,
+                                    onQuality = {},
+                                    version = "test",
+                                    developerMode = false,
+                                    onDeveloperMode = {},
+                                    tab = SettingsTab.DOWNLOADS,
+                                    onTab = {},
+                                    downloads = graph.downloads,
+                                    desktop = DesktopUiBindings(
+                                        audio = DesktopAudioUi(),
+                                        account = DesktopAccountUi(),
+                                        hotkeys = null,
+                                        quality = Quality.AUTO,
+                                        onQualityChange = {},
+                                        onOpenExternalLink = {},
+                                        onThemeChanged = {},
+                                        folder = DesktopFolderActions(
+                                            choose = {},
+                                            clear = {},
+                                            rescan = {},
+                                            setNetworkFallback = { enabled ->
+                                                queue.enqueue {
+                                                    graph.submitSetFolderNetworkFallback(
+                                                        enabled,
+                                                        expectedGeneration = snapshot.generation,
+                                                    )
+                                                }
+                                            },
+                                            name = snapshot.folder.name,
+                                            status = snapshot.folder.status,
+                                            networkFallback = snapshot.folder.networkFallback,
+                                            networkFallbackRequested = snapshot.folder.networkFallbackRequested,
+                                            issue = snapshot.folder.issue,
+                                            sessionOnly = snapshot.sessionOnly,
+                                            notice = snapshot.notice,
+                                            generation = snapshot.generation,
+                                        ),
+                                    ),
+                                )
+                            }
+                        }
+                    }
+                }
+                waitForIdle()
+                // Hold the production queue consumer: both clicks happen against the same false/off composition.
+                onNodeWithText("Вкл").performClick()
+                onNodeWithText("Выкл").performClick()
+                assertFalse(graph.folderSnapshot.value.folder.networkFallbackRequested)
+                assertFalse(graph.folderSnapshot.value.folder.networkFallback)
+
+                queue.close()
+                val drain = CoroutineScope(Dispatchers.Default).launch { queue.drain() }
+                runBlocking {
+                    withTimeout(5_000L) { drain.join() }
+                    withTimeout(5_000L) { graph.downloads.awaitIdle() }
+                }
+                val downloadsFolder = graph.downloads.folderPublication.value.folder
+                assertFalse(
+                    downloadsFolder.networkFallback,
+                    "queued On then Off must leave effective consent disabled",
+                )
+                assertFalse(downloadsFolder.networkFallbackRequested)
+                assertEquals("0", FilePrefs(prefsFile).get(DesktopFolderSettings.KEY_NETWORK))
+                waitUntil(timeoutMillis = 5_000L) {
+                    !graph.folderSnapshot.value.folder.networkFallback &&
+                        !graph.folderSnapshot.value.folder.networkFallbackRequested
+                }
+            }
+        } finally {
+            queue.close()
+            runBlocking { runCatching { graph.shutdown() } }
+            deleteRecursively(profile)
+            deleteRecursively(root)
+            Lang.set(previousLang)
+        }
+    }
+
+    @Test
+    fun delayedTransitionalSnapshotCannotOverwriteCompletedSessionOnlyNotice() = runBlocking<Unit> {
+        val profile = tempDir("xmusic-folder-snapshot-race-profile-")
+        val root = tempDir("xmusic-folder-snapshot-race-root-")
+        val transitionEntered = CountDownLatch(1)
+        val transitionRelease = CountDownLatch(1)
+        val transitionReleased = AtomicBoolean(false)
+        val staleEntered = CountDownLatch(1)
+        val staleRelease = CountDownLatch(1)
+        val staleReleased = AtomicBoolean(false)
+        val computeCalls = AtomicInteger()
+        val staleGateUsed = AtomicBoolean(false)
+        val protector = FakeProtector()
+        protector.failProtect.set(true)
+        try {
+            Files.write(root.resolve("keep.webm"), webmBytes("keep"))
+            val graph = createGraph(
+                profile,
+                protector = protector,
+                fileSystem = LocalTestMusicFileSystem(),
+            )
+            graph.beforeFolderTransitionClearForTest = {
+                transitionEntered.countDown()
+                if (transitionRelease.await(10, TimeUnit.SECONDS)) transitionReleased.set(true)
+            }
+            graph.afterFolderSnapshotComputeForTest = { snapshot ->
+                computeCalls.incrementAndGet()
+                if (snapshot.generation > 0L &&
+                    snapshot.folder.status == FolderStatus.READY &&
+                    !snapshot.sessionOnly &&
+                    snapshot.notice == null &&
+                    staleGateUsed.compareAndSet(false, true)
+                ) {
+                    staleEntered.countDown()
+                    if (staleRelease.await(10, TimeUnit.SECONDS)) staleReleased.set(true)
+                }
+            }
+            try {
+                assertEquals(DownloadsInitState.READY, graph.downloads.awaitInitialized())
+                graph.submitSelectMusicFolder(root)
+                assertTrue(
+                    transitionEntered.await(10, TimeUnit.SECONDS),
+                    "selection completion should reach transition-clear gate",
+                )
+                assertTrue(
+                    staleEntered.await(10, TimeUnit.SECONDS),
+                    "folder observer should compute a transitional READY snapshot",
+                )
+
+                transitionRelease.countDown()
+                assertTrue(
+                    awaitTrue(2_000L) {
+                        graph.folderSnapshot.value.sessionOnly && graph.folderSnapshot.value.notice != null
+                    },
+                    "completed session-only notice must publish",
+                )
+                val callsBeforeRelease = computeCalls.get()
+                staleRelease.countDown()
+                assertTrue(
+                    awaitTrue(2_000L) {
+                        computeCalls.get() > callsBeforeRelease ||
+                            !graph.folderSnapshot.value.sessionOnly ||
+                            graph.folderSnapshot.value.notice == null
+                    },
+                    "stale computation should either be rejected/retried or publish",
+                )
+                assertTrue(transitionReleased.get(), "transition-clear gate must be released by countDown")
+                assertTrue(staleReleased.get(), "stale snapshot gate must be released by countDown")
+                assertTrue(
+                    graph.folderSnapshot.value.sessionOnly,
+                    "delayed transitional snapshot must not overwrite completed session-only state",
+                )
+                assertNotNull(
+                    graph.folderSnapshot.value.notice,
+                    "completed same-generation session-only notice must stay published",
+                )
+                assertEquals(FolderStatus.READY, graph.folderSnapshot.value.folder.status)
+            } finally {
+                transitionRelease.countDown()
+                staleRelease.countDown()
+                graph.beforeFolderTransitionClearForTest = null
+                graph.afterFolderSnapshotComputeForTest = null
+                runCatching { graph.shutdown() }
+            }
+        } finally {
+            deleteRecursively(profile)
+            deleteRecursively(root)
+        }
+    }
+
     @Test
     fun failedReplacementDoesNotReactivatePreviousSessionOnlyFolder() = runBlocking<Unit> {
         val profile = tempDir("xmusic-folder-session-replace-profile-")

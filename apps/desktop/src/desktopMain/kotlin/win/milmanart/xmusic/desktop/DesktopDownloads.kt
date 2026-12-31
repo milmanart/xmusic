@@ -196,6 +196,9 @@ class DesktopDownloads internal constructor(
     // Folder commands/persistence must never queue behind a blocked transfer on the serialized download worker;
     // stale folder work is cancelled/ignored by rootGeneration checks instead.
     private val folderScope = CoroutineScope(ioJob + Dispatchers.IO)
+    // Accepted consent withdrawals are never cancelled by folder replacement or shutdown; they outlive ioJob.
+    private val revocationJob = SupervisorJob()
+    private val revocationScope = CoroutineScope(revocationJob + Dispatchers.IO)
     /** Single mutation owner for db/index transitions and publishing. Never held across scans/reads/transfers. */
     private val lock = Mutex()
     private val handleLock = Any()
@@ -238,6 +241,8 @@ class DesktopDownloads internal constructor(
     private var folderFallbackRequested: Boolean = false
     /** Monotonic consent command revision; every network attempt rechecks it immediately before network IO. */
     private var folderFallbackRevision: Long = 0L
+    /** Accepted withdrawal jobs not yet completed; shutdown waits for them even if created around close(). */
+    private var pendingRevocationJobs: Int = 0
     private var folderDisplayName: String? = null
     private var folderStatus: FolderStatus = FolderStatus.NONE
     private var folderIssue: SaveIssue? = null
@@ -273,6 +278,7 @@ class DesktopDownloads internal constructor(
         INIT,
         FOLDER_SCAN,
         FOLDER_FALLBACK,
+        FOLDER_REVOCATION,
         FOLDER_CLEAR,
         SAVE_BATCH,
         SAVE_TRACK,
@@ -464,13 +470,14 @@ class DesktopDownloads internal constructor(
         val handle = TrackedJob(kind, id, rootGen, smart, smartGen)
         val scope = when (kind) {
             JobKind.FOLDER_SCAN, JobKind.FOLDER_CLEAR, JobKind.FOLDER_FALLBACK -> folderScope
+            JobKind.FOLDER_REVOCATION -> revocationScope
             else -> ioScope
         }
         val job = scope.launch(start = CoroutineStart.LAZY) { block() }
         handle.job = job
         job.invokeOnCompletion { synchronized(jobLock) { tracked.remove(handle) } }
         synchronized(jobLock) {
-            if (closed) {
+            if (closed && kind != JobKind.FOLDER_REVOCATION) {
                 job.cancel()
             } else {
                 tracked.add(handle)
@@ -707,6 +714,7 @@ class DesktopDownloads internal constructor(
             folderFallbackRequested = enabled
             if (!enabled) folderNetworkFallback = false
             ticket = reserveFolderSettingsTicketLocked()
+            if (!enabled && folderSettings != null) pendingRevocationJobs++
             publishFolderStateLocked()
         }
         val settings = folderSettings
@@ -726,6 +734,41 @@ class DesktopDownloads internal constructor(
             chainAbandonedFolderSettingsTicket(ticket)
             return null
         }
+        if (!enabled) {
+            val job = newTrackedJob(JobKind.FOLDER_REVOCATION, rootGen = gen) {
+                try {
+                    withFolderSettingsTurn(ticket) {
+                        val withdrew = try {
+                            settings.withdrawNetworkConsent(root)
+                        } catch (t: Throwable) {
+                            xlog("downloads: folder fallback withdrawal failed (${t::class.simpleName})")
+                            false
+                        }
+                        if (!withdrew) {
+                            // Settings already failed closed in memory and queued/durably recorded revocation.
+                        }
+                        synchronized(handleLock) {
+                            val current = folderRoot
+                            val stillSameRoot = !closed && rootGeneration == gen && current != null &&
+                                !folderBlockedNoNetwork && folderStatus != FolderStatus.BLOCKED &&
+                                FolderPathPolicy.samePath(current, root)
+                            if (stillSameRoot) {
+                                folderNetworkFallback = false
+                                if (folderFallbackRevision == rev) folderFallbackRequested = false
+                                publishFolderStateLocked()
+                            }
+                        }
+                    }
+                } finally {
+                    synchronized(handleLock) {
+                        if (pendingRevocationJobs > 0) pendingRevocationJobs--
+                    }
+                }
+            }
+            job.invokeOnCompletion { chainAbandonedFolderSettingsTicket(ticket) }
+            job.start()
+            return job
+        }
         val job = newTrackedJob(JobKind.FOLDER_FALLBACK, rootGen = gen) {
             withFolderSettingsTurn(ticket) {
                 val stillTarget = synchronized(handleLock) {
@@ -735,74 +778,49 @@ class DesktopDownloads internal constructor(
                     ) {
                         false
                     } else {
-                        // A superseded grant must not write; a withdrawal always runs fail-closed (a later grant
-                        // in the same FIFO chain will persist after it if still desired).
-                        !enabled || (folderFallbackRevision == rev && folderFallbackRequested)
+                        folderFallbackRevision == rev && folderFallbackRequested
                     }
                 }
                 if (!stillTarget) return@withFolderSettingsTurn
-                if (enabled) {
-                    val saved = try {
-                        settings.save(
-                            FolderConfig(root = root, allowNetwork = true),
-                            stillDesired = {
-                                // Last-moment gate inside the prefs write lock: if the user withdrew while this
-                                // grant was blocked behind DPAPI/disk I/O, never let stale "1" reach disk.
-                                synchronized(handleLock) {
-                                    val current = folderRoot
-                                    !closed && rootGeneration == gen && folderFallbackRevision == rev &&
-                                        folderFallbackRequested && !folderBlockedNoNetwork &&
-                                        folderStatus != FolderStatus.BLOCKED && current != null &&
-                                        FolderPathPolicy.samePath(current, root)
-                                }
-                            },
-                        )
-                    } catch (t: Throwable) {
-                        xlog("downloads: folder fallback grant failed (${t::class.simpleName})")
-                        false
+                val saved = try {
+                    settings.save(
+                        FolderConfig(root = root, allowNetwork = true),
+                        stillDesired = {
+                            // Last-moment gate inside the prefs write lock: if the user withdrew while this
+                            // grant was blocked behind DPAPI/disk I/O, never let stale "1" reach disk.
+                            synchronized(handleLock) {
+                                val current = folderRoot
+                                !closed && rootGeneration == gen && folderFallbackRevision == rev &&
+                                    folderFallbackRequested && !folderBlockedNoNetwork &&
+                                    folderStatus != FolderStatus.BLOCKED && current != null &&
+                                    FolderPathPolicy.samePath(current, root)
+                            }
+                        },
+                    )
+                } catch (t: Throwable) {
+                    xlog("downloads: folder fallback grant failed (${t::class.simpleName})")
+                    false
+                }
+                var committed = false
+                if (saved) {
+                    val loaded = try {
+                        settings.load()
+                    } catch (_: Throwable) {
+                        FolderConfig(root = null, allowNetwork = false, blocked = true)
                     }
-                    var committed = false
-                    if (saved) {
-                        val loaded = try {
-                            settings.load()
-                        } catch (_: Throwable) {
-                            FolderConfig(root = null, allowNetwork = false, blocked = true)
-                        }
-                        val loadedRoot = loaded.root
-                        committed = !loaded.blocked && !settings.blocked && loaded.allowNetwork &&
-                            loadedRoot != null && FolderPathPolicy.samePath(loadedRoot, root)
-                    }
-                    synchronized(handleLock) {
-                        val current = folderRoot
-                        val stillSameRoot = !closed && rootGeneration == gen && current != null &&
-                            !folderBlockedNoNetwork && folderStatus != FolderStatus.BLOCKED &&
-                            FolderPathPolicy.samePath(current, root)
-                        if (stillSameRoot && folderFallbackRevision == rev && folderFallbackRequested) {
-                            folderNetworkFallback = committed
-                            folderFallbackRequested = committed
-                            publishFolderStateLocked()
-                        }
-                    }
-                } else {
-                    val withdrew = try {
-                        settings.withdrawNetworkConsent(root)
-                    } catch (t: Throwable) {
-                        xlog("downloads: folder fallback withdrawal failed (${t::class.simpleName})")
-                        false
-                    }
-                    if (!withdrew) {
-                        // Settings already failed closed in memory and queued/durably recorded revocation.
-                    }
-                    synchronized(handleLock) {
-                        val current = folderRoot
-                        val stillSameRoot = !closed && rootGeneration == gen && current != null &&
-                            !folderBlockedNoNetwork && folderStatus != FolderStatus.BLOCKED &&
-                            FolderPathPolicy.samePath(current, root)
-                        if (stillSameRoot) {
-                            folderNetworkFallback = false
-                            if (folderFallbackRevision == rev) folderFallbackRequested = false
-                            publishFolderStateLocked()
-                        }
+                    val loadedRoot = loaded.root
+                    committed = !loaded.blocked && !settings.blocked && loaded.allowNetwork &&
+                        loadedRoot != null && FolderPathPolicy.samePath(loadedRoot, root)
+                }
+                synchronized(handleLock) {
+                    val current = folderRoot
+                    val stillSameRoot = !closed && rootGeneration == gen && current != null &&
+                        !folderBlockedNoNetwork && folderStatus != FolderStatus.BLOCKED &&
+                        FolderPathPolicy.samePath(current, root)
+                    if (stillSameRoot && folderFallbackRevision == rev && folderFallbackRequested) {
+                        folderNetworkFallback = committed
+                        folderFallbackRequested = committed
+                        publishFolderStateLocked()
                     }
                 }
             }
@@ -2232,8 +2250,10 @@ class DesktopDownloads internal constructor(
                 folderScanJob = null
                 collectPendingReplacesLocked(partsToCancel)
             }
-            cancelTracked { true }
-            // Cancel untracked retry timers too; all work is a child of ioJob.
+            // Accepted consent withdrawals must complete even during shutdown; cancel everything else.
+            cancelTracked { it.kind != JobKind.FOLDER_REVOCATION }
+            // Cancel untracked retry timers too; all normal work is a child of ioJob. Revocations live in their
+            // own scope and are awaited explicitly below.
             ioScope.cancel()
             for (id in synchronized(handleLock) { idGenerations.keys.toList() }) {
                 synchronized(handleLock) { idGenerations[id] = ++idGenerationCounter }
@@ -2241,9 +2261,25 @@ class DesktopDownloads internal constructor(
         }
         val joined = withTimeoutOrNull(timeoutMs.coerceAtLeast(0L)) {
             ioJob.children.toList().joinAll()
+            while (true) {
+                val pending = synchronized(handleLock) { pendingRevocationJobs }
+                val revocations = synchronized(jobLock) {
+                    tracked.filter { it.kind == JobKind.FOLDER_REVOCATION }.map { it.job }
+                }
+                if (pending <= 0 && revocations.isEmpty()) break
+                if (revocations.isNotEmpty()) {
+                    revocations.joinAll()
+                } else {
+                    // A revocation was accepted under handleLock and its job is about to be registered.
+                    delay(5)
+                }
+            }
         }
         if (joined == null) {
             xlog("downloads: shutdown timed out after ${timeoutMs} ms")
+        } else {
+            // All accepted revocations completed; release the otherwise independent revocation scope.
+            revocationJob.cancel()
         }
         val leftovers: List<Path>
         synchronized(handleLock) {

@@ -240,6 +240,41 @@ internal object DesktopPathSafety {
         }
     }
 
+    /**
+     * True when [path] or any existing ancestor is a symbolic link, Windows junction or other reparse point.
+     * Missing trailing components are checked lexically through their nearest existing ancestors.
+     */
+    fun pathTraversesLinkOrReparsePoint(path: Path): Boolean {
+        var current: Path? = path.toAbsolutePath().normalize()
+        while (current != null) {
+            if (Files.exists(current, LinkOption.NOFOLLOW_LINKS) && isLinkOrReparsePoint(current)) return true
+            current = current.parent
+        }
+        return false
+    }
+
+    /** True when [path] is a regular non-link file, or does not exist at all (including dangling links). */
+    fun isRegularFileOrAbsent(path: Path): Boolean {
+        if (!Files.exists(path, LinkOption.NOFOLLOW_LINKS)) return true
+        return Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS) && !isLinkOrReparsePoint(path)
+    }
+
+    /**
+     * Shared guarded parent-directory policy for file-backed state: refuses links/reparse points anywhere in the
+     * ancestor chain, refuses a non-directory parent, creates missing directories and revalidates afterwards.
+     */
+    fun prepareSafeParentDirectoryForFile(path: Path): Boolean {
+        val absolute = path.toAbsolutePath().normalize()
+        if (pathTraversesLinkOrReparsePoint(absolute)) return false
+        val parent = absolute.parent ?: return false
+        if (Files.exists(parent, LinkOption.NOFOLLOW_LINKS) && !Files.isDirectory(parent, LinkOption.NOFOLLOW_LINKS)) {
+            return false
+        }
+        Files.createDirectories(parent)
+        if (pathTraversesLinkOrReparsePoint(absolute)) return false
+        return Files.isDirectory(parent, LinkOption.NOFOLLOW_LINKS)
+    }
+
     /** Lexical, case-aware (Windows) containment check: [candidate] equals [tree] or lives below it. */
     fun isSameOrDescendantPath(candidate: Path, tree: Path): Boolean {
         val c = comparisonKey(candidate)

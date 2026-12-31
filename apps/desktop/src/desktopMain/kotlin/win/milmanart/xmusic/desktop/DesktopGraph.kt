@@ -266,21 +266,47 @@ class DesktopGraph private constructor(
     @Volatile private var networkFallbackOverride: Boolean? = null
     private var folderObserver: Job? = null
 
+    /** Test seam: pauses a computed snapshot before commit validation (M2 stale-computation regression). */
+    @Volatile internal var afterFolderSnapshotComputeForTest: ((DesktopFolderSnapshot) -> Unit)? = null
+    /** Test seam: runs before selection completion clears its transitional generation marker. */
+    @Volatile internal var beforeFolderTransitionClearForTest: (() -> Unit)? = null
+
     /** Invoked exactly once when shutdown starts so owners can dismiss modal picker requests immediately. */
     @Volatile internal var onShutdownStart: (() -> Unit)? = null
 
-    private fun computeFolderSnapshot(publication: FolderPublication): DesktopFolderSnapshot {
+    private data class FolderSnapshotInputs(
+        val publication: FolderPublication,
+        val transitionGeneration: Long?,
+        val hasSettings: Boolean,
+        val status: FolderSettingsStatus?,
+        val ignoreInvalidRootNotice: Boolean,
+        val noticeOverride: String?,
+        val networkFallbackOverride: Boolean?,
+    )
+
+    private fun captureFolderSnapshotInputs(): FolderSnapshotInputs {
         val settings = folderSettings
-        val state = publication.folder
-        val generation = publication.generation
-        val transitional = folderTransitionGeneration == generation
-        // Read the settings' immutable @Volatile status snapshot: never acquire DesktopFolderSettings.lock here,
-        // so snapshot publication cannot block on in-flight DPAPI/disk persistence.
-        val status = settings?.statusSnapshot
+        return FolderSnapshotInputs(
+            publication = downloads.folderPublication.value,
+            transitionGeneration = folderTransitionGeneration,
+            hasSettings = settings != null,
+            // Read the settings' immutable @Volatile status snapshot: never acquire DesktopFolderSettings.lock.
+            status = settings?.statusSnapshot,
+            ignoreInvalidRootNotice = ignoreInvalidRootNotice,
+            noticeOverride = folderNoticeOverride,
+            networkFallbackOverride = networkFallbackOverride,
+        )
+    }
+
+    private fun computeFolderSnapshot(inputs: FolderSnapshotInputs): DesktopFolderSnapshot {
+        val state = inputs.publication.folder
+        val generation = inputs.publication.generation
+        val transitional = inputs.transitionGeneration == generation
+        val status = inputs.status
         val sessionOnly = if (transitional) {
             false
         } else {
-            status?.sessionOnly == true || (settings == null && state.status != FolderStatus.NONE)
+            status?.sessionOnly == true || (!inputs.hasSettings && state.status != FolderStatus.NONE)
         }
         val blocked = if (transitional) {
             state.status == FolderStatus.BLOCKED
@@ -291,13 +317,15 @@ class DesktopGraph private constructor(
             null
         } else {
             val lastError = status?.lastError
-            folderNoticeOverride ?: if (ignoreInvalidRootNotice && lastError == FolderSettingsError.INVALID_ROOT) {
+            inputs.noticeOverride ?: if (inputs.ignoreInvalidRootNotice &&
+                lastError == FolderSettingsError.INVALID_ROOT
+            ) {
                 null
             } else {
                 status?.notice
             }
         }
-        val fallback = networkFallbackOverride ?: state.networkFallback
+        val fallback = inputs.networkFallbackOverride ?: state.networkFallback
         return DesktopFolderSnapshot(
             folder = state.copy(networkFallback = fallback),
             sessionOnly = sessionOnly,
@@ -308,13 +336,26 @@ class DesktopGraph private constructor(
     }
 
     private fun publishFolderSnapshot() {
-        // Compute from a captured publication and re-validate it inside the publish lock before committing;
-        // an older/later computation can never overwrite a newer folder generation/state pair.
-        repeat(4) {
-            val captured = downloads.folderPublication.value
-            val next = runCatching { computeFolderSnapshot(captured) }.getOrNull() ?: return
+        // Version every input (publication, transition marker, settings status and notification overrides) and
+        // revalidate the full input set inside the publish lock before committing. A delayed transitional
+        // computation therefore cannot overwrite a completed same-generation session-only/notice snapshot.
+        repeat(8) {
+            val inputs = captureFolderSnapshotInputs()
+            val next = runCatching { computeFolderSnapshot(inputs) }.getOrNull() ?: return
+            val hook = afterFolderSnapshotComputeForTest
+            if (hook != null) {
+                try {
+                    hook(next)
+                } catch (e: Error) {
+                    throw e
+                } catch (_: Throwable) {
+                    return
+                }
+            }
             val committed = synchronized(folderPublishLock) {
-                if (downloads.folderPublication.value != captured) {
+                if (downloads.folderPublication.value != inputs.publication ||
+                    captureFolderSnapshotInputs() != inputs
+                ) {
                     false
                 } else {
                     if (_folderSnapshot.value != next) _folderSnapshot.value = next
@@ -323,12 +364,10 @@ class DesktopGraph private constructor(
             }
             if (committed) return
         }
-        val captured = downloads.folderPublication.value
-        val next = runCatching { computeFolderSnapshot(captured) }.getOrNull() ?: return
         synchronized(folderPublishLock) {
-            if (downloads.folderPublication.value == captured && _folderSnapshot.value != next) {
-                _folderSnapshot.value = next
-            }
+            val inputs = captureFolderSnapshotInputs()
+            val next = runCatching { computeFolderSnapshot(inputs) }.getOrNull() ?: return
+            if (_folderSnapshot.value != next) _folderSnapshot.value = next
         }
     }
 
@@ -364,6 +403,7 @@ class DesktopGraph private constructor(
 
     private suspend fun finishSelectMusicFolder(start: FolderCommandStart) {
         start.job?.join()
+        beforeFolderTransitionClearForTest?.invoke()
         if (folderTransitionGeneration == start.startedGen) folderTransitionGeneration = null
         if (downloads.folderGeneration == start.startedGen) {
             ignoreInvalidRootNotice = false
