@@ -163,7 +163,12 @@ class DesktopGoogleAuthTest {
 
     private data class HttpResult(val status: Int, val body: String, val contentType: String?, val csp: String?)
 
-    private fun httpRequestResult(method: String, url: String, body: String? = null): HttpResult {
+    private fun httpRequestResult(
+        method: String,
+        url: String,
+        body: String? = null,
+        headers: Map<String, String> = emptyMap(),
+    ): HttpResult {
         val connection = (URI(url).toURL().openConnection() as HttpURLConnection).apply {
             requestMethod = method
             connectTimeout = 5_000
@@ -172,6 +177,7 @@ class DesktopGoogleAuthTest {
                 doOutput = true
                 setRequestProperty("Content-Type", "application/x-www-form-urlencoded")
             }
+            for ((name, value) in headers) setRequestProperty(name, value)
         }
         try {
             if (body != null) connection.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
@@ -209,6 +215,23 @@ class DesktopGoogleAuthTest {
 
     private fun httpRequest(method: String, url: String, body: String? = null): Pair<Int, String> =
         httpRequestResult(method, url, body).let { it.status to it.body }
+
+    private fun extractCsrf(pageHtml: String): String =
+        Regex("var csrf = \"([A-Za-z0-9_-]+)\"").find(pageHtml)?.groupValues?.getOrNull(1)
+            ?: error("CSRF token missing from auth page")
+
+    private fun csrfFor(port: Int): String = LoopbackHttpTestClient.authPageCsrf(port)
+
+    private fun postDone(
+        port: Int,
+        body: String,
+        csrf: String,
+        origin: String? = "http://127.0.0.1:$port",
+        secFetchSite: String? = null,
+    ): HttpResult {
+        val response = LoopbackHttpTestClient.postDone(port, body, csrf, origin, secFetchSite)
+        return HttpResult(response.status, response.body, response.contentType, response.csp)
+    }
 
     private fun parseForm(body: String): Map<String, String> {
         val out = LinkedHashMap<String, String>()
@@ -481,10 +504,10 @@ class DesktopGoogleAuthTest {
                 val signed = jwt("web-client", "nonce-1")
                 val payloadPart = signed.split('.')[1]
                 val noneHeader = b64url("""{"alg":"none","typ":"JWT"}""".toByteArray(Charsets.UTF_8))
-                val response = httpRequestResult(
-                    "POST",
-                    "http://127.0.0.1:$port/done",
+                val response = postDone(
+                    port,
                     formEncode(mapOf("id_token" to "$noneHeader.$payloadPart.", "state" to state)),
+                    csrf = csrfFor(port),
                 )
                 assertTrue(response.body.contains(failedText), "unsigned token must be rejected: ${response.body}")
                 true
@@ -521,15 +544,15 @@ class DesktopGoogleAuthTest {
                     assertTrue(query["scope"].orEmpty().contains("openid"))
 
                     // The loopback page serves the hash-extraction page (real HTTP).
-                    val page = httpRequest("GET", "http://127.0.0.1:$freePort/")
-                    assertEquals(200, page.first)
-                    assertTrue(page.second.contains("location.hash"))
+                    val page = httpRequestResult("GET", "http://127.0.0.1:$freePort/")
+                    assertEquals(200, page.status)
+                    assertTrue(page.body.contains("location.hash"))
 
                     capturedToken = jwt("web-client-123.apps.googleusercontent.com", "broker-nonce-xyz")
-                    val response = httpRequestResult(
-                        "POST",
-                        "http://127.0.0.1:$freePort/done",
+                    val response = postDone(
+                        freePort,
                         formEncode(mapOf("id_token" to capturedToken, "state" to query.getValue("state"))),
+                        csrf = extractCsrf(page.body),
                     )
                     assertEquals(200, response.status)
                     val signedInText = tr("Вход выполнен — вкладку можно закрыть", "Signed in — you can close this tab")
@@ -565,10 +588,10 @@ class DesktopGoogleAuthTest {
                 val query = parseQuery(url)
                 val state = stateOverride ?: query.getValue("state")
                 val token = jwt(aud, tokenNonce)
-                httpRequest(
-                    "POST",
-                    "http://127.0.0.1:$port/done",
+                postDone(
+                    port,
                     formEncode(mapOf("id_token" to token, "state" to state)),
+                    csrf = csrfFor(port),
                 )
                 true
             },
@@ -624,11 +647,12 @@ class DesktopGoogleAuthTest {
             timeoutMs = 10_000,
             openBrowser = { url ->
                 val state = parseQuery(url).getValue("state")
+                val csrf = csrfFor(port)
                 // Wrong-state POST gets a plain-text error and leaves the active attempt waiting.
-                val stray = httpRequestResult(
-                    "POST",
-                    "http://127.0.0.1:$port/done",
+                val stray = postDone(
+                    port,
                     formEncode(mapOf("id_token" to jwt("web-client", "nonce-1"), "state" to "bogus-state")),
+                    csrf = csrf,
                 )
                 assertEquals(200, stray.status)
                 assertTrue(stray.contentType.orEmpty().startsWith("text/plain"))
@@ -639,10 +663,10 @@ class DesktopGoogleAuthTest {
                 assertTrue(strayCode.second.contains(errorText), "stray code page: ${strayCode.second}")
                 assertFalse(strayCode.second.contains(successText))
                 // The active attempt is still alive and can complete with a valid POST /done.
-                val valid = httpRequestResult(
-                    "POST",
-                    "http://127.0.0.1:$port/done",
+                val valid = postDone(
+                    port,
                     formEncode(mapOf("id_token" to token, "state" to state)),
+                    csrf = csrf,
                 )
                 assertEquals(200, valid.status)
                 assertTrue(valid.contentType.orEmpty().startsWith("text/plain"))
@@ -982,11 +1006,12 @@ class DesktopGoogleAuthTest {
                 assertTrue(csp.contains("default-src 'none'"), "unexpected CSP: $csp")
                 assertTrue(csp.contains("script-src 'sha256-"), "CSP must allow only the page script hash: $csp")
                 assertTrue(csp.contains("connect-src 'self'"))
+                assertTrue(page.body.contains("X-XMusic-Csrf"), "auth page script must send the per-attempt CSRF header")
                 val token = jwt("web-client", "nonce-csp")
-                val done = httpRequestResult(
-                    "POST",
-                    "http://127.0.0.1:$port/done",
+                val done = postDone(
+                    port,
                     formEncode(mapOf("id_token" to token, "state" to state)),
+                    csrf = extractCsrf(page.body),
                 )
                 assertEquals(200, done.status)
                 true
@@ -1009,6 +1034,7 @@ class DesktopGoogleAuthTest {
             timeoutMs = 10_000,
             openBrowser = { url ->
                 val state = parseQuery(url).getValue("state")
+                val csrf = csrfFor(port)
                 // Malformed percent-encoding in the query string: HTTP 400, active attempt stays alive.
                 val (malformedStatus, malformedBody) = rawHttp(
                     port,
@@ -1017,17 +1043,17 @@ class DesktopGoogleAuthTest {
                 assertEquals(400, malformedStatus)
                 assertFalse(malformedBody.contains(successText))
                 // Oversized POST /done body (>64 KiB): HTTP 413, active attempt stays alive.
-                val oversized = httpRequestResult(
-                    "POST",
-                    "http://127.0.0.1:$port/done",
+                val oversized = postDone(
+                    port,
                     "id_token=" + "a".repeat(70 * 1024) + "&state=$state",
+                    csrf = csrf,
                 )
                 assertEquals(413, oversized.status)
                 // Malformed percent-encoding in the form body: HTTP 400, active attempt stays alive.
-                val malformedForm = httpRequestResult(
-                    "POST",
-                    "http://127.0.0.1:$port/done",
+                val malformedForm = postDone(
+                    port,
                     "id_token=$token&state=%ZZ",
+                    csrf = csrf,
                 )
                 assertEquals(400, malformedForm.status)
                 // Wrong Origin on POST /done is rejected without failing the active attempt.
@@ -1045,10 +1071,10 @@ class DesktopGoogleAuthTest {
                 } finally {
                     conn.disconnect()
                 }
-                val valid = httpRequestResult(
-                    "POST",
-                    "http://127.0.0.1:$port/done",
+                val valid = postDone(
+                    port,
                     formEncode(mapOf("id_token" to token, "state" to state)),
+                    csrf = csrf,
                 )
                 assertEquals(200, valid.status)
                 assertTrue(valid.body.contains(successText))
@@ -1056,6 +1082,84 @@ class DesktopGoogleAuthTest {
             },
         )
         assertTrue(result.isSuccess, "active sign-in must survive pre-state errors: ${result.exceptionOrNull()?.message}")
+        assertEquals(token, result.getOrNull())
+    }
+
+    @Test
+    fun loopbackRequiresExactHostOriginSameSiteAndCsrf() = runBlocking<Unit> {
+        val port = freePort()
+        val auth = DesktopGoogleAuth(
+            GoogleOAuthConfig(webClientId = "web-client", desktopClientId = null, ports = listOf(port)),
+            jwksFetcher = defaultFetcher(),
+        )
+        val successText = tr("Вход выполнен — вкладку можно закрыть", "Signed in — you can close this tab")
+        val token = jwt("web-client", "nonce-loopback-safe")
+        val result = auth.signIn(
+            nonce = "nonce-loopback-safe",
+            timeoutMs = 10_000,
+            openBrowser = { url ->
+                val state = parseQuery(url).getValue("state")
+                val csrf = csrfFor(port)
+                val body = formEncode(mapOf("id_token" to token, "state" to state))
+
+                // HTTP/1.0 with no Host header must be rejected.
+                val (noHostStatus, noHostBody) = rawHttp(
+                    port,
+                    "GET / HTTP/1.0\r\nConnection: close\r\n\r\n",
+                )
+                assertEquals(400, noHostStatus, "missing Host must be rejected")
+                assertFalse(noHostBody.contains(successText))
+
+                val (wrongHostStatus, _) = rawHttp(
+                    port,
+                    "GET / HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\n\r\n",
+                )
+                assertEquals(400, wrongHostStatus, "foreign Host must be rejected")
+
+                val noOrigin = postDone(port, body, csrf, origin = null)
+                assertEquals(403, noOrigin.status, "missing Origin must be rejected")
+                assertFalse(noOrigin.body.contains(successText))
+
+                val foreignOrigin = postDone(port, body, csrf, origin = "https://evil.example")
+                assertEquals(403, foreignOrigin.status, "foreign Origin must be rejected")
+
+                val crossSite = postDone(
+                    port,
+                    body,
+                    csrf,
+                    origin = "http://127.0.0.1:$port",
+                    secFetchSite = "cross-site",
+                )
+                assertEquals(403, crossSite.status, "cross-site Sec-Fetch-Site must be rejected")
+
+                val missingCsrf = httpRequestResult(
+                    "POST",
+                    "http://127.0.0.1:$port/done",
+                    body,
+                    headers = mapOf("Origin" to "http://127.0.0.1:$port"),
+                )
+                assertEquals(403, missingCsrf.status, "missing CSRF header must be rejected")
+
+                val wrongCsrf = postDone(port, body, "wrong-csrf")
+                assertEquals(403, wrongCsrf.status, "wrong CSRF header must be rejected")
+
+                val (preflightStatus, preflightRaw) = rawHttp(
+                    port,
+                    "OPTIONS /done HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n" +
+                        "Origin: https://evil.example\r\nAccess-Control-Request-Headers: x-xmusic-csrf\r\n" +
+                        "Connection: close\r\n\r\n",
+                )
+                assertEquals(403, preflightStatus, "cross-origin preflight must be rejected")
+                assertFalse(preflightRaw.contains("Access-Control-Allow-Origin", ignoreCase = true))
+
+                // The legitimate same-origin request with the per-attempt CSRF header still succeeds.
+                val valid = postDone(port, body, csrf, secFetchSite = "same-origin")
+                assertEquals(200, valid.status)
+                assertTrue(valid.body.contains(successText))
+                true
+            },
+        )
+        assertTrue(result.isSuccess, "legitimate loopback request must still succeed: ${result.exceptionOrNull()?.message}")
         assertEquals(token, result.getOrNull())
     }
 

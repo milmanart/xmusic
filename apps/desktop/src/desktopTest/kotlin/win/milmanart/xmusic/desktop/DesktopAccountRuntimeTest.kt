@@ -205,23 +205,6 @@ class DesktopAccountRuntimeTest {
             "${URLEncoder.encode(k, "UTF-8")}=${URLEncoder.encode(v, "UTF-8")}"
         }
 
-    private fun httpPost(url: String, body: String): Pair<Int, String> {
-        val c = (URI(url).toURL().openConnection() as HttpURLConnection).apply {
-            requestMethod = "POST"
-            doOutput = true
-            connectTimeout = 5_000
-            readTimeout = 5_000
-            setRequestProperty("Content-Type", "application/x-www-form-urlencoded")
-        }
-        try {
-            c.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
-            val text = c.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-            return c.responseCode to text
-        } finally {
-            c.disconnect()
-        }
-    }
-
     @Test
     fun unconfiguredConnectDoesNotLaunchBrowser() = runBlocking {
         withLang("en") {
@@ -293,10 +276,11 @@ class DesktopAccountRuntimeTest {
                     openedUrls += url
                     val query = parseQuery(url)
                     val token = jwt("web-client-123.apps.googleusercontent.com", query.getValue("nonce"))
-                    val status = httpPost(
-                        "http://127.0.0.1:$port/done",
+                    val status = LoopbackHttpTestClient.postDone(
+                        port,
                         formEncode(mapOf("id_token" to token, "state" to query.getValue("state"))),
-                    ).first
+                        csrf = LoopbackHttpTestClient.authPageCsrf(port),
+                    ).status
                     status == 200
                 },
             )
@@ -318,6 +302,63 @@ class DesktopAccountRuntimeTest {
             yt.http.close()
             scope.cancel()
             delete(dir)
+        }
+    }
+
+    @Test
+    fun overlappingGoogleSignInCancelsPriorAttempt() = runBlocking {
+        withLang("en") {
+            val dir = tempDir()
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val store = FakeSecretStore()
+            val yt = FakeYt()
+            val solver = DesktopJsSolver(denoPath = null)
+            try {
+                val entered = CompletableDeferred<Unit>()
+                val cancelled = AtomicBoolean(false)
+                val calls = AtomicInteger()
+                val runtime = DesktopAccountRuntime(
+                    yt = yt,
+                    youtubeSecrets = store,
+                    solver = solver,
+                    scope = scope,
+                    prefs = FilePrefs(dir.resolve("prefs.json")),
+                    connect = null,
+                    connectConfigured = true,
+                    googleConfig = GoogleOAuthConfig(
+                        webClientId = "web-client-123.apps.googleusercontent.com",
+                        desktopClientId = null,
+                        ports = listOf(freePort()),
+                    ),
+                    googleSignInRunner = { nonce, _ ->
+                        if (calls.incrementAndGet() == 1) {
+                            entered.complete(Unit)
+                            try {
+                                awaitCancellation()
+                            } finally {
+                                cancelled.set(true)
+                            }
+                        } else {
+                            Result.success("token-$nonce")
+                        }
+                    },
+                )
+                val first = async { runtime.signInWithGoogle("challenge-1") }
+                withTimeout(3_000) { entered.await() }
+                val second = async { runtime.signInWithGoogle("challenge-2") }
+                val secondResult = withTimeout(3_000) { second.await() }
+                assertTrue(secondResult.isSuccess, "new attempt must win: ${secondResult.exceptionOrNull()?.message}")
+                assertEquals("token-challenge-2", secondResult.getOrNull())
+                val firstResult = withTimeout(3_000) { first.await() }
+                assertTrue(firstResult.isFailure, "overlapping attempt must not report success")
+                assertTrue(cancelled.get(), "prior OIDC job must be cancelled when a new attempt starts")
+                runtime.stopAndJoin()
+            } finally {
+                solver.close()
+                yt.http.close()
+                scope.cancel()
+                delete(dir)
+            }
         }
     }
 

@@ -1,19 +1,22 @@
 package win.milmanart.xmusic.app
 
 import android.webkit.CookieManager
+import android.webkit.WebStorage
 
 /**
- * Outcome of one asynchronous WebView cookie cleanup request.
+ * Outcome of one asynchronous WebView cleanup request.
  * [completed] means the removeAllCookies callback fired; [removedAny] distinguishes `true` (cookies existed and
  * were removed) from `false` (the jar was already empty, which is still successful cleanup).
+ * [webStorageCleared] records the independent `WebStorage.deleteAllData()` call.
  */
 internal data class CookieCleanupReport(
     val requested: Boolean,
     val completed: Boolean,
     val flushed: Boolean,
     val removedAny: Boolean? = null,
+    val webStorageCleared: Boolean = false,
 ) {
-    val ok: Boolean get() = requested && completed && flushed
+    val ok: Boolean get() = requested && completed && flushed && webStorageCleared
 }
 
 /** Testable seam around [CookieManager]'s asynchronous `removeAllCookies` callback and `flush`. */
@@ -43,10 +46,21 @@ internal class AndroidCookieCleanupTarget(private val managerProvider: () -> Coo
     }
 }
 
+/** Testable seam around [WebStorage.deleteAllData] (localStorage/IndexedDB/WebSQL) with lazy acquisition. */
+internal interface WebStorageCleanupTarget {
+    fun deleteAllData(): Boolean
+}
+
+internal class AndroidWebStorageCleanupTarget(private val provider: () -> WebStorage) : WebStorageCleanupTarget {
+    override fun deleteAllData(): Boolean {
+        provider().deleteAllData()
+        return true
+    }
+}
+
 /**
- * Centralized WebView cookie cleanup. `removeAllCookies` is asynchronous, so `flush()` is only called after its
- * callback completes when the request was accepted; the report records cleanup/flush failures independently from
- * Keystore secret deletion.
+ * Centralized WebView cleanup: removes all cookies (awaiting the asynchronous callback before flushing) and wipes
+ * WebStorage. Failures are tracked in [CookieCleanupReport] independently from Keystore/marker deletion.
  */
 internal object WebViewCleanup {
     private val lock = Any()
@@ -55,7 +69,12 @@ internal object WebViewCleanup {
     var lastCookieCleanupReport: CookieCleanupReport? = null
         private set
 
-    fun clearAllCookies(target: CookieCleanupTarget, onComplete: (CookieCleanupReport) -> Unit = {}) {
+    fun clearAllCookies(
+        target: CookieCleanupTarget,
+        storageTarget: WebStorageCleanupTarget = AndroidWebStorageCleanupTarget { WebStorage.getInstance() },
+        onComplete: (CookieCleanupReport) -> Unit = {},
+    ) {
+        val webStorageCleared = runCatching { storageTarget.deleteAllData() }.getOrDefault(false)
         var finished = false
         fun finish(requested: Boolean, completed: Boolean, removedAny: Boolean? = null) {
             synchronized(lock) {
@@ -72,6 +91,7 @@ internal object WebViewCleanup {
                 completed = completed,
                 flushed = flushed,
                 removedAny = removedAny,
+                webStorageCleared = webStorageCleared,
             )
             lastCookieCleanupReport = report
             onComplete(report)

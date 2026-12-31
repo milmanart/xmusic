@@ -217,6 +217,7 @@ class DesktopGoogleAuth internal constructor(
         private val result: CompletableDeferred<Result<String>>,
     ) {
         private val redirectUri = "http://127.0.0.1:$port/"
+        private val csrf = randomToken(16)
 
         fun authUrl(): String {
             val params = LinkedHashMap<String, String>()
@@ -242,8 +243,16 @@ class DesktopGoogleAuth internal constructor(
                 val method = exchange.requestMethod.uppercase()
                 val path = exchange.requestURI.path ?: "/"
                 val host = exchange.requestHeaders.getFirst("Host")
-                if (host != null && host != "127.0.0.1:$port") {
+                // Host is mandatory: HTTP/1.0 requests without it (or with a foreign Host) are rejected.
+                if (host != "127.0.0.1:$port") {
                     respondHtml(exchange, errorPage(), 400)
+                    closeExchange(exchange)
+                    return
+                }
+                // Explicitly reject CORS preflights: the loopback page is same-origin and never authorizes
+                // cross-origin reads or custom headers.
+                if (method == "OPTIONS") {
+                    respondText(exchange, signInFailedMessage(), 403)
                     closeExchange(exchange)
                     return
                 }
@@ -330,8 +339,21 @@ class DesktopGoogleAuth internal constructor(
         }
 
         private fun handleDone(exchange: HttpExchange) {
+            val expectedOrigin = "http://127.0.0.1:$port"
             val origin = exchange.requestHeaders.getFirst("Origin")
-            if (origin != null && origin != "http://127.0.0.1:$port") {
+            if (origin != expectedOrigin) {
+                respondText(exchange, signInFailedMessage(), 403)
+                closeExchange(exchange)
+                return
+            }
+            val fetchSite = exchange.requestHeaders.getFirst("Sec-Fetch-Site")
+            if (fetchSite != null && !fetchSite.equals("same-origin", ignoreCase = true)) {
+                respondText(exchange, signInFailedMessage(), 403)
+                closeExchange(exchange)
+                return
+            }
+            val csrfHeader = exchange.requestHeaders.getFirst("X-XMusic-Csrf").orEmpty()
+            if (!constantTimeEquals(csrfHeader, csrf)) {
                 respondText(exchange, signInFailedMessage(), 403)
                 closeExchange(exchange)
                 return
@@ -450,10 +472,11 @@ class DesktopGoogleAuth internal constructor(
               var idToken = hp.get("id_token");
               var state = hp.get("state") || qp.get("state") || "";
               var error = hp.get("error") || qp.get("error");
+              var csrf = "$csrf";
               if (!idToken && !error) return;
               fetch("/done", {
                 method: "POST",
-                headers: {"Content-Type": "application/x-www-form-urlencoded"},
+                headers: {"Content-Type": "application/x-www-form-urlencoded", "X-XMusic-Csrf": csrf},
                 body: new URLSearchParams({id_token: idToken || "", state: state, error: error || ""}).toString()
               }).then(function (r) { return r.text(); }).then(function (t) {
                 var el = document.getElementById("status");

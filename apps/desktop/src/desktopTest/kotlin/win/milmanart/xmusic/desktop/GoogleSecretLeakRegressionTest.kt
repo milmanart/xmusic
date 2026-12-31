@@ -116,25 +116,6 @@ class GoogleSecretLeakRegressionTest {
             "${URLEncoder.encode(k, "UTF-8")}=${URLEncoder.encode(v, "UTF-8")}"
         }
 
-    private fun postForm(url: String, body: String): Pair<Int, String> {
-        val connection = (URI(url).toURL().openConnection() as HttpURLConnection).apply {
-            requestMethod = "POST"
-            doOutput = true
-            connectTimeout = 5_000
-            readTimeout = 5_000
-            setRequestProperty("Content-Type", "application/x-www-form-urlencoded")
-        }
-        try {
-            connection.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
-            val status = connection.responseCode
-            val stream = if (status in 200..299) connection.inputStream else connection.errorStream
-            val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
-            return status to text
-        } finally {
-            connection.disconnect()
-        }
-    }
-
     @Test
     fun accountSecretsNeverLeakIntoLogsPrefsErrorsOrPlaintextStorage() = runBlocking {
         val dir = tempDir()
@@ -239,12 +220,14 @@ class GoogleSecretLeakRegressionTest {
                     openBrowser = { url ->
                         val query = parseQuery(url)
                         val redirect = query.getValue("redirect_uri")
-                        val (status, body) = postForm(
-                            redirect.trimEnd('/') + "/done",
+                        val port = URI(redirect).port
+                        val response = LoopbackHttpTestClient.postDone(
+                            port,
                             formEncode(mapOf("id_token" to jwt, "state" to query.getValue("state"))),
+                            csrf = LoopbackHttpTestClient.authPageCsrf(port),
                         )
-                        callbackStatus.set(status)
-                        callbackBody.set(body)
+                        callbackStatus.set(response.status)
+                        callbackBody.set(response.body)
                         true
                     },
                 )
