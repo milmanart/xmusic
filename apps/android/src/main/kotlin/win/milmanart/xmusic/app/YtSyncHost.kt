@@ -151,7 +151,7 @@ class YtSyncHost(private val app: XMusicApp) {
                 scope.launch { app.connect.sendYtSyncRes(from, reqId, sid, error = "expired") }
                 return
             }
-            val begun = state.beginRequest(from, sid, live = true)
+            val begun = state.beginRequest(from, sid, liveReady = true)
             if (begun == null) {
                 scope.launch { app.connect.sendYtSyncRes(from, reqId, sid, error = "expired") }
                 return
