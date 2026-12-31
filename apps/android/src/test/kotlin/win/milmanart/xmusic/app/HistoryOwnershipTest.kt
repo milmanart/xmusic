@@ -9,23 +9,14 @@ import kotlinx.serialization.json.JsonObject
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
-import kotlin.test.assertNull
 import kotlin.test.assertTrue
-import win.milmanart.xmusic.innertube.Prefs
 import win.milmanart.xmusic.personalization.AnalyticsEvent
 import win.milmanart.xmusic.personalization.HomeSessionCoordinator
 import win.milmanart.xmusic.personalization.InMemoryModelRegistry
 import win.milmanart.xmusic.personalization.InMemoryPersonalizationStore
+import win.milmanart.xmusic.personalization.PersonalizationStore
 
 class HistoryOwnershipTest {
-    private class MapPrefs : Prefs {
-        private val map = LinkedHashMap<String, String>()
-        override fun get(key: String): String? = map[key]
-        override fun put(key: String, value: String?) {
-            if (value == null) map.remove(key) else map[key] = value
-        }
-    }
-
     private class FakeEraseOwner(
         override var session: PrefsSyncSession?,
         @Volatile var current: Boolean = true,
@@ -55,6 +46,35 @@ class HistoryOwnershipTest {
         }
     }
 
+    private class OwnedEraseDelegate(
+        private val inner: InMemoryPersonalizationStore,
+        private val allowedOwnerAccount: String = "A",
+        private val allowedOwnerBroker: String = "broker-A",
+    ) : PersonalizationStore by inner, EraseGuardedPersonalizationStore {
+        var lastOutcome: EraseOutcome? = null
+
+        override fun eraseAllForOwner(
+            guard: () -> Boolean,
+            ownerAccountId: String?,
+            ownerBrokerOwnerId: String?,
+        ): EraseOutcome {
+            if (!guard()) return EraseOutcome.Preserved(inner.dataGeneration())
+            val outcome = if (ownerAccountId == allowedOwnerAccount && ownerBrokerOwnerId == allowedOwnerBroker) {
+                val generation = inner.eraseAll()
+                EraseOutcome.Owned(
+                    generation = generation,
+                    pendingClearEpoch = 1L,
+                    ownerAccountId = allowedOwnerAccount,
+                    ownerBrokerOwnerId = allowedOwnerBroker,
+                )
+            } else {
+                EraseOutcome.Preserved(inner.dataGeneration())
+            }
+            lastOutcome = outcome
+            return outcome
+        }
+    }
+
     @Test
     fun eraseAcceptedForAIsRejectedWhenBReplacesItWhileDispatcherIsOccupied() = runBlocking {
         val lane = Dispatchers.Default.limitedParallelism(1)
@@ -77,17 +97,19 @@ class HistoryOwnershipTest {
         val serverCalls = mutableListOf<Pair<String, Long>>()
         var flushes = 0
         val coordinator = HistoryEraseCoordinator(
-            flushTelemetry = { flushes++ },
-            eraseLocal = { guard ->
+            flushTelemetry = {
+                flushes++
+                true
+            },
+            eraseLocal = { _, guard ->
                 if (guard()) {
                     history = ""
-                    true
+                    cursor = null
+                    EraseOutcome.Owned(2L, 7L, "A", sessionA.brokerOwnerId)
                 } else {
-                    false
+                    EraseOutcome.Preserved(1L)
                 }
             },
-            clearAnalyticsCursor = { cursor = null },
-            readClearEpoch = { 7L },
             clearServerAnalytics = { session, epoch -> serverCalls += session.accountId to epoch },
         )
 
@@ -111,9 +133,29 @@ class HistoryOwnershipTest {
     }
 
     @Test
-    fun ownerEraseCarriesCapturedSessionThroughLocalCursorAndServerErasure() = runBlocking {
-        val store = InMemoryPersonalizationStore()
-        store.appendEvent(
+    fun eraseAbortsWithoutMutationWhenTelemetryFlushFailsToDrain() {
+        val sessionA = FakePrefsSession("A")
+        val ownerA = FakeEraseOwner(sessionA)
+        var eraseLocalCalls = 0
+        val serverCalls = mutableListOf<Pair<String, Long>>()
+        val coordinator = HistoryEraseCoordinator(
+            flushTelemetry = { false },
+            eraseLocal = { _, _ ->
+                eraseLocalCalls++
+                EraseOutcome.Owned(2L, 1L, "A", sessionA.brokerOwnerId)
+            },
+            clearServerAnalytics = { session, epoch -> serverCalls += session.accountId to epoch },
+        )
+
+        assertFalse(coordinator.execute(HistoryEraseRequest(ownerA)), "undrained telemetry must abort erase")
+        assertEquals(0, eraseLocalCalls)
+        assertTrue(serverCalls.isEmpty())
+    }
+
+    @Test
+    fun ownerEraseCarriesExactCapturedOwnerAndPendingEpochToServerClear() {
+        val inner = InMemoryPersonalizationStore()
+        inner.appendEvent(
             AnalyticsEvent(
                 eventId = "a-event",
                 sessionId = "s1",
@@ -121,8 +163,9 @@ class HistoryOwnershipTest {
                 type = "impression",
             ),
         )
-        val originalGeneration = store.dataGeneration()
-        val guardedStore = OwnershipGuardedPersonalizationStore(store)
+        val originalGeneration = inner.dataGeneration()
+        val delegate = OwnedEraseDelegate(inner)
+        val guardedStore = OwnershipGuardedPersonalizationStore(delegate)
         val home = HomeSessionCoordinator(
             store = guardedStore,
             registry = InMemoryModelRegistry(),
@@ -130,37 +173,42 @@ class HistoryOwnershipTest {
             candidateProvider = { emptyList() },
             nowUtcMs = { 200L },
         )
-        val prefs = MapPrefs()
-        prefs.put(ANALYTICS_UPLOAD_CURSOR_KEY, "10|e1")
         val sessionA = FakePrefsSession("A")
         val ownerA = FakeEraseOwner(sessionA)
         val serverCalls = mutableListOf<Pair<String, Long>>()
         val coordinator = HistoryEraseCoordinator(
-            flushTelemetry = {},
-            eraseLocal = { guard ->
-                if (!guard()) {
-                    false
-                } else {
-                    try {
-                        guardedStore.withOwnershipGuard(guard) { home.eraseHistoryAndModels() }
-                        true
-                    } catch (_: EraseOwnershipLostException) {
-                        false
-                    }
+            flushTelemetry = { true },
+            eraseLocal = { _, guard ->
+                val scope = OwnershipGuardedPersonalizationStore.EraseScope(guard, "A", sessionA.brokerOwnerId)
+                try {
+                    guardedStore.withOwnershipGuard(scope) { home.eraseHistoryAndModels() }
+                    scope.outcome ?: EraseOutcome.LocalOnly(inner.dataGeneration())
+                } catch (_: EraseOwnershipLostException) {
+                    scope.outcome ?: EraseOutcome.Preserved(inner.dataGeneration())
                 }
-            },
-            clearAnalyticsCursor = { prefs.put(ANALYTICS_UPLOAD_CURSOR_KEY, null) },
-            readClearEpoch = {
-                store.pendingClearEpoch().takeIf { it > 0L } ?: store.prefsEraseEpoch()
             },
             clearServerAnalytics = { session, epoch -> serverCalls += session.accountId to epoch },
         )
 
         assertTrue(coordinator.execute(HistoryEraseRequest(ownerA)))
-        assertTrue(store.allEvents(100).isEmpty(), "local history must be erased")
-        assertTrue(store.dataGeneration() > originalGeneration)
-        assertNull(prefs.get(ANALYTICS_UPLOAD_CURSOR_KEY), "owner cursor must be removed")
+        assertTrue(inner.allEvents(100).isEmpty(), "local history must be erased")
+        assertTrue(inner.dataGeneration() > originalGeneration)
         assertEquals(listOf("A" to 1L), serverCalls, "server clear must use A's captured session and new epoch")
+        assertTrue(delegate.lastOutcome is EraseOutcome.Owned)
+    }
+
+    @Test
+    fun localOnlyEraseDoesNotScheduleServerClear() {
+        val sessionA = FakePrefsSession("A")
+        val ownerA = FakeEraseOwner(sessionA)
+        val serverCalls = mutableListOf<Pair<String, Long>>()
+        val coordinator = HistoryEraseCoordinator(
+            flushTelemetry = { true },
+            eraseLocal = { _, _ -> EraseOutcome.LocalOnly(2L) },
+            clearServerAnalytics = { session, epoch -> serverCalls += session.accountId to epoch },
+        )
+        assertTrue(coordinator.execute(HistoryEraseRequest(ownerA)))
+        assertTrue(serverCalls.isEmpty(), "untrusted/unowned erase must remain local-only")
     }
 
     @Test
