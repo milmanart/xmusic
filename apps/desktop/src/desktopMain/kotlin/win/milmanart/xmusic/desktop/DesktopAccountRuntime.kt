@@ -153,7 +153,10 @@ internal class DesktopAccountRuntime(
     /** Test seams for deterministic overlapping-OIDC ownership checks (never set in production). */
     internal var beforeOidcRegisterForTest: (suspend () -> Unit)? = null
     internal var beforeOidcResultCheckForTest: (suspend () -> Unit)? = null
+    internal var afterOidcLifetimeLockedForTest: (suspend () -> Unit)? = null
     internal var oidcCleanupTimeoutMsForTest: Long? = null
+    /** Test seam: invoked after each queued QR consumer operation has fully settled (never set in production). */
+    internal var onQrOperationCompletedForTest: (() -> Unit)? = null
     private val receiveGuard = AtomicBoolean(false)
 
     private val qrOps = Channel<suspend () -> Unit>(Channel.UNLIMITED)
@@ -183,6 +186,7 @@ internal class DesktopAccountRuntime(
         runtimeScope.launch {
             for (op in qrOps) {
                 runCatching { op() }
+                runCatching { onQrOperationCompletedForTest?.invoke() }
             }
         }
         // Retire an active offer when the session or Connect identity/boundary is lost or replaced.
@@ -424,8 +428,11 @@ internal class DesktopAccountRuntime(
             Triple(gen, created, prev)
         }
         previous?.cancel()
-        var lifetimeHeld = false
-        var releaseLifetime: (() -> Unit)? = null
+        val lifetimeOwned = AtomicBoolean(false)
+        var cleanupRegistered = false
+        val releaseLifetime = {
+            if (lifetimeOwned.compareAndSet(true, false)) oidcLifetime.unlock()
+        }
         try {
             beforeOidcRegisterForTest?.invoke()
             // A superseded invocation must not queue behind the current owner's lifetime.
@@ -440,21 +447,21 @@ internal class DesktopAccountRuntime(
             // The lifetime mutex is released only when the previous attempt's job has fully completed, including
             // the DesktopGoogleAuth finally block that stops its loopback server and its executor. A cleanup that
             // exceeds the bounded wait is an explicit failure instead of overlapping the still-bound server.
+            // Ownership is recorded inside the timed block: Kotlin permits timeout after that block completes but
+            // before its result is delivered, so `finally` must still release a mutex whose result was lost.
             val acquired = withTimeoutOrNull(oidcCleanupTimeoutMs()) {
                 oidcLifetime.lock()
+                lifetimeOwned.set(true)
+                afterOidcLifetimeLockedForTest?.invoke()
                 true
             } ?: false
             if (!acquired) {
                 job.cancel()
                 return Result.failure(oidcCleanupTimeoutError())
             }
-            lifetimeHeld = true
-            val released = AtomicBoolean(false)
-            val release = {
-                if (released.compareAndSet(false, true)) oidcLifetime.unlock()
-            }
-            releaseLifetime = release
-            job.invokeOnCompletion { release() }
+            // Ownership transfers to the job completion handler until the attempt has fully finished.
+            job.invokeOnCompletion { releaseLifetime() }
+            cleanupRegistered = true
             // Recheck ownership after acquiring the serialized lifetime slot and start under the registration lock.
             val started = synchronized(oidcRegistrationLock) {
                 if (closed || !runtimeScope.isActive || oidcGeneration.get() != attemptGeneration ||
@@ -467,7 +474,7 @@ internal class DesktopAccountRuntime(
             }
             if (!started) {
                 job.cancel()
-                release()
+                releaseLifetime()
                 return Result.failure(SignInError(tr("Вход отменён", "Sign-in cancelled")))
             }
             val result = job.await()
@@ -496,7 +503,9 @@ internal class DesktopAccountRuntime(
             synchronized(oidcRegistrationLock) {
                 if (activeOidc.get() === job) activeOidc.set(null)
             }
-            if (lifetimeHeld && job.isCompleted) releaseLifetime?.invoke()
+            // Before job ownership transfer (or if the job already completed), release here. Once transferred, the
+            // completion handler holds the guarantee and unlocks when the attempt's cleanup has fully finished.
+            if (!cleanupRegistered || job.isCompleted) releaseLifetime()
         }
     }
 
