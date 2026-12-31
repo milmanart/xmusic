@@ -738,6 +738,18 @@ class DesktopYtSyncTest {
                     }
                     release.complete(Unit)
                     withTimeout(5_000) { settled.await() }
+                    // Prove broker-side processing of every frame ordered before a marker sent after settlement: a
+                    // stale queued yt.sync.res would be read by the broker's connection handler before this ACK.
+                    val marker = "delivery-barrier-$scenario"
+                    client.sendYtSyncAck("phone1", marker, ok = false, error = "cancelled")
+                    assertTrue(
+                        awaitTrue(5_000) {
+                            broker.framesOfType("yt.sync.ack").any {
+                                it["sid"]?.jsonPrimitive?.contentOrNull == marker
+                            }
+                        },
+                        "$scenario broker never processed the post-settlement frame barrier",
+                    )
                     assertTrue(
                         broker.framesOfType("yt.sync.res").isEmpty(),
                         "$scenario must drop final sealed delivery instead of sending: ${broker.framesOfType("yt.sync.res")}",
@@ -769,8 +781,11 @@ class DesktopYtSyncTest {
                     assertTrue(blocked.trySend(Frame.Text("sentinel")).isSuccess)
                     val enqueueAttempted = CompletableDeferred<Unit>()
                     client.ytSyncResEnqueueForTest = { _, frame ->
+                        // Complete only after the non-blocking enqueue attempt actually happened; signalling first
+                        // would allow the expiry scenario to restore capacity before trySend() runs.
+                        val accepted = blocked.trySend(frame).isSuccess
                         if (!enqueueAttempted.isCompleted) enqueueAttempted.complete(Unit)
-                        blocked.trySend(frame).isSuccess
+                        accepted
                     }
                     val settled = CompletableDeferred<Unit>()
                     host.onFinalDeliveryFinishedForTest = {

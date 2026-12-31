@@ -61,6 +61,8 @@ open class DesktopYtSyncHost(
     private var offerGeneration = 0L
     private var offerSessionIdentity: Any? = null
     private var offerTicket: ConnectClient.SyncSession? = null
+    private var offerAuthorization: (() -> Boolean)? = null
+    private var admissionGeneration = 0L
     @Volatile private var stopped = false
     private val deliveryJobs = mutableSetOf<Job>()
     internal var nowMs: () -> Long = { Platform.nowMs() }
@@ -92,6 +94,7 @@ open class DesktopYtSyncHost(
         sent = false
         done = false
         expectedRecipient = null
+        offerAuthorization = null
         failure = message
         offerGeneration += 1
     }
@@ -111,24 +114,50 @@ open class DesktopYtSyncHost(
     }
 
     /** Starts a new offer; the sheet's refresh button does the same. Errors are stable machine codes. */
-    fun show() {
+    fun show() = showInternal(authorizePublication = null, authorizeOffer = null)
+
+    internal fun showAuthorized(authorizePublication: () -> Boolean, authorizeOffer: () -> Boolean) =
+        showInternal(authorizePublication, authorizeOffer)
+
+    private fun showInternal(
+        authorizePublication: (() -> Boolean)?,
+        authorizeOffer: (() -> Boolean)?,
+    ) {
         if (stopped) return
+        val startAdmission = synchronized(lock) {
+            if (stopped) return
+            admissionGeneration
+        }
         val state = connect.ui.value
         val deviceId = state.deviceId?.takeIf { it.isNotBlank() }
-        if (deviceId == null || !state.linked) return fail("not_linked")
-        if (!state.ready) return fail("offline")
+        if (deviceId == null || !state.linked) {
+            failAuthorized("not_linked", startAdmission, authorizePublication)
+            return
+        }
+        if (!state.ready) {
+            failAuthorized("offline", startAdmission, authorizePublication)
+            return
+        }
         val stored = runCatching { cookiesProvider() }
         val storedCookies = stored.getOrNull()
-        if (stored.isFailure) return fail("save_failed")
-        if (!hasSession(storedCookies)) return fail("not_signed_in")
+        if (stored.isFailure) {
+            failAuthorized("save_failed", startAdmission, authorizePublication)
+            return
+        }
+        if (!hasSession(storedCookies)) {
+            failAuthorized("not_signed_in", startAdmission, authorizePublication)
+            return
+        }
         val fresh = createYtSyncOffer(deviceId)
         val ticket = connect.syncSession.value
         val identity = sessionIdentity()
-        val oldTicker: Job?
-        val staleJobs: List<Job>
-        val gen: Long
+        var oldTicker: Job? = null
+        var staleJobs: List<Job> = emptyList()
+        var gen = 0L
         synchronized(lock) {
-            if (stopped) {
+            if (stopped || admissionGeneration != startAdmission ||
+                (authorizePublication != null && !runCatching { authorizePublication() }.getOrDefault(false))
+            ) {
                 fresh.key.fill(0)
                 return
             }
@@ -145,6 +174,7 @@ open class DesktopYtSyncHost(
             gen = offerGeneration
             offerSessionIdentity = identity
             offerTicket = ticket
+            offerAuthorization = authorizeOffer
             ticker = null
         }
         oldTicker?.cancel()
@@ -167,6 +197,7 @@ open class DesktopYtSyncHost(
                         sent = false
                         done = false
                         expectedRecipient = null
+                        offerAuthorization = null
                         failure = null
                         offerGeneration += 1
                         jobsToCancel = drainDeliveryJobsLocked()
@@ -180,6 +211,7 @@ open class DesktopYtSyncHost(
                         sent = false
                         done = false
                         expectedRecipient = null
+                        offerAuthorization = null
                         failure = null
                         offerGeneration += 1
                         jobsToCancel = drainDeliveryJobsLocked()
@@ -203,11 +235,36 @@ open class DesktopYtSyncHost(
         }
     }
 
+    private fun failAuthorized(
+        message: String,
+        startAdmission: Long,
+        authorizePublication: (() -> Boolean)?,
+    ): Boolean {
+        var oldTicker: Job? = null
+        var staleJobs: List<Job> = emptyList()
+        synchronized(lock) {
+            if (stopped || admissionGeneration != startAdmission ||
+                (authorizePublication != null && !runCatching { authorizePublication() }.getOrDefault(false))
+            ) {
+                return false
+            }
+            oldTicker = ticker
+            ticker = null
+            failLocked(message)
+            staleJobs = drainDeliveryJobsLocked()
+        }
+        oldTicker?.cancel()
+        staleJobs.forEach { it.cancel() }
+        publish()
+        return true
+    }
+
     /** Ends the offer; its key never outlives the code on screen. */
     fun cancel() {
         val oldTicker: Job?
         val staleJobs: List<Job>
         synchronized(lock) {
+            admissionGeneration += 1
             oldTicker = ticker
             ticker = null
             offer?.key?.fill(0)
@@ -217,6 +274,7 @@ open class DesktopYtSyncHost(
             done = false
             failure = null
             expectedRecipient = null
+            offerAuthorization = null
             offerGeneration += 1
             staleJobs = drainDeliveryJobsLocked()
         }
@@ -231,6 +289,7 @@ open class DesktopYtSyncHost(
         val staleJobs: List<Job>
         synchronized(lock) {
             stopped = true
+            admissionGeneration += 1
             oldTicker = ticker
             ticker = null
             offer?.key?.fill(0)
@@ -240,6 +299,7 @@ open class DesktopYtSyncHost(
             done = false
             failure = null
             expectedRecipient = null
+            offerAuthorization = null
             offerGeneration += 1
             staleJobs = drainDeliveryJobsLocked()
         }
@@ -253,6 +313,8 @@ open class DesktopYtSyncHost(
 
     private fun liveReadyLocked(token: YtSyncOffer, generation: Long): Boolean {
         if (stopped || offer !== token || offerGeneration != generation) return false
+        val authorize = offerAuthorization
+        if (authorize != null && !runCatching { authorize() }.getOrDefault(false)) return false
         if (nowMs() >= expiresAtMs) return false
         val state = connect.ui.value
         val deviceId = state.deviceId?.takeIf { it.isNotBlank() } ?: return false
@@ -361,6 +423,7 @@ open class DesktopYtSyncHost(
                 expiresAtMs = 0L
                 sent = false
                 expectedRecipient = null
+                offerAuthorization = null
                 done = true
                 failure = null
                 offerGeneration += 1

@@ -1,6 +1,11 @@
 package win.milmanart.xmusic.desktop
 
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import io.ktor.client.HttpClient
+import io.ktor.client.plugins.websocket.WebSockets
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -10,7 +15,9 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
@@ -18,8 +25,12 @@ import kotlinx.serialization.json.put
 import win.milmanart.xmusic.capability.FeatureKey
 import win.milmanart.xmusic.capability.FeatureState
 import win.milmanart.xmusic.capability.ReasonCode
+import win.milmanart.xmusic.connect.ConnectClient
+import win.milmanart.xmusic.connect.DeviceInfo
 import win.milmanart.xmusic.connect.HostInfo
+import win.milmanart.xmusic.offload.IceCand
 import win.milmanart.xmusic.offload.LinkState
+import win.milmanart.xmusic.offload.RtcAnswerer
 import win.milmanart.xmusic.offload.XaFrame
 import win.milmanart.xmusic.offload.host.HostLink
 import win.milmanart.xmusic.offload.host.HostSource
@@ -109,6 +120,49 @@ class DesktopFocusHostControllerTest {
         fun pushCtrl(message: JsonObject) {
             xcFlow.tryEmit(message.toString())
         }
+    }
+
+    private class TestAnswerer(
+        private val acceptEntered: CompletableDeferred<Unit>? = null,
+        private val releaseAccept: CompletableDeferred<Unit>? = null,
+    ) : RtcAnswerer {
+        val closed = AtomicBoolean(false)
+        override suspend fun accept(offerSdp: String): String {
+            acceptEntered?.complete(Unit)
+            releaseAccept?.await()
+            return "v=0 answer"
+        }
+
+        override fun addRemoteIce(candidate: String, sdpMid: String?, sdpMLineIndex: Int) = Unit
+        override val localIce: Flow<IceCand?> = emptyFlow()
+        override val state: StateFlow<LinkState> = MutableStateFlow(LinkState.CONNECTING)
+        override fun sendXa(bytes: ByteArray): Boolean = false
+        override fun sendXc(text: String): Boolean = false
+        override val xaBuffered: Long = 0L
+        override val xaIn: Flow<ByteArray> = emptyFlow()
+        override val xcIn: Flow<String> = emptyFlow()
+        override fun close() {
+            closed.set(true)
+        }
+    }
+
+    private suspend fun connectedClient(
+        broker: DesktopTestBroker,
+        http: HttpClient,
+        deviceId: String,
+    ): ConnectClient {
+        broker.nextIdentity("a1", deviceId)
+        val client = ConnectClient(
+            http = http,
+            secrets = InMemorySecretStore(),
+            prefs = FocusTestPrefs(),
+            device = { DeviceInfo(deviceId, "windows", "model", "1.0") },
+            urlProvider = { broker.url() },
+            userAgent = "xMusic/test",
+        )
+        assertTrue(client.pair("123456").isSuccess)
+        assertTrue(awaitTrue(5_000) { client.ui.value.ready && client.ui.value.deviceId == deviceId })
+        return client
     }
 
     private fun scope() = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -251,6 +305,84 @@ class DesktopFocusHostControllerTest {
         assertEquals(0.0, DesktopFocusHostCapsPolicy.roundLoad(-1.0))
         assertEquals(1.0, DesktopFocusHostCapsPolicy.roundLoad(2.0))
         assertEquals(0.95, DesktopFocusHostCapsPolicy.roundLoad(0.96))
+    }
+
+    @Test
+    fun rebindingInvalidatesPendingOfferAcceptAndStaleHostReleaseAcrossAToBToA() = runBlocking {
+        val sc = scope()
+        val backend = FakeHostBackend()
+        val acceptEntered = CompletableDeferred<Unit>()
+        val releaseAccept = CompletableDeferred<Unit>()
+        val answerers = CopyOnWriteArrayList<TestAnswerer>()
+        val factoryCalls = AtomicInteger()
+        val controller = DesktopFocusHostController(
+            scope = sc,
+            prefs = FocusTestPrefs(),
+            backend = backend,
+            capsUpdater = {},
+            runLoops = false,
+            answererFactory = {
+                factoryCalls.incrementAndGet()
+                TestAnswerer(acceptEntered, releaseAccept).also { answerers += it }
+            },
+        )
+        DesktopTestBroker().use { brokerA ->
+            DesktopTestBroker().use { brokerB ->
+                val httpA = HttpClient { install(WebSockets) }
+                val httpB = HttpClient { install(WebSockets) }
+                val clientA = connectedClient(brokerA, httpA, "pcA")
+                val clientB = connectedClient(brokerB, httpB, "pcB")
+                try {
+                    controller.start()
+                    controller.enable(byUser = true)
+                    controller.attachConnect(clientA)
+                    val oldRtcHandler = clientA.onRtcHost
+                    val oldReleaseHandler = clientA.onHostRelease
+                    brokerA.pushRaw(buildJsonObject {
+                        put("t", "rtc.offer")
+                        put("from", "phone1")
+                        put("sid", "sid-a")
+                        put("sdp", "v=0 offer-a")
+                    })
+                    withTimeout(3_000) { acceptEntered.await() }
+                    val oldAnswerer = answerers.single()
+
+                    // A -> B -> A while A's accept is still suspended: the old offer and answerer are invalidated.
+                    controller.attachConnect(clientB)
+                    controller.attachConnect(clientA)
+                    assertTrue(awaitTrue { oldAnswerer.closed.get() }, "rebinding must close the pending answerer")
+                    releaseAccept.complete(Unit)
+                    delay(150)
+                    assertTrue(brokerA.receivedMessages("rtc.answer").isEmpty(), "stale A answer must not be sent")
+                    assertTrue(brokerB.receivedMessages("rtc.answer").isEmpty(), "stale answer must not be routed through B")
+                    assertEquals(1, factoryCalls.get(), "stale callback must not create a new answerer")
+
+                    // Captured callbacks from the first A binding must be rejected even after A is bound again.
+                    oldRtcHandler?.invoke(buildJsonObject {
+                        put("t", "rtc.offer")
+                        put("from", "phone1")
+                        put("sid", "sid-old-callback")
+                        put("sdp", "v=0 stale")
+                    })
+                    oldReleaseHandler?.invoke(HostInfo(deviceId = "phone", name = "Phone", platform = "android", online = true))
+                    delay(150)
+                    assertTrue(controller.isEnabled, "stale host.release must not disable the rebound host")
+                    assertEquals(1, factoryCalls.get())
+                    assertTrue(brokerA.receivedMessages("rtc.answer").isEmpty())
+
+                    // The current A binding still owns role release.
+                    clientA.onHostRelease?.invoke(HostInfo(deviceId = "phone", name = "Phone", platform = "android", online = true))
+                    assertTrue(awaitTrue(3_000) { !controller.isEnabled }, "current host.release must still disable the host")
+                } finally {
+                    controller.close()
+                    runCatching { clientA.close() }
+                    runCatching { clientB.close() }
+                    runCatching { httpA.close() }
+                    runCatching { httpB.close() }
+                }
+            }
+        }
+        sc.cancel()
     }
 
     @Test

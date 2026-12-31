@@ -21,6 +21,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import win.milmanart.xmusic.capability.FeatureState
@@ -147,13 +148,19 @@ internal class DesktopAccountRuntime(
     private val oidcGeneration = AtomicLong(0L)
     /** Serializes OIDC generation allocation, active-job registration and invalidation. */
     private val oidcRegistrationLock = Any()
+    /** Serializes the complete loopback-sign-in lifetime through its DesktopGoogleAuth cleanup. */
+    private val oidcLifetime = Mutex()
     /** Test seams for deterministic overlapping-OIDC ownership checks (never set in production). */
     internal var beforeOidcRegisterForTest: (suspend () -> Unit)? = null
     internal var beforeOidcResultCheckForTest: (suspend () -> Unit)? = null
+    internal var oidcCleanupTimeoutMsForTest: Long? = null
     private val receiveGuard = AtomicBoolean(false)
 
     private val qrOps = Channel<suspend () -> Unit>(Channel.UNLIMITED)
+    /** Serializes QR authorization reads/invalidation; never held across slow cookie/browser work. */
+    private val qrAdmissionLock = Any()
     private val qrToken = AtomicLong(0L)
+    private var qrAuthorizationEpoch = 0L
 
     private val connectUiFlow: StateFlow<ConnectUi> = connect?.ui ?: MutableStateFlow(ConnectUi())
     private val connectTicketFlow: StateFlow<Any?> = connect?.syncSession ?: MutableStateFlow<Any?>(null)
@@ -417,22 +424,52 @@ internal class DesktopAccountRuntime(
             Triple(gen, created, prev)
         }
         previous?.cancel()
+        var lifetimeHeld = false
+        var releaseLifetime: (() -> Unit)? = null
         try {
-            // Await previous cleanup outside the lock so its loopback HTTP server releases a configured port
-            // before the replacement attempt starts.
-            if (previous != null) {
-                withTimeoutOrNull(OIDC_CLEANUP_JOIN_TIMEOUT_MS) { previous.join() }
-            }
             beforeOidcRegisterForTest?.invoke()
-            val owns = synchronized(oidcRegistrationLock) {
+            // A superseded invocation must not queue behind the current owner's lifetime.
+            val stillRegistered = synchronized(oidcRegistrationLock) {
                 !closed && runtimeScope.isActive && oidcGeneration.get() == attemptGeneration &&
                     activeOidc.get() === job
             }
-            if (!owns) {
+            if (!stillRegistered) {
                 job.cancel()
                 return Result.failure(SignInError(tr("Вход отменён", "Sign-in cancelled")))
             }
-            job.start()
+            // The lifetime mutex is released only when the previous attempt's job has fully completed, including
+            // the DesktopGoogleAuth finally block that stops its loopback server and its executor. A cleanup that
+            // exceeds the bounded wait is an explicit failure instead of overlapping the still-bound server.
+            val acquired = withTimeoutOrNull(oidcCleanupTimeoutMs()) {
+                oidcLifetime.lock()
+                true
+            } ?: false
+            if (!acquired) {
+                job.cancel()
+                return Result.failure(oidcCleanupTimeoutError())
+            }
+            lifetimeHeld = true
+            val released = AtomicBoolean(false)
+            val release = {
+                if (released.compareAndSet(false, true)) oidcLifetime.unlock()
+            }
+            releaseLifetime = release
+            job.invokeOnCompletion { release() }
+            // Recheck ownership after acquiring the serialized lifetime slot and start under the registration lock.
+            val started = synchronized(oidcRegistrationLock) {
+                if (closed || !runtimeScope.isActive || oidcGeneration.get() != attemptGeneration ||
+                    activeOidc.get() !== job || !job.start()
+                ) {
+                    false
+                } else {
+                    true
+                }
+            }
+            if (!started) {
+                job.cancel()
+                release()
+                return Result.failure(SignInError(tr("Вход отменён", "Sign-in cancelled")))
+            }
             val result = job.await()
             beforeOidcResultCheckForTest?.invoke()
             // Consume the result only while this exact attempt still owns the OIDC slot and generation.
@@ -447,7 +484,7 @@ internal class DesktopAccountRuntime(
             job.cancel()
             if (!currentCoroutineContext().isActive) {
                 withContext(NonCancellable) {
-                    withTimeoutOrNull(OIDC_CLEANUP_JOIN_TIMEOUT_MS) { job.join() }
+                    withTimeoutOrNull(oidcCleanupTimeoutMs()) { job.join() }
                 }
                 throw ce
             }
@@ -459,8 +496,15 @@ internal class DesktopAccountRuntime(
             synchronized(oidcRegistrationLock) {
                 if (activeOidc.get() === job) activeOidc.set(null)
             }
+            if (lifetimeHeld && job.isCompleted) releaseLifetime?.invoke()
         }
     }
+
+    private fun oidcCleanupTimeoutMs(): Long =
+        oidcCleanupTimeoutMsForTest ?: OIDC_CLEANUP_JOIN_TIMEOUT_MS
+
+    private fun oidcCleanupTimeoutError(): SignInError =
+        SignInError(tr("Предыдущая попытка входа ещё завершается", "A previous sign-in attempt is still finishing"))
 
     // ---- QR receive / send ----------------------------------------------------------------------------------------
 
@@ -499,28 +543,50 @@ internal class DesktopAccountRuntime(
         }
     }
 
-    private fun enqueueQr(block: suspend () -> Unit) {
-        if (closed) return
-        val token = qrToken.incrementAndGet()
+    private fun enqueueQr(block: suspend (() -> Boolean, () -> Boolean) -> Unit) {
+        val token: Long
+        val epoch: Long
+        synchronized(qrAdmissionLock) {
+            if (closed) return
+            token = qrToken.incrementAndGet()
+            epoch = qrAuthorizationEpoch
+        }
+        val authorizePublication = {
+            synchronized(qrAdmissionLock) {
+                !closed && qrToken.get() == token && qrAuthorizationEpoch == epoch
+            }
+        }
+        val authorizeOffer = {
+            synchronized(qrAdmissionLock) {
+                !closed && qrAuthorizationEpoch == epoch
+            }
+        }
         qrOps.trySend {
-            if (!closed && qrToken.get() == token) block()
+            if (authorizePublication()) block(authorizePublication, authorizeOffer)
         }
     }
 
     /** Starts/refreshes the PC -> phone QR offer; reading the protected cookie store happens on IO. */
     fun showQr() {
-        enqueueQr { host?.show() }
+        enqueueQr { authorizePublication, authorizeOffer ->
+            host?.showAuthorized(authorizePublication, authorizeOffer)
+        }
     }
 
     fun refreshQr() {
-        enqueueQr { host?.show() }
+        enqueueQr { authorizePublication, authorizeOffer ->
+            host?.showAuthorized(authorizePublication, authorizeOffer)
+        }
     }
 
     fun cancelQr() {
-        qrToken.incrementAndGet()
-        qrOps.trySend {
-            runCatching { host?.cancel() }
+        // Revoke authorization synchronously under the admission lock, then cancel the host offer under its own
+        // admission lock so no delivery can enqueue after the UI closed, even while the QR consumer is stalled.
+        synchronized(qrAdmissionLock) {
+            qrToken.incrementAndGet()
+            qrAuthorizationEpoch += 1
         }
+        runCatching { host?.cancel() }
     }
 
     /** Single sign-out owner: stops exchange, then runs one checked YouTube + Connect sign-out. */
@@ -547,8 +613,11 @@ internal class DesktopAccountRuntime(
             return
         }
         try {
-            closed = true
-            qrToken.incrementAndGet()
+            synchronized(qrAdmissionLock) {
+                closed = true
+                qrToken.incrementAndGet()
+                qrAuthorizationEpoch += 1
+            }
             qrOps.close()
             val priorOidc = synchronized(oidcRegistrationLock) {
                 oidcGeneration.incrementAndGet()

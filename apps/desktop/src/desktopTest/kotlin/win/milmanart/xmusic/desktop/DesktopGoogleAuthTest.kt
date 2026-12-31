@@ -5,6 +5,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
@@ -33,6 +34,9 @@ import java.security.PublicKey
 import java.security.Signature
 import java.security.interfaces.RSAPublicKey
 import java.util.Base64
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
@@ -740,6 +744,63 @@ class DesktopGoogleAuthTest {
             Thread.sleep(25)
         }
         assertTrue(bound, "loopback server must stop on cancellation")
+    }
+
+    @Test
+    fun concurrentSignInSerializesCompleteLoopbackLifetimeThroughCleanup() = runBlocking {
+        val port = freePort()
+        val auth = DesktopGoogleAuth(
+            GoogleOAuthConfig(webClientId = "web-client", desktopClientId = null, ports = listOf(port)),
+            jwksFetcher = defaultFetcher(),
+        )
+        val entered = CompletableDeferred<Unit>()
+        val release = CountDownLatch(1)
+        val opened = CopyOnWriteArrayList<String>()
+        val first = async(Dispatchers.Default) {
+            auth.signIn(
+                nonce = "first-nonce",
+                timeoutMs = 30_000,
+                openBrowser = { url ->
+                    opened += parseQuery(url)["nonce"].orEmpty()
+                    entered.complete(Unit)
+                    release.await(5, TimeUnit.SECONDS)
+                    true
+                },
+            )
+        }
+        withTimeout(3_000) { entered.await() }
+        val second = async(Dispatchers.Default) {
+            auth.signIn(
+                nonce = "second-nonce",
+                timeoutMs = 10_000,
+                openBrowser = { url ->
+                    val query = parseQuery(url)
+                    assertEquals("second-nonce", query["nonce"])
+                    opened += "second-nonce"
+                    val token = jwt("web-client", "second-nonce")
+                    postDone(
+                        port,
+                        formEncode(mapOf("id_token" to token, "state" to query.getValue("state"))),
+                        csrf = csrfFor(port),
+                    ).status == 200
+                },
+            )
+        }
+        try {
+            delay(150)
+            assertFalse(second.isCompleted, "second sign-in must wait for the first loopback cleanup")
+            assertEquals(listOf("first-nonce"), opened.toList())
+            first.cancel()
+            release.countDown()
+            first.cancelAndJoin()
+            val secondResult = withTimeout(6_000) { second.await() }
+            assertTrue(secondResult.isSuccess, "second sign-in must reuse the port after cleanup: ${secondResult.exceptionOrNull()?.message}")
+            assertEquals(listOf("first-nonce", "second-nonce"), opened.toList())
+        } finally {
+            release.countDown()
+            runCatching { first.cancelAndJoin() }
+            runCatching { second.cancelAndJoin() }
+        }
     }
 
     @Test
