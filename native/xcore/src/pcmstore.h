@@ -9,6 +9,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <vector>
 
 #include "intervals.h"
@@ -23,6 +24,10 @@ bool retirer_test_collect_gate_wait_entered(int timeout_ms);
 void retirer_test_collect_gate_release();
 bool retirer_test_collect_gate_entered();
 void retirer_test_collect_gate_reach();
+// Inject retirement-batch allocation failure in the next eligible collect() call.
+void retirer_test_fail_batch_alloc(int count);
+int retirer_test_fail_batch_alloc_remaining();
+bool retirer_test_take_fail_batch_alloc();
 // Deterministic barrier after readiness observation on a specific page instance and before copying its
 // PCM, used by the 960-frame ready / evict / 480-frame replacement regression.
 void pcmstore_test_read_ready_gate_arm(bool on);
@@ -56,16 +61,26 @@ public:
     }
     // Sample the authoritative callback generation and the synchronized idle state while selecting the
     // retirement batch under mu_. Frees entries retired at least two callback generations ago, or all of
-    // them when no audio callback can be running.
-    void collect(const std::atomic<uint64_t>* gen_src) {
+    // them when no audio callback can be running. Allocation/callback failure is contained: the queue is
+    // never partially mutated on allocation failure and no exception escapes into worker unwinding.
+    void collect(const std::atomic<uint64_t>* gen_src) noexcept {
 #ifdef XCORE_ENABLE_TEST_NO_DEVICE
         retirer_test_collect_gate_reach();
 #endif
         std::vector<std::function<void()>> run;
-        {
+        try {
             std::lock_guard<std::mutex> lk(mu_);
             const uint64_t gen = gen_src ? gen_src->load(std::memory_order_acquire) : 0;
             const bool idle = callback_idle_;
+            size_t count = 0;
+            for (const auto& ent : q_) {
+                if (idle || gen >= ent.first + 2) ++count;
+            }
+            if (count == 0) return;
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+            if (retirer_test_take_fail_batch_alloc()) throw std::bad_alloc();
+#endif
+            run.reserve(count);  // allocate before moving/erasing any queued callback
             auto it = q_.begin();
             while (it != q_.end()) {
                 if (idle || gen >= it->first + 2) {
@@ -75,16 +90,27 @@ public:
                     ++it;
                 }
             }
+        } catch (...) {
+            return;
         }
-        for (auto& f : run) f();
+        run_callbacks(run);
     }
     // Explicit foreground/host collection: an external idle hint can never override an actively running
     // callback; the synchronized internal state still requires the two-generation grace period.
-    void collect(uint64_t gen, bool callback_idle_hint) {
+    void collect(uint64_t gen, bool callback_idle_hint) noexcept {
         std::vector<std::function<void()>> run;
-        {
+        try {
             std::lock_guard<std::mutex> lk(mu_);
             const bool idle = callback_idle_hint && callback_idle_;
+            size_t count = 0;
+            for (const auto& ent : q_) {
+                if (idle || gen >= ent.first + 2) ++count;
+            }
+            if (count == 0) return;
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+            if (retirer_test_take_fail_batch_alloc()) throw std::bad_alloc();
+#endif
+            run.reserve(count);
             auto it = q_.begin();
             while (it != q_.end()) {
                 if (idle || gen >= it->first + 2) {
@@ -94,12 +120,23 @@ public:
                     ++it;
                 }
             }
+        } catch (...) {
+            return;
         }
-        for (auto& f : run) f();
+        run_callbacks(run);
     }
     ~Retirer() { collect(~0ull, true); }
 
 private:
+    static void run_callbacks(std::vector<std::function<void()>>& run) noexcept {
+        for (auto& f : run) {
+            if (!f) continue;
+            try {
+                f();
+            } catch (...) {
+            }
+        }
+    }
     mutable std::mutex mu_;
     bool callback_idle_ = true;
     std::vector<std::pair<uint64_t, std::function<void()>>> q_;

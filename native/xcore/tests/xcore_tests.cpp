@@ -14953,15 +14953,18 @@ static void test_queued_seek_assignment_identity() {
         const int64_t cur_frames = 960;
         const int64_t next_frames = 48000 * 8;
         const int64_t target = 192000;
+        const int64_t target2 = target + 48000;
         std::vector<int16_t> cur_pcm(static_cast<size_t>(cur_frames) * 2, 0);
         fill_tone_pcm(cur_pcm, cur_frames, 300.0, 8000.0, 48000);
         std::vector<int16_t> next_pcm(static_cast<size_t>(next_frames) * 2, 0);
         fill_tone_pcm(next_pcm, next_frames, 500.0, 8000.0, 48000);
-        // M5: make the unplayed head, inherited target and following interval uniquely identifiable so
-        // crossfading from cursor zero cannot masquerade as the requested target interval.
+        // M5/M2: make the unplayed head, inherited target, superseding target and following intervals
+        // uniquely identifiable so crossfading from cursor zero cannot masquerade as requested PCM.
         fill_tone_pcm(next_pcm, next_frames, 300.0, 8000.0, 48000, 0, 960);
         fill_tone_pcm(next_pcm, next_frames, 1100.0, 8000.0, 48000, target, target + 960);
         fill_tone_pcm(next_pcm, next_frames, 1300.0, 8000.0, 48000, target + 960, target + 1920);
+        fill_tone_pcm(next_pcm, next_frames, 1500.0, 8000.0, 48000, target2, target2 + 960);
+        fill_tone_pcm(next_pcm, next_frames, 1700.0, 8000.0, 48000, target2 + 960, target2 + 1920);
         Engine e(48000, 0);
         e.test_set_auto_housekeeping(false);
         e.test_set_fake_device(true);
@@ -14978,33 +14981,35 @@ static void test_queued_seek_assignment_identity() {
         e.test_mixer_after_commands_release();
         renderer.join();
         e.test_mixer_after_commands_arm(false);
-        // Next render drains the queued seek against the promoted current track and renders the target
-        // interval once; the following render must continue with the next consecutive interval (never repeat
-        // the inherited target because promotion already rendered it).
+        // M2: queue a second seek after promotion. The inherited command is Skipped, so the winning seek
+        // must still know the promoted slot has never rendered audio and suppress the cursor-zero tail.
+        CHECK(e.seek(target2) == XC_OK);
+        // Next render drains the queued seeks against the promoted current track and renders the winning
+        // target interval once; the following render must continue with its next consecutive interval.
         std::vector<float> out2(2 * 960, 0.f);
         e.render(out2.data(), 960);
         xc_engine_status st{};
         e.status(&st);
         CHECK(st.track_id == nxt->id);
-        CHECK(st.cursor == target + 960);
-        CHECK(nxt->op_snapshot().playhead == target);
+        CHECK(st.cursor == target2 + 960);
+        CHECK(nxt->op_snapshot().playhead == target2);
         CHECK(nxt->op_role() == kRoleCurrent);
         CHECK(cur->op_role() == kRoleNone);
         for (int i = 0; i < 960; ++i) {
-            const float want = next_pcm[static_cast<size_t>(target + i) * 2] / 32768.0f;
+            const float want = next_pcm[static_cast<size_t>(target2 + i) * 2] / 32768.0f;
             CHECK(std::fabs(out2[2 * i] - want) < 1e-4f);
             CHECK(std::fabs(out2[2 * i + 1] - want) < 1e-4f);
         }
         std::vector<float> out3(2 * 960, 0.f);
         e.render(out3.data(), 960);
         e.status(&st);
-        CHECK(st.cursor == target + 1920);
+        CHECK(st.cursor == target2 + 1920);
         for (int i = 0; i < 960; ++i) {
-            const float want = next_pcm[static_cast<size_t>(target + 960 + i) * 2] / 32768.0f;
+            const float want = next_pcm[static_cast<size_t>(target2 + 960 + i) * 2] / 32768.0f;
             CHECK(std::fabs(out3[2 * i] - want) < 1e-4f);
             CHECK(std::fabs(out3[2 * i + 1] - want) < 1e-4f);
         }
-        CHECK(nxt->op_snapshot().playhead == target + 1920);
+        CHECK(nxt->op_snapshot().playhead == target2 + 1920);
         e.stop();
         e.set_track(nullptr, 0);
         e.test_set_fake_device(false);
@@ -15740,6 +15745,77 @@ static void test_cleanup_worker_handoff_transfer() {
 #endif
 }
 
+// Astra second-final M1: retirement-batch allocation failure must not throw through the decoder worker's
+// snapshot unwinding and destroy an otherwise unreferenced track on the decoder thread.
+static void test_cleanup_worker_collect_alloc_failure() {
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+    using namespace xc;
+    track_test_reset_decoder_destroy_count();
+    retirer_test_fail_batch_alloc(0);
+    Engine e(48000, 0);
+    auto t = std::make_shared<Track>(e.next_track_id(), e.shared(), 1, 0);
+    t->ready.store(false, std::memory_order_release);
+    std::weak_ptr<Track> wt = t;
+    e.test_worker_gate_arm(true);
+    CHECK(e.set_next(t) == XC_OK);
+    t.reset();  // only held_ and the paused next decoder snapshot remain
+    const bool worker_entered = e.test_wait_worker_gate_entered(3000);
+    CHECK(worker_entered);
+    e.test_housekeeping_gate_arm(true);
+    CHECK(e.set_next(nullptr) == XC_OK);
+    const bool hk_entered = e.test_housekeeping_gate_wait_entered(5000);
+    CHECK(hk_entered);
+    if (worker_entered && hk_entered) {
+        e.shared()->retirer.collect(&e.shared()->gen);
+        CHECK(e.test_wait_cleanup_idle(3000));
+        e.test_housekeeping_gate_release();
+        bool only_worker = false;
+        for (int i = 0; i < 5000 && !only_worker; ++i) {
+            if (wt.use_count() == 1 && e.test_wait_cleanup_idle(100)) only_worker = true;
+            else std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        CHECK(only_worker);
+        if (only_worker) {
+            CHECK(!wt.expired());
+            CHECK(track_test_decoder_destroy_count() == 0);
+            // Pause the current decoder inside collect() so the injected allocation failure is consumed by
+            // the next decoder's collect() call immediately before its track handoff.
+            retirer_test_collect_gate_arm(true);
+            const bool collect_paused = retirer_test_collect_gate_wait_entered(5000);
+            CHECK(collect_paused);
+            if (collect_paused) {
+                auto sh = e.shared();
+                sh->retirer.retire([]() {}, sh->gen.load(std::memory_order_acquire));
+                retirer_test_fail_batch_alloc(1);
+                e.test_worker_gate_arm(false);  // resume the next decoder
+                bool expired = false;
+                for (int i = 0; i < 5000; ++i) {
+                    if (wt.expired()) {
+                        expired = true;
+                        break;
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+                CHECK(expired);
+                CHECK(retirer_test_fail_batch_alloc_remaining() == 0);  // failure was actually injected
+                CHECK(track_test_decoder_destroy_count() == 0);
+                CHECK(e.test_wait_cleanup_idle(3000));
+                retirer_test_collect_gate_release();
+            } else {
+                retirer_test_collect_gate_release();
+            }
+            retirer_test_collect_gate_arm(false);
+            retirer_test_fail_batch_alloc(0);
+        }
+    }
+    e.test_housekeeping_gate_arm(false);
+    e.test_housekeeping_gate_release();
+    e.test_worker_gate_arm(false);
+    retirer_test_fail_batch_alloc(0);
+    CHECK(track_test_decoder_destroy_count() == 0);
+#endif
+}
+
 #if defined(_WIN32)
 static bool wide_env(const wchar_t* name, std::wstring* out) {
     DWORD n = GetEnvironmentVariableW(name, nullptr, 0);
@@ -15946,6 +16022,7 @@ int main() {
     std::printf("RUN test_engine_partial_start_rollback\n"); std::fflush(stdout); test_engine_partial_start_rollback();
     std::printf("RUN test_cleanup_final_destructor_handoff\n"); std::fflush(stdout); test_cleanup_final_destructor_handoff();
     std::printf("RUN test_cleanup_worker_handoff_transfer\n"); std::fflush(stdout); test_cleanup_worker_handoff_transfer();
+    std::printf("RUN test_cleanup_worker_collect_alloc_failure\n"); std::fflush(stdout); test_cleanup_worker_collect_alloc_failure();
     std::printf("RUN test_pcm_reclaim_callback_sync\n"); std::fflush(stdout); test_pcm_reclaim_callback_sync();
     std::printf("RUN test_track_cancel_generation_reorder\n"); std::fflush(stdout); test_track_cancel_generation_reorder();
     std::printf("RUN test_running_seek_render_barrier\n"); std::fflush(stdout); test_running_seek_render_barrier();
