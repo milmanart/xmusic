@@ -23,6 +23,13 @@ import win.milmanart.xmusic.connect.SecretReadResult
 import win.milmanart.xmusic.connect.StrictSecretStore
 import win.milmanart.xmusic.connect.isSecretStoreTombstone
 
+internal const val SECURE_PREFS_FILE = "xmusic.secure"
+/** YouTube cookies live in their own preference file so unrelated Connect writes cannot flush rejected values. */
+internal const val YOUTUBE_SECURE_PREFS_FILE = "xmusic.youtube.secure"
+internal const val YT_COOKIE_PREF_KEY = "yt_cookie"
+internal const val YT_COOKIE_RECOVERY_MARKER_KEY = "yt_cookie.recovery"
+internal const val YT_COOKIE_LEGACY_MIGRATED_KEY = "yt_cookie.legacy_migrated"
+
 /** Minimal synchronous preference boundary used by [DurableKeystoreSecretStore] (also testable on the JVM). */
 internal interface SecurePreferences {
     fun getString(key: String): String?
@@ -53,6 +60,19 @@ private fun sharedSecretLock(prefs: SecurePreferences, prefKey: String): Any =
         val perOwner = sharedSecretLocks.getOrPut(prefs.identity) { HashMap() }
         perOwner.getOrPut(prefKey) { Any() }
     }
+
+/** Durable evidence slot that prevents an unverified replacement credential from becoming restart-restorable. */
+internal interface SecretRecoveryMarker {
+    fun readRawMarker(): String?
+    fun writeRawMarker(value: String): Boolean
+    fun clearRawMarker(): Boolean
+}
+
+/** Raw ciphertext snapshot access used to restore the exact previously committed value during recovery. */
+internal interface RawSecretRecoveryStore {
+    fun readRawSnapshot(): String?
+    fun restoreRawSnapshot(raw: String?): Boolean
+}
 
 internal data class KeystoreEnvelope(val version2: Boolean, val ivB64: String, val ctB64: String)
 
@@ -88,16 +108,48 @@ class DurableKeystoreSecretStore internal constructor(
     private val prefs: SecurePreferences,
     private val prefKey: String,
     private val keyProvider: () -> SecretKey,
-): DurableSecretStore, StrictSecretStore, CredentialTransactionLockProvider {
+): DurableSecretStore, StrictSecretStore, CredentialTransactionLockProvider, SecretRecoveryMarker, RawSecretRecoveryStore {
     constructor(c: Context, prefKey: String) : this(
-        AndroidSecurePreferences(c.applicationContext.getSharedPreferences("xmusic.secure", Context.MODE_PRIVATE)),
+        AndroidSecurePreferences(c.applicationContext.getSharedPreferences(SECURE_PREFS_FILE, Context.MODE_PRIVATE)),
         prefKey,
         { androidKeystoreKey() },
     )
 
     private val lock: Any = sharedSecretLock(prefs, prefKey)
+    private val recoveryMarkerKey: String? =
+        if (prefKey == YT_COOKIE_PREF_KEY) YT_COOKIE_RECOVERY_MARKER_KEY else null
 
     override val credentialTransactionLock: Any get() = lock
+
+    override fun readRawSnapshot(): String? = synchronized(lock) {
+        prefs.getString(prefKey)
+    }
+
+    override fun restoreRawSnapshot(raw: String?): Boolean = synchronized(lock) {
+        runCatching {
+            val committed = if (raw == null) prefs.commitRemove(prefKey) else prefs.commitPut(prefKey, raw)
+            committed && prefs.getString(prefKey) == raw
+        }.getOrDefault(false)
+    }
+
+    override fun readRawMarker(): String? {
+        val key = recoveryMarkerKey ?: return null
+        return synchronized(lock) { prefs.getString(key) }
+    }
+
+    override fun writeRawMarker(value: String): Boolean {
+        val key = recoveryMarkerKey ?: return false
+        return synchronized(lock) {
+            runCatching { prefs.commitPut(key, value) && prefs.getString(key) == value }.getOrDefault(false)
+        }
+    }
+
+    override fun clearRawMarker(): Boolean {
+        val key = recoveryMarkerKey ?: return true
+        return synchronized(lock) {
+            runCatching { prefs.commitRemove(key) && prefs.getString(key) == null }.getOrDefault(false)
+        }
+    }
 
     override fun readStrict(): SecretReadResult = synchronized(lock) {
         val packed = try {
@@ -174,6 +226,64 @@ class DurableKeystoreSecretStore internal constructor(
 
     private companion object {
         const val TRANSFORMATION = "AES/GCM/NoPadding"
+    }
+}
+
+private val youTubeLegacyMigrationLock = Any()
+
+/** Android factory for the isolated YouTube cookie preference file, with one-time legacy migration. */
+internal fun youTubeCookieSecretStore(c: Context): DurableKeystoreSecretStore {
+    val app = c.applicationContext
+    val prefs = AndroidSecurePreferences(app.getSharedPreferences(YOUTUBE_SECURE_PREFS_FILE, Context.MODE_PRIVATE))
+    val legacy = AndroidSecurePreferences(app.getSharedPreferences(SECURE_PREFS_FILE, Context.MODE_PRIVATE))
+    return youTubeCookieSecretStore(prefs, legacy) { androidKeystoreKey() }
+}
+
+/**
+ * Opens the isolated YouTube cookie store and migrates a legacy `xmusic.secure` `yt_cookie` blob once. The legacy
+ * key is removed only after the copy and its migration marker are committed, so a failed write keeps the old login
+ * for retry while a completed migration can never resurrect it after logout/clear.
+ */
+internal fun youTubeCookieSecretStore(
+    prefs: SecurePreferences,
+    legacyPrefs: SecurePreferences? = null,
+    keyProvider: () -> SecretKey,
+): DurableKeystoreSecretStore {
+    val store = DurableKeystoreSecretStore(prefs, YT_COOKIE_PREF_KEY, keyProvider)
+    migrateLegacyYouTubeCookie(prefs, legacyPrefs)
+    return store
+}
+
+private fun migrateLegacyYouTubeCookie(prefs: SecurePreferences, legacyPrefs: SecurePreferences?) {
+    if (legacyPrefs == null || legacyPrefs === prefs) return
+    synchronized(youTubeLegacyMigrationLock) {
+        val legacyRaw = runCatching { legacyPrefs.getString(YT_COOKIE_PREF_KEY) }.getOrNull() ?: return
+        val migrated = runCatching { prefs.getString(YT_COOKIE_LEGACY_MIGRATED_KEY) == "1" }.getOrDefault(false)
+        if (migrated) {
+            // A previously migrated blob is stale even if the user later logged out of the isolated file.
+            runCatching { legacyPrefs.commitRemove(YT_COOKIE_PREF_KEY) }
+            return
+        }
+        val existing = runCatching { prefs.getString(YT_COOKIE_PREF_KEY) }.getOrNull()
+        var copied = false
+        if (existing == null) {
+            val committed = runCatching { prefs.commitPut(YT_COOKIE_PREF_KEY, legacyRaw) }.getOrDefault(false)
+            if (!committed) return // keep legacy for a later retry
+            val verified = runCatching { prefs.getString(YT_COOKIE_PREF_KEY) == legacyRaw }.getOrDefault(false)
+            if (!verified) return
+            copied = true
+        }
+        val marked = runCatching { prefs.commitPut(YT_COOKIE_LEGACY_MIGRATED_KEY, "1") }.getOrDefault(false)
+        val markerVerified = marked && runCatching {
+            prefs.getString(YT_COOKIE_LEGACY_MIGRATED_KEY) == "1"
+        }.getOrDefault(false)
+        if (!markerVerified) {
+            // Remove any optimistically cached marker first: a later successful rollback commit flushes the whole map.
+            runCatching { prefs.commitRemove(YT_COOKIE_LEGACY_MIGRATED_KEY) }
+            if (copied) runCatching { prefs.commitRemove(YT_COOKIE_PREF_KEY) }
+            return // keep legacy for retry until migration state is durable
+        }
+        runCatching { legacyPrefs.commitRemove(YT_COOKIE_PREF_KEY) }
     }
 }
 

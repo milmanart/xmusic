@@ -1,5 +1,6 @@
 package win.milmanart.xmusic.app
 
+import java.util.Base64
 import win.milmanart.xmusic.connect.DurableSecretStore
 import win.milmanart.xmusic.connect.SecretReadResult
 import win.milmanart.xmusic.connect.isSecretStoreTombstone
@@ -7,11 +8,16 @@ import win.milmanart.xmusic.connect.readStrict
 import win.milmanart.xmusic.innertube.Prefs
 
 /**
- * Serialized Android YouTube cookie persistence with durable pending-clear marker handling.
+ * Serialized Android YouTube cookie persistence with durable pending-clear and replacement-recovery marker handling.
  *
  * A previously failed logout may leave [PREF_YOUTUBE_CLEAR_PENDING] = "1" on disk. A new login must durably remove
  * that marker after writing the new secret; if marker removal fails the newly written blob is invalidated and
  * [recoveryRequired] is set so the app reports failure instead of claiming a login that would be deleted on restart.
+ *
+ * A failed replacement write can leave the rejected value in SharedPreferences' in-memory map, and a later
+ * successful commit flushes that whole map to disk. If rollback cannot be confirmed, a durable recovery marker
+ * records the previous ciphertext snapshot (or that it was absent); restart restores that exact snapshot and clears
+ * the marker before any credential may be accepted again.
  */
 internal class YouTubeSessionPersistence(
     private val prefs: Prefs,
@@ -26,10 +32,22 @@ internal class YouTubeSessionPersistence(
      * marker removal has failed, never trust a null in-memory marker again until a checked durable removal succeeds.
      */
     private var pendingClearMarkerLatched: Boolean = false
+    private var recoveryMarkerLatched: Boolean = false
+    private var pendingRecoverySnapshot: RecoverySnapshot? = null
+
+    private sealed interface RecoverySnapshot {
+        data class Known(val raw: String?) : RecoverySnapshot
+        data object Unknown : RecoverySnapshot
+    }
 
     @Synchronized
     fun restore(): String? {
-        recoveryRequired = false
+        if (hasRecoveryMarker()) {
+            if (!resolveRecoveryMarker()) {
+                recoveryRequired = true
+                return null
+            }
+        }
         if (pendingClearMarkerPresent()) {
             val cleared = runCatching { secrets.clear() }
             if (cleared.isSuccess) {
@@ -43,18 +61,29 @@ internal class YouTubeSessionPersistence(
                 return null
             }
         }
-        val stored = storedSecretOrNull() ?: return null
-        if (isSecretStoreTombstone(stored)) {
-            runCatching { secrets.clear() }
+        val stored = storedSecretOrNull()
+        if (stored == null) {
+            recoveryRequired = pendingClearMarkerPresent() || hasRecoveryMarker()
             return null
         }
-        val sanitized = sanitizeYouTubeCookieHeader(stored) ?: return null
-        return sanitized.takeIf(::hasYouTubeSessionCookie)
+        if (isSecretStoreTombstone(stored)) {
+            runCatching { secrets.clear() }
+            recoveryRequired = pendingClearMarkerPresent() || hasRecoveryMarker()
+            return null
+        }
+        val sanitized = sanitizeYouTubeCookieHeader(stored)
+        if (sanitized == null || !hasYouTubeSessionCookie(sanitized)) {
+            recoveryRequired = pendingClearMarkerPresent() || hasRecoveryMarker()
+            return null
+        }
+        recoveryRequired = false
+        return sanitized
     }
 
     @Synchronized
     fun current(): String? {
         if (recoveryRequired) return null
+        if (hasRecoveryMarker()) return null
         if (pendingClearMarkerPresent()) return null
         val stored = storedSecretOrNull() ?: return null
         if (isSecretStoreTombstone(stored)) return null
@@ -66,20 +95,55 @@ internal class YouTubeSessionPersistence(
         val sanitized = sanitizeYouTubeCookieHeader(rawCookie)
         if (sanitized == null || !hasYouTubeSessionCookie(sanitized)) {
             // A previously failed cleanup marker still requires recovery even if this save is invalid.
-            recoveryRequired = pendingClearMarkerPresent()
+            recoveryRequired = recoveryRequired || pendingClearMarkerPresent() || hasRecoveryMarker()
             return false
         }
+        if (hasRecoveryMarker()) {
+            // Resolve prior ambiguous state before capturing the rollback baseline for this login.
+            if (!resolveRecoveryMarker()) {
+                recoveryRequired = true
+                return false
+            }
+        }
         val previous = readStrictResult()
+        var previousRawAvailable = false
+        var previousRawValue: String? = null
+        (secrets as? RawSecretRecoveryStore)?.let { store ->
+            runCatching { store.readRawSnapshot() }.onSuccess {
+                previousRawAvailable = true
+                previousRawValue = it
+            }
+        }
         val persisted = runCatching { secrets.put(sanitized) }
         if (persisted.isFailure) {
             // SharedPreferences/Keystore commit may update the in-memory map before reporting failure. Restore the
-            // previously committed secret (or absence) and fail closed if that cannot be verified.
+            // previously committed secret (or absence) and fail closed with durable evidence if that cannot be verified.
             val restored = restorePrevious(previous)
-            recoveryRequired = !restored || pendingClearMarkerPresent()
+            if (!restored) {
+                val snapshot = if (previousRawAvailable) {
+                    RecoverySnapshot.Known(previousRawValue)
+                } else {
+                    RecoverySnapshot.Unknown
+                }
+                persistRecoveryEvidence(snapshot)
+                recoveryRequired = true
+                return false
+            }
+            recoveryRequired = pendingClearMarkerPresent() || hasRecoveryMarker()
             return false
         }
         if (!clearPendingMarkerIfPresent()) {
             // The old clear marker still shadows this credential on the next restore: fail closed and invalidate it.
+            val cleared = runCatching { secrets.clear() }.isSuccess
+            if (!cleared) {
+                runCatching { secrets.tombstone() }
+                persistRecoveryEvidence(RecoverySnapshot.Known(null))
+            }
+            recoveryRequired = true
+            return false
+        }
+        if (hasRecoveryMarker()) {
+            // Never report success while a durable marker could later reject or roll back this login.
             val cleared = runCatching { secrets.clear() }.isSuccess
             if (!cleared) runCatching { secrets.tombstone() }
             recoveryRequired = true
@@ -91,11 +155,21 @@ internal class YouTubeSessionPersistence(
 
     @Synchronized
     fun clear(): Boolean {
+        if (hasRecoveryMarker()) {
+            // Logout must never let recovery resurrect a previously rejected/ambiguous credential.
+            persistRecoveryEvidence(RecoverySnapshot.Unknown)
+        }
         val cleared = runCatching { secrets.clear() }
         if (cleared.isSuccess) {
             if (!clearPendingMarkerIfPresent()) {
                 recoveryRequired = true
                 return false
+            }
+            if (hasRecoveryMarker()) {
+                if (!resolveRecoveryMarker()) {
+                    recoveryRequired = true
+                    return false
+                }
             }
             recoveryRequired = false
             return true
@@ -103,7 +177,7 @@ internal class YouTubeSessionPersistence(
         val marker = runCatching { prefs.putDurable(PREF_YOUTUBE_CLEAR_PENDING, "1") }.getOrDefault(false)
         val tombstoned = runCatching { secrets.tombstone() }.getOrDefault(false)
         // Keep recoveryRequired true while cleanup is still pending or the old secret remains restorable.
-        recoveryRequired = pendingClearMarkerPresent() || marker || !tombstoned
+        recoveryRequired = pendingClearMarkerPresent() || marker || !tombstoned || hasRecoveryMarker()
         return false
     }
 
@@ -118,20 +192,102 @@ internal class YouTubeSessionPersistence(
         runCatching { secrets.readStrict() }.getOrElse { SecretReadResult.Unreadable(it) }
 
     /**
-     * Best-effort rollback after an ambiguous failed put. The read-back verification distinguishes a restored
-     * previous value from a store that still exposes the failed replacement in RAM.
+     * Best-effort rollback after an ambiguous failed put. Both the rollback write result and the read-back must
+     * confirm the previous value; an in-memory read alone is not enough because a failed commit may leave RAM and
+     * disk divergent.
      */
     private fun restorePrevious(previous: SecretReadResult): Boolean = when (previous) {
         is SecretReadResult.Present -> {
-            runCatching { secrets.put(previous.value) }
-            val now = readStrictResult()
-            now is SecretReadResult.Present && now.value == previous.value
+            val rewritten = runCatching { secrets.put(previous.value) }.isSuccess
+            if (!rewritten) {
+                false
+            } else {
+                val now = readStrictResult()
+                now is SecretReadResult.Present && now.value == previous.value
+            }
         }
         SecretReadResult.Missing -> {
-            runCatching { secrets.clear() }
-            readStrictResult() is SecretReadResult.Missing
+            val cleared = runCatching { secrets.clear() }.isSuccess
+            cleared && readStrictResult() is SecretReadResult.Missing
         }
         is SecretReadResult.Unreadable -> false
+    }
+
+    private fun markerStore(): SecretRecoveryMarker? = secrets as? SecretRecoveryMarker
+
+    private fun hasRecoveryMarker(): Boolean {
+        if (recoveryMarkerLatched) return true
+        val marker = markerStore() ?: return false
+        return runCatching { marker.readRawMarker() != null }.getOrDefault(true)
+    }
+
+    private fun persistRecoveryEvidence(snapshot: RecoverySnapshot): Boolean {
+        pendingRecoverySnapshot = snapshot
+        recoveryMarkerLatched = true
+        val marker = markerStore() ?: return false
+        return runCatching { marker.writeRawMarker(encodeRecoverySnapshot(snapshot)) }.getOrDefault(false)
+    }
+
+    private fun resolveRecoveryMarker(): Boolean {
+        val marker = markerStore()
+        val snapshot = pendingRecoverySnapshot ?: run {
+            val markerValue: String? = try {
+                marker?.readRawMarker()
+            } catch (t: Throwable) {
+                return false
+            }
+            if (markerValue == null) {
+                pendingRecoverySnapshot = null
+                recoveryMarkerLatched = false
+                return true
+            }
+            decodeRecoverySnapshot(markerValue)
+        }
+        val rawStore = secrets as? RawSecretRecoveryStore
+        val applied = when (snapshot) {
+            is RecoverySnapshot.Known -> if (rawStore != null) {
+                rawStore.restoreRawSnapshot(snapshot.raw)
+            } else {
+                restoreWithoutRawStore(snapshot.raw)
+            }
+            RecoverySnapshot.Unknown -> if (rawStore != null) {
+                rawStore.restoreRawSnapshot(null)
+            } else {
+                restoreWithoutRawStore(null)
+            }
+        }
+        if (!applied) return false
+        if (marker != null) {
+            val cleared = runCatching { marker.clearRawMarker() }.getOrDefault(false)
+            if (!cleared) return false
+        }
+        pendingRecoverySnapshot = null
+        recoveryMarkerLatched = false
+        return true
+    }
+
+    /** Fail-closed fallback for stores without raw ciphertext access: clear rather than accept an unverified value. */
+    private fun restoreWithoutRawStore(raw: String?): Boolean {
+        val cleared = runCatching { secrets.clear() }.isSuccess
+        if (!cleared) return false
+        return raw != null || readStrictResult() is SecretReadResult.Missing
+    }
+
+    private fun encodeRecoverySnapshot(snapshot: RecoverySnapshot): String = when (snapshot) {
+        is RecoverySnapshot.Known -> snapshot.raw?.let { raw ->
+            MARKER_RAW_PREFIX + Base64.getEncoder().encodeToString(raw.toByteArray(Charsets.UTF_8))
+        } ?: MARKER_MISSING
+        RecoverySnapshot.Unknown -> MARKER_UNKNOWN
+    }
+
+    private fun decodeRecoverySnapshot(value: String): RecoverySnapshot = when {
+        value == MARKER_MISSING -> RecoverySnapshot.Known(null)
+        value == MARKER_UNKNOWN -> RecoverySnapshot.Unknown
+        value.startsWith(MARKER_RAW_PREFIX) -> runCatching {
+            val decoded = Base64.getDecoder().decode(value.substring(MARKER_RAW_PREFIX.length))
+            RecoverySnapshot.Known(decoded.toString(Charsets.UTF_8)) as RecoverySnapshot
+        }.getOrElse { RecoverySnapshot.Unknown }
+        else -> RecoverySnapshot.Unknown
     }
 
     private fun pendingClearMarkerPresent(): Boolean {
@@ -150,5 +306,11 @@ internal class YouTubeSessionPersistence(
         }
         pendingClearMarkerLatched = true
         return false
+    }
+
+    private companion object {
+        const val MARKER_MISSING = "missing"
+        const val MARKER_UNKNOWN = "unknown"
+        const val MARKER_RAW_PREFIX = "raw:"
     }
 }

@@ -689,7 +689,7 @@ class XMusicApp : Application() {
     }
 
     val prefs: Prefs by lazy { SharedPrefs(this) }
-    val ytSecrets: DurableKeystoreSecretStore by lazy { DurableKeystoreSecretStore(this, "yt_cookie") }
+    val ytSecrets: DurableKeystoreSecretStore by lazy { youTubeCookieSecretStore(this) }
     private val ytPersistence: YouTubeSessionPersistence by lazy { YouTubeSessionPersistence(prefs, ytSecrets) }
     val jsSolver: WebViewJsSolver by lazy { WebViewJsSolver(this) }
     @Volatile var ytSessionEpoch: Long = 0L

@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.Intent
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
@@ -22,6 +23,7 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.put
 import win.milmanart.xmusic.Platform
 import win.milmanart.xmusic.connect.ConnectClient
+import win.milmanart.xmusic.connect.ConnectUi
 import win.milmanart.xmusic.connect.HostInfo
 import win.milmanart.xmusic.innertube.Prefs
 import win.milmanart.xmusic.offload.IceCand
@@ -55,9 +57,84 @@ internal object FocusHostCaps {
 /** Live host readiness facts published to the capability mapping (service foreground, RTC wiring, saturation). */
 internal data class HostReadiness(
     val serviceReady: Boolean = false,
-    val rtcReady: Boolean = false,
+    val rtcReady: Boolean = true,
     val busy: Boolean = false,
 )
+
+/** Local Focus operations the host controller needs; production wraps [LocalFocusEngine], tests use a fake. */
+internal interface FocusHostLocalBridge {
+    val npuAvailableFlow: StateFlow<Boolean?>
+    val runtime: StateFlow<FocusRuntime>
+    val moduleChoice: StateFlow<String?>
+    val focusHostMock: Boolean
+    val moduleEnabledForHost: Boolean
+    val hostModelReady: Boolean
+    val npuAvailable: Boolean
+    val hostDevice: String
+    fun probeNpu()
+    fun setHostEnabled(on: Boolean)
+    suspend fun separateForHost(window: ShortArray, out: ShortArray, ahead: () -> Long): Boolean
+}
+
+private class LocalFocusEngineBridge(private val engine: LocalFocusEngine) : FocusHostLocalBridge {
+    override val npuAvailableFlow: StateFlow<Boolean?> get() = engine.npuAvailableFlow
+    override val runtime: StateFlow<FocusRuntime> get() = engine.runtime
+    override val moduleChoice: StateFlow<String?> get() = engine.moduleChoice
+    override val focusHostMock: Boolean get() = engine.focusHostMock
+    override val moduleEnabledForHost: Boolean get() = engine.moduleEnabledForHost
+    override val hostModelReady: Boolean get() = engine.hostModelReady
+    override val npuAvailable: Boolean get() = engine.npuAvailable
+    override val hostDevice: String get() = engine.hostDevice
+    override fun probeNpu() = engine.probeNpu()
+    override fun setHostEnabled(on: Boolean) = engine.setHostEnabled(on)
+    override suspend fun separateForHost(window: ShortArray, out: ShortArray, ahead: () -> Long): Boolean =
+        engine.separateForHost(window, out, ahead)
+}
+
+/** One bound Connect client/endpoint; callbacks capture this binding and the session ticket it observed. */
+internal interface FocusHostEndpoint {
+    /** Stable identity compared against [connectProvider] replacements. */
+    val identity: Any
+    val ui: StateFlow<ConnectUi>
+    val ticket: Any?
+    fun isCurrent(ticket: Any?): Boolean
+    fun updateCaps(hostTakeover: Boolean)
+    suspend fun sendRtcScoped(ticket: Any, t: String, to: String, sid: String, extra: JsonObject)
+    fun installCallbacks(caps: () -> JsonObject, release: (HostInfo?) -> Unit, rtc: (JsonObject) -> Unit)
+    fun detachCallbacks(caps: () -> JsonObject, release: (HostInfo?) -> Unit, rtc: (JsonObject) -> Unit)
+}
+
+private class ConnectClientEndpoint(private val client: ConnectClient) : FocusHostEndpoint {
+    override val identity: Any get() = client
+    override val ui: StateFlow<ConnectUi> get() = client.ui
+    override val ticket: Any? get() = runCatching { client.syncSession.value }.getOrNull()
+    override fun isCurrent(ticket: Any?): Boolean =
+        ticket is ConnectClient.SyncSession && client.isCurrent(ticket)
+    override fun updateCaps(hostTakeover: Boolean) = client.updateCaps(hostTakeover)
+    override suspend fun sendRtcScoped(ticket: Any, t: String, to: String, sid: String, extra: JsonObject) {
+        val session = ticket as? ConnectClient.SyncSession
+            ?: throw IllegalStateException("RTC send requires the bound session ticket")
+        client.sendRtcScoped(session, t, to, sid, extra)
+    }
+    override fun installCallbacks(
+        caps: () -> JsonObject,
+        release: (HostInfo?) -> Unit,
+        rtc: (JsonObject) -> Unit,
+    ) {
+        client.capsProvider = caps
+        client.onHostRelease = release
+        client.onRtcHost = rtc
+    }
+    override fun detachCallbacks(
+        caps: () -> JsonObject,
+        release: (HostInfo?) -> Unit,
+        rtc: (JsonObject) -> Unit,
+    ) {
+        runCatching { if (client.onHostRelease === release) client.onHostRelease = null }
+        runCatching { if (client.onRtcHost === rtc) client.onRtcHost = null }
+        runCatching { if (client.capsProvider === caps) client.capsProvider = { buildJsonObject { } } }
+    }
+}
 
 /**
  * The phone as the account's one Focus host (spec B4): owns the host core, the answering sessions, the broker caps
@@ -66,15 +143,63 @@ internal data class HostReadiness(
  * Never logs SDP, ICE candidates or audio bytes.
  */
 @OptIn(ExperimentalCoroutinesApi::class)
-class FocusHostController(
-    private val context: Context,
+class FocusHostController private constructor(
     private val scope: CoroutineScope,
-    private val connectProvider: () -> ConnectClient?,
+    private val endpointProvider: () -> FocusHostEndpoint?,
+    private val clientProvider: (() -> ConnectClient?)?,
     private val playerProvider: () -> Player?,
     private val prefs: Prefs,
-    private val localFocus: LocalFocusEngine,
+    private val localFocus: FocusHostLocalBridge,
+    private val answererFactory: () -> RtcAnswerer?,
+    private val log: (String) -> Unit,
+    private val startServiceAction: () -> Unit,
+    private val stopServiceAction: () -> Unit,
 ) {
-    /** Every mutable controller field (above all the answerer map) lives on this one lane. */
+    constructor(
+        context: Context,
+        scope: CoroutineScope,
+        connectProvider: () -> ConnectClient?,
+        playerProvider: () -> Player?,
+        prefs: Prefs,
+        localFocus: LocalFocusEngine,
+    ) : this(
+        scope = scope,
+        endpointProvider = { connectProvider()?.let(::ConnectClientEndpoint) },
+        clientProvider = connectProvider,
+        playerProvider = playerProvider,
+        prefs = prefs,
+        localFocus = LocalFocusEngineBridge(localFocus),
+        answererFactory = { runCatching { createRtcAnswerer() }.getOrNull() },
+        log = { message -> xlog(message) },
+        startServiceAction = { FocusHostService.start(context) },
+        stopServiceAction = { runCatching { context.stopService(Intent(context, FocusHostService::class.java)) } },
+    )
+
+    internal constructor(
+        scope: CoroutineScope,
+        prefs: Prefs,
+        localFocus: FocusHostLocalBridge,
+        endpointProvider: () -> FocusHostEndpoint?,
+        answererFactory: () -> RtcAnswerer?,
+        playerProvider: () -> Player? = { null },
+        log: (String) -> Unit = {},
+        startServiceAction: () -> Unit = {},
+        stopServiceAction: () -> Unit = {},
+    ) : this(
+        scope = scope,
+        endpointProvider = endpointProvider,
+        clientProvider = null,
+        playerProvider = playerProvider,
+        prefs = prefs,
+        localFocus = localFocus,
+        answererFactory = answererFactory,
+        log = log,
+        startServiceAction = startServiceAction,
+        stopServiceAction = stopServiceAction,
+    )
+
+    /** Every mutable controller field (above all the answerer map) is guarded by [lock]. */
+    private val lock = Any()
     private val lane = CoroutineScope(scope.coroutineContext + Dispatchers.Default.limitedParallelism(1))
 
     private val core = FocusHostCore(
@@ -82,7 +207,7 @@ class FocusHostController(
         sourceFactory = XcoreHostSourceFactory,
         separator = LocalFocusSeparator(localFocus),
         clock = { Platform.monoMs() },
-        log = { xlog("focusHost: $it") },
+        log = { log("focusHost: $it") },
     )
 
     /** Drives the wake/Wi-Fi locks of [FocusHostService]. */
@@ -100,6 +225,20 @@ class FocusHostController(
     private val answerers = LinkedHashMap<String, Peer>()
     /** Remote candidates that arrive while their offer is still being answered (applied right after). */
     private val pendingIce = HashMap<String, MutableList<PendingIce>>()
+    private val pendingAnswerers = HashMap<String, RtcAnswerer>()
+    private val pendingFrom = HashMap<String, String>()
+    private val offerGens = HashMap<String, Long>()
+    private var controllerGen = 0L
+    private var started = false
+    private var capsJob: Job? = null
+    private var uiCollector: Job? = null
+    private var bound: BoundEndpoint? = null
+    private var bindingGen = 0L
+    private val capsHandler: () -> JsonObject = { capsJson() }
+
+    /** Deterministic test barriers for stale callback completion. */
+    internal var onRtcFinishedForTest: (() -> Unit)? = null
+    internal var onReleaseFinishedForTest: (() -> Unit)? = null
 
     private data class PendingIce(
         val from: String,
@@ -107,32 +246,6 @@ class FocusHostController(
         val mid: String?,
         val index: Int,
     )
-    private val pendingFrom = HashMap<String, String>()
-    private val offerGens = HashMap<String, Long>()
-    private var controllerGen = 0L
-    private var started = false
-    private var capsJob: Job? = null
-    private val bindLock = Any()
-    private var uiCollector: Job? = null
-    private val signalling = ConnectBindingSlot<ConnectClient>(
-        caps = { capsJson() },
-        onRelease = { host -> lane.launch { onHostRelease(host) } },
-        onRtc = { msg -> lane.launch { onRtcHost(msg) } },
-        attach = { client, caps, release, rtc ->
-            client.capsProvider = caps
-            client.onHostRelease = release
-            client.onRtcHost = rtc
-        },
-        detach = { client, caps, release, rtc ->
-            runCatching { if (client.onHostRelease === release) client.onHostRelease = null }
-            runCatching { if (client.onRtcHost === rtc) client.onRtcHost = null }
-            runCatching { if (client.capsProvider === caps) client.capsProvider = { buildJsonObject { } } }
-        },
-    )
-
-    @Volatile private var servicePending = false
-    @Volatile private var lastCapsSignature = ""
-    @Volatile private var lastPlaybackOk: Boolean? = null
 
     private class Peer(
         val sid: String,
@@ -142,23 +255,52 @@ class FocusHostController(
         val stateJob: Job,
     )
 
+    private class BoundEndpoint(
+        val endpoint: FocusHostEndpoint,
+        val gen: Long,
+        val rtcHandler: (JsonObject) -> Unit,
+        val releaseHandler: (HostInfo?) -> Unit,
+    )
+
+    @Volatile private var servicePending = false
+    @Volatile private var lastCapsSignature = ""
+    @Volatile private var lastPlaybackOk: Boolean? = null
+
     /**
      * Rebind caps and RTC signalling handlers whenever the Connect client is replaced (A -> B -> A). Safe to call
      * before [start] (installs the caps provider before the new client greets the broker) and after it.
      */
-    internal fun rebindConnect(client: ConnectClient? = connectProvider()) {
+    internal fun rebindConnect(client: ConnectClient? = clientProvider?.invoke()) {
         val c = client ?: return
-        val changed = signalling.bind(c)
+        rebindEndpoint(ConnectClientEndpoint(c))
+    }
+
+    internal fun rebindEndpoint(endpoint: FocusHostEndpoint?) {
+        val c = endpoint ?: return
+        var changed = false
         var previousCollector: Job? = null
-        if (!changed) {
-            synchronized(bindLock) {
-                previousCollector = null
+        synchronized(lock) {
+            val old = bound
+            if (old != null && old.endpoint.identity === c.identity) {
                 if (started && uiCollector == null) {
                     uiCollector = lane.launch { c.ui.collect { refreshUi() } }
                 }
-            }
-        } else {
-            synchronized(bindLock) {
+            } else {
+                changed = true
+                if (old != null) old.endpoint.detachCallbacks(capsHandler, old.releaseHandler, old.rtcHandler)
+                val gen = ++bindingGen
+                val rtcHandler: (JsonObject) -> Unit = { msg ->
+                    val ticket = runCatching { c.ticket }.getOrNull()
+                    lane.launch { onRtcHostForBinding(msg, c, ticket, gen) }
+                }
+                val releaseHandler: (HostInfo?) -> Unit = { host ->
+                    val ticket = runCatching { c.ticket }.getOrNull()
+                    lane.launch { onHostReleaseForBinding(host, c, ticket, gen) }
+                }
+                bound = BoundEndpoint(c, gen, rtcHandler, releaseHandler)
+                c.installCallbacks(capsHandler, releaseHandler, rtcHandler)
+                // Rebinding replaces the signalling owner: old offers, peers and ICE work must never survive it.
+                invalidateSignallingLocked()
                 previousCollector = uiCollector
                 uiCollector = null
                 lastCapsSignature = ""
@@ -179,12 +321,12 @@ class FocusHostController(
     /** Idempotent app start: install the caps, route signalling and (with the pref on) re-claim without a takeover. */
     fun start() {
         if (started) {
-            rebindConnect(connectProvider())
+            rebindEndpoint(endpointProvider())
             return
         }
         started = true
         localFocus.probeNpu()
-        rebindConnect(connectProvider())
+        rebindEndpoint(endpointProvider())
         lane.launch { localFocus.npuAvailableFlow.collect { refreshUi(); updateAvailabilityAndCaps() } }
         lane.launch {
             localFocus.runtime.collect {
@@ -201,7 +343,7 @@ class FocusHostController(
                     val prev = lastPlaybackOk
                     lastPlaybackOk = ok
                     if ((prev == null && !ok) || (prev != null && prev != ok)) {
-                        val connect = connectProvider() ?: return@collect
+                        val connect = endpointProvider() ?: return@collect
                         lastCapsSignature = capsJson().toString()
                         connect.updateCaps(hostTakeover = false)
                     }
@@ -227,40 +369,44 @@ class FocusHostController(
 
     private fun applyEnable(byUser: Boolean) {
         prefs.put(PREF, "1")
-        _enabled.value = true
+        synchronized(lock) { _enabled.value = true }
         if (byUser) updateReadiness { it.copy(rtcReady = true) }
         servicePending = false
         updateReadiness { it.copy(serviceReady = false, busy = core.load() >= BUSY_LOAD) }
         localFocus.setHostEnabled(true)
         updateAvailability()
         startService()
-        connectProvider()?.updateCaps(hostTakeover = byUser)
+        endpointProvider()?.updateCaps(hostTakeover = byUser)
         lastCapsSignature = capsJson().toString()
         refreshUi()
-        xlog("focusHost: enabled (${if (byUser) "takeover" else "start"})")
+        log("focusHost: enabled (${if (byUser) "takeover" else "start"})")
     }
 
     /** User off, notification button, or the broker moved the role elsewhere. */
     fun disable(byUser: Boolean) = lane.launch { applyDisable(byUser) }
 
-    private fun applyDisable(byUser: Boolean) {
-        val wasEnabled = _enabled.value
-        controllerGen++
+    private fun applyDisable(byUser: Boolean, guard: (() -> Boolean)? = null): Boolean {
+        var wasEnabled = false
+        synchronized(lock) {
+            if (guard != null && !guard()) return false
+            wasEnabled = _enabled.value
+            invalidateSignallingLocked()
+            _enabled.value = false
+        }
         prefs.put(PREF, null)
-        _enabled.value = false
         servicePending = false
         updateReadiness { it.copy(serviceReady = false) }
         localFocus.setHostEnabled(false)
         core.closeAll()
-        closeAnswerers()
         stopService()
         updateAvailability()
         if (wasEnabled || byUser) {
-            connectProvider()?.updateCaps(hostTakeover = false)
+            endpointProvider()?.updateCaps(hostTakeover = false)
             lastCapsSignature = capsJson().toString()
         }
         refreshUi()
-        xlog("focusHost: disabled")
+        log("focusHost: disabled")
+        return true
     }
 
     /** Whether hosting is switched on (the service stops itself after a sticky restart when it is not). */
@@ -316,7 +462,7 @@ class FocusHostController(
     private fun updateAvailabilityAndCaps() {
         updateAvailability()
         if (!_enabled.value) return
-        val connect = connectProvider() ?: return
+        val connect = endpointProvider() ?: return
         val signature = capsJson().toString()
         if (signature != lastCapsSignature) {
             lastCapsSignature = signature
@@ -329,14 +475,25 @@ class FocusHostController(
 
     // ---- role and caps -------------------------------------------------------------------------------------------
 
-    private fun onHostRelease(host: HostInfo?) {
-        if (!_enabled.value) return
-        applyDisable(byUser = false)
-        val name = host?.name?.takeIf { it.isNotBlank() } ?: tr("другое устройство", "another device")
-        playerProvider()?.showToast(
-            tr("Хост Фокуса теперь «$name», здесь он выключен", "The Focus host is now \"$name\"; it is off here"),
-        )
-        xlog("focusHost: role moved to another device")
+    private fun onHostReleaseForBinding(
+        host: HostInfo?,
+        endpoint: FocusHostEndpoint,
+        ticket: Any?,
+        bindingGen: Long,
+    ) {
+        try {
+            val applied = applyDisable(byUser = false, guard = {
+                _enabled.value && isBindingValidLocked(endpoint, ticket, bindingGen)
+            })
+            if (!applied) return
+            val name = host?.name?.takeIf { it.isNotBlank() } ?: tr("другое устройство", "another device")
+            playerProvider()?.showToast(
+                tr("Хост Фокуса теперь «$name», здесь он выключен", "The Focus host is now \"$name\"; it is off here"),
+            )
+            log("focusHost: role moved to another device")
+        } finally {
+            onReleaseFinishedForTest?.invoke()
+        }
     }
 
     private fun capsJson(): JsonObject {
@@ -359,7 +516,7 @@ class FocusHostController(
             return
         }
         updateAvailability()
-        val c = connectProvider() ?: return
+        val c = endpointProvider() ?: return
         val signature = capsJson().toString()
         if (signature != lastCapsSignature) {
             lastCapsSignature = signature
@@ -368,7 +525,7 @@ class FocusHostController(
     }
 
     private fun refreshUi() {
-        val c = connectProvider()?.ui?.value
+        val c = endpointProvider()?.ui?.value
         val self = c?.deviceId
         val other = c?.host
             ?.takeIf { it.deviceId.isNotBlank() && it.deviceId != self }
@@ -383,7 +540,79 @@ class FocusHostController(
 
     // ---- answering sessions ---------------------------------------------------------------------------------------
 
-    private suspend fun onRtcHost(msg: JsonObject) {
+    private fun isBindingValidLocked(
+        endpoint: FocusHostEndpoint,
+        ticket: Any?,
+        bindingGen: Long,
+    ): Boolean {
+        val current = bound ?: return false
+        if (current.endpoint.identity !== endpoint.identity || current.gen != bindingGen) return false
+        if (ticket == null || endpoint.ticket !== ticket) return false
+        return endpoint.isCurrent(ticket)
+    }
+
+    private fun isMessageOwnerLocked(
+        endpoint: FocusHostEndpoint,
+        ticket: Any?,
+        bindingGen: Long,
+    ): Boolean = _enabled.value && isBindingValidLocked(endpoint, ticket, bindingGen)
+
+    private fun isOfferCurrentLocked(
+        sid: String,
+        from: String,
+        myGen: Long,
+        endpoint: FocusHostEndpoint,
+        ticket: Any?,
+        bindingGen: Long,
+    ): Boolean {
+        if (!_enabled.value || offerGens[sid] != myGen || pendingFrom[sid] != from) return false
+        return isBindingValidLocked(endpoint, ticket, bindingGen)
+    }
+
+    private fun isAnswerAuthorizedLocked(
+        sid: String,
+        myGen: Long,
+        endpoint: FocusHostEndpoint,
+        ticket: Any?,
+        bindingGen: Long,
+    ): Boolean {
+        if (!_enabled.value || offerGens[sid] != myGen) return false
+        return isBindingValidLocked(endpoint, ticket, bindingGen)
+    }
+
+    private fun invalidateSignallingLocked() {
+        controllerGen += 1
+        pendingFrom.clear()
+        pendingIce.clear()
+        offerGens.clear()
+        val pending = pendingAnswerers.values.toList()
+        pendingAnswerers.clear()
+        for (answerer in pending) runCatching { answerer.close() }
+        for (sid in answerers.keys.toList()) detachLocked(sid)
+    }
+
+    private suspend fun onRtcHostForBinding(
+        msg: JsonObject,
+        endpoint: FocusHostEndpoint,
+        ticket: Any?,
+        bindingGen: Long,
+    ) {
+        try {
+            if (!_enabled.value) return
+            val valid = synchronized(lock) { isBindingValidLocked(endpoint, ticket, bindingGen) }
+            if (!valid) return
+            onRtcHostInternal(msg, endpoint, ticket, bindingGen)
+        } finally {
+            onRtcFinishedForTest?.invoke()
+        }
+    }
+
+    private suspend fun onRtcHostInternal(
+        msg: JsonObject,
+        endpoint: FocusHostEndpoint,
+        ticket: Any?,
+        bindingGen: Long,
+    ) {
         if (!_enabled.value) return
         val t = msg.str("t") ?: return
         val sid = msg.str("sid") ?: return
@@ -391,7 +620,7 @@ class FocusHostController(
             "rtc.offer" -> {
                 val from = msg.str("from") ?: return
                 val sdp = msg.str("sdp") ?: return
-                answerOffer(from, sid, sdp)
+                answerOffer(from, sid, sdp, endpoint, ticket, bindingGen)
             }
             "rtc.ice" -> {
                 val candidate = msg.str("candidate") ?: ""
@@ -400,135 +629,240 @@ class FocusHostController(
                 val mid = msg.str("sdp_mid")
                 val index = msg.str("sdp_mline_index")?.toIntOrNull() ?: 0
                 val sender = msg.str("from") ?: return
-                val peer = answerers[sid]
-                if (peer == null) {
-                    // The client trickles right after its offer; the answer may still be in the making.
-                    if (pendingFrom[sid] != sender) return
-                    val queue = pendingIce[sid] ?: return
-                    if (queue.size < MAX_PENDING_ICE) queue.add(PendingIce(sender, candidate, mid, index))
-                    return
+                synchronized(lock) {
+                    if (!isMessageOwnerLocked(endpoint, ticket, bindingGen)) return
+                    val peer = answerers[sid]
+                    if (peer == null) {
+                        // The client trickles right after its offer; the answer may still be in the making.
+                        if (pendingFrom[sid] != sender) return
+                        val queue = pendingIce[sid] ?: return
+                        if (queue.size < MAX_PENDING_ICE) queue.add(PendingIce(sender, candidate, mid, index))
+                        return
+                    }
+                    if (peer.from != sender) return
+                    peer.answerer.addRemoteIce(candidate, mid, index)
                 }
-                if (peer.from != sender) return
-                peer.answerer.addRemoteIce(candidate, mid, index)
             }
             "rtc.close" -> {
                 // Only the client that owns the session may close it.
                 val sender = msg.str("from") ?: return
-                if (pendingFrom[sid] == sender) {
-                    offerGens.remove(sid)
-                    pendingFrom.remove(sid)
-                    pendingIce.remove(sid)
+                synchronized(lock) {
+                    if (!isMessageOwnerLocked(endpoint, ticket, bindingGen)) return
+                    if (pendingFrom[sid] == sender) detachLocked(sid)
+                    if (answerers[sid]?.from == sender) detachLocked(sid)
                 }
-                if (answerers[sid]?.from == sender) detach(sid)
             }
             "error" -> {
                 // Errors come from the broker itself; a peer cannot send t=error (and must not close others' peers).
-                if (msg.str("from") == null && answerers.containsKey(sid)) detach(sid)
+                if (msg.str("from") == null) {
+                    synchronized(lock) {
+                        if (isMessageOwnerLocked(endpoint, ticket, bindingGen) && answerers.containsKey(sid)) {
+                            detachLocked(sid)
+                        }
+                    }
+                }
             }
         }
     }
 
-    private suspend fun answerOffer(from: String, sid: String, sdp: String) {
+    private suspend fun answerOffer(
+        from: String,
+        sid: String,
+        sdp: String,
+        endpoint: FocusHostEndpoint,
+        ticket: Any?,
+        bindingGen: Long,
+    ) {
+        val sessionTicket = ticket ?: return
         // The same sid is a retry: replace it. At most MAX_PEERS sessions (active + pending); the oldest makes room.
-        val existingPending = pendingFrom[sid]
-        if (existingPending != null && existingPending != from) {
-            xlog("focusHost: ignoring offer for pending sid ${sid.take(12)} from different peer")
-            return
+        var myGen = 0L
+        synchronized(lock) {
+            if (!_enabled.value) return
+            if (!isBindingValidLocked(endpoint, sessionTicket, bindingGen)) return
+            val existingPending = pendingFrom[sid]
+            if (existingPending != null && existingPending != from) {
+                log("focusHost: ignoring offer for pending sid ${sid.take(12)} from different peer")
+                return
+            }
+            detachLocked(sid)
+            while (answerers.size + pendingFrom.size >= MAX_PEERS) {
+                val oldest = answerers.keys.firstOrNull() ?: pendingFrom.keys.firstOrNull() ?: break
+                detachLocked(oldest)
+            }
+            if (answerers.size + pendingFrom.size >= MAX_PEERS) {
+                log("focusHost: peer limit reached")
+                return
+            }
+            myGen = ++controllerGen
+            offerGens[sid] = myGen
+            pendingFrom[sid] = from
+            pendingIce[sid] = mutableListOf()
         }
-        detach(sid)
-        while (answerers.size + pendingFrom.size >= MAX_PEERS) {
-            val oldest = answerers.keys.firstOrNull() ?: break
-            detach(oldest)
-        }
-        if (answerers.size + pendingFrom.size >= MAX_PEERS) {
-            xlog("focusHost: peer limit reached")
-            return
-        }
-        val myGen = ++controllerGen
-        offerGens[sid] = myGen
-        pendingFrom[sid] = from
-        pendingIce[sid] = mutableListOf()
         val answerer = try {
-            createRtcAnswerer()
+            answererFactory()
         } catch (e: CancellationException) {
-            pendingFrom.remove(sid)
-            pendingIce.remove(sid)
-            offerGens.remove(sid)
+            clearOffer(sid, from, myGen, null)
             throw e
         } catch (t: Throwable) {
-            pendingFrom.remove(sid)
-            pendingIce.remove(sid)
-            offerGens.remove(sid)
+            clearOffer(sid, from, myGen, null)
             updateReadiness { it.copy(rtcReady = false) }
             lane.launch { updateAvailabilityAndCaps() }
-            xlog("focusHost: answerer unavailable (${t::class.simpleName})")
+            log("focusHost: answerer unavailable (${t::class.simpleName})")
+            return
+        }
+        if (answerer == null) {
+            clearOffer(sid, from, myGen, null)
+            updateReadiness { it.copy(rtcReady = false) }
+            lane.launch { updateAvailabilityAndCaps() }
+            log("focusHost: answerer unavailable")
+            return
+        }
+        val admitted = synchronized(lock) {
+            if (isOfferCurrentLocked(sid, from, myGen, endpoint, sessionTicket, bindingGen)) {
+                pendingAnswerers[sid] = answerer
+                true
+            } else {
+                false
+            }
+        }
+        if (!admitted) {
+            clearOffer(sid, from, myGen, answerer)
+            answerer.close()
             return
         }
         val answer = try {
             answerer.accept(sdp)
         } catch (e: CancellationException) {
-            pendingFrom.remove(sid)
-            pendingIce.remove(sid)
-            offerGens.remove(sid)
+            clearOffer(sid, from, myGen, answerer)
             answerer.close()
             throw e
         } catch (t: Throwable) {
-            pendingFrom.remove(sid)
-            pendingIce.remove(sid)
-            offerGens.remove(sid)
+            clearOffer(sid, from, myGen, answerer)
             answerer.close()
-            xlog("focusHost: offer failed (${t::class.simpleName})")
+            log("focusHost: offer failed (${t::class.simpleName})")
             return
         }
-        pendingFrom.remove(sid)
-        if (offerGens[sid] != myGen || !_enabled.value) {
-            pendingIce.remove(sid)
+        var authorized = false
+        var early: List<PendingIce> = emptyList()
+        synchronized(lock) {
+            if (pendingAnswerers[sid] === answerer) pendingAnswerers.remove(sid)
+            authorized = isOfferCurrentLocked(sid, from, myGen, endpoint, sessionTicket, bindingGen)
+            if (authorized) {
+                pendingFrom.remove(sid)
+                early = pendingIce.remove(sid) ?: emptyList()
+            } else if (offerGens[sid] == myGen && pendingFrom[sid] == from) {
+                pendingFrom.remove(sid)
+                pendingIce.remove(sid)
+                offerGens.remove(sid)
+            }
+        }
+        if (!authorized) {
             answerer.close()
             return
         }
-        // The remote description is set now: candidates that came early from the same peer can be applied.
-        pendingIce.remove(sid)?.forEach { p ->
-            if (p.from == from) answerer.addRemoteIce(p.candidate, p.mid, p.index)
+        for (p in early) if (p.from == from) answerer.addRemoteIce(p.candidate, p.mid, p.index)
+        // Obtain and check the current Connect provider after the suspended accept against the captured binding.
+        val providerEndpoint = runCatching { endpointProvider() }.getOrNull()
+        val sendAllowed = synchronized(lock) {
+            isAnswerAuthorizedLocked(sid, myGen, endpoint, sessionTicket, bindingGen) &&
+                providerEndpoint?.identity === endpoint.identity
         }
-        val connect = connectProvider()
-        if (connect == null || !_enabled.value || offerGens[sid] != myGen) {
-            offerGens.remove(sid)
+        if (!sendAllowed || providerEndpoint == null) {
+            clearOffer(sid, from, myGen, answerer)
             answerer.close()
             return
         }
         val answered = runCatching {
-            connect.sendRtc("rtc.answer", from, sid, buildJsonObject { put("sdp", answer) })
+            providerEndpoint.sendRtcScoped(
+                sessionTicket,
+                "rtc.answer",
+                from,
+                sid,
+                buildJsonObject { put("sdp", answer) },
+            )
         }.isSuccess
-        if (!answered || offerGens[sid] != myGen || !_enabled.value) {
-            // The broker socket is gone or superseded: there is no one to answer, so no peer is kept.
-            offerGens.remove(sid)
+        if (!answered) {
+            clearOffer(sid, from, myGen, answerer)
             answerer.close()
             return
         }
-        // Local candidates: `typ host` only, then the empty end-of-candidates; never logged.
-        val iceJob = lane.launch {
-            try {
-                answerer.localIce.collect { candidate -> sendIce(connect, from, sid, candidate) }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (t: Throwable) {
-                xlog("focusHost: ICE signalling failed (${t::class.simpleName})")
+        val currentProvider = runCatching { endpointProvider() }.getOrNull()
+        val registered = synchronized(lock) {
+            val stillAllowed = isAnswerAuthorizedLocked(sid, myGen, endpoint, sessionTicket, bindingGen) &&
+                currentProvider?.identity === endpoint.identity
+            if (!stillAllowed) {
+                false
+            } else {
+                // Local candidates: `typ host` only, then the empty end-of-candidates; never logged.
+                val iceJob = lane.launch(start = CoroutineStart.LAZY) {
+                    try {
+                        answerer.localIce.collect { candidate ->
+                            sendIce(endpoint, sessionTicket, bindingGen, answerer, from, sid, candidate)
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (t: Throwable) {
+                        log("focusHost: ICE signalling failed (${t::class.simpleName})")
+                    }
+                }
+                val stateJob = lane.launch(start = CoroutineStart.LAZY) {
+                    answerer.state.collect { state ->
+                        if (state == LinkState.FAILED || state == LinkState.CLOSED) {
+                            synchronized(lock) {
+                                if (answerers[sid]?.answerer === answerer) detachLocked(sid)
+                            }
+                        }
+                    }
+                }
+                core.attach(from, sid, AnswererHostLink(answerer))
+                answerers[sid] = Peer(sid, from, answerer, iceJob, stateJob)
+                offerGens.remove(sid)
+                iceJob.start()
+                stateJob.start()
+                true
             }
         }
-        val stateJob = lane.launch {
-            answerer.state.collect { state ->
-                if (state == LinkState.FAILED || state == LinkState.CLOSED) detach(sid)
-            }
+        if (!registered) {
+            clearOffer(sid, from, myGen, answerer)
+            answerer.close()
+            return
         }
-        core.attach(from, sid, AnswererHostLink(answerer))
-        answerers[sid] = Peer(sid, from, answerer, iceJob, stateJob)
-        xlog("focusHost: answered ${sid.take(12)}")
+        log("focusHost: answered ${sid.take(12)}")
     }
 
-    private suspend fun sendIce(connect: ConnectClient, to: String, sid: String, candidate: IceCand?) {
+    private fun clearOffer(sid: String, from: String, myGen: Long, answerer: RtcAnswerer?) {
+        synchronized(lock) {
+            if (answerer != null && pendingAnswerers[sid] === answerer) pendingAnswerers.remove(sid)
+            if (offerGens[sid] == myGen) {
+                offerGens.remove(sid)
+                if (pendingFrom[sid] == from) {
+                    pendingFrom.remove(sid)
+                    pendingIce.remove(sid)
+                }
+            }
+        }
+    }
+
+    private suspend fun sendIce(
+        endpoint: FocusHostEndpoint,
+        ticket: Any,
+        bindingGen: Long,
+        answerer: RtcAnswerer,
+        to: String,
+        sid: String,
+        candidate: IceCand?,
+    ) {
         if (candidate != null && candidate.candidate.isNotBlank() && !IceFilter.isHostCandidate(candidate.candidate)) return
+        val currentProvider = runCatching { endpointProvider() }.getOrNull()
+        val allowed = synchronized(lock) {
+            _enabled.value && answerers[sid]?.answerer === answerer &&
+                currentProvider?.identity === endpoint.identity &&
+                isBindingValidLocked(endpoint, ticket, bindingGen)
+        }
+        if (!allowed) return
         runCatching {
-            connect.sendRtc(
+            endpoint.sendRtcScoped(
+                ticket,
                 "rtc.ice",
                 to,
                 sid,
@@ -541,10 +875,11 @@ class FocusHostController(
         }
     }
 
-    private fun detach(sid: String) {
+    private fun detachLocked(sid: String) {
         offerGens.remove(sid)
         pendingFrom.remove(sid)
         pendingIce.remove(sid)
+        pendingAnswerers.remove(sid)?.let { runCatching { it.close() } }
         val peer = answerers.remove(sid) ?: return
         peer.iceJob.cancel()
         peer.stateJob.cancel()
@@ -552,26 +887,18 @@ class FocusHostController(
         runCatching { peer.answerer.close() }
     }
 
-    private fun closeAnswerers() {
-        controllerGen++
-        pendingFrom.clear()
-        pendingIce.clear()
-        offerGens.clear()
-        for (sid in answerers.keys.toList()) detach(sid)
-    }
-
     // ---- the foreground service -----------------------------------------------------------------------------------
 
     private fun startService() {
         updateReadiness { it.copy(serviceReady = false) }
         try {
-            FocusHostService.start(context)
+            startServiceAction()
             servicePending = false
         } catch (t: Exception) {
             // Android 12+ may refuse a background start (ForegroundServiceStartNotAllowedException); onResume retries.
             servicePending = true
             updateReadiness { it.copy(serviceReady = false) }
-            xlog("focusHost: foreground start deferred (${t::class.simpleName})")
+            log("focusHost: foreground start deferred (${t::class.simpleName})")
         }
     }
 
@@ -585,7 +912,7 @@ class FocusHostController(
     private fun stopService() {
         servicePending = false
         updateReadiness { it.copy(serviceReady = false) }
-        runCatching { context.stopService(Intent(context, FocusHostService::class.java)) }
+        stopServiceAction()
     }
 
     private fun JsonObject.str(name: String): String? =
@@ -601,8 +928,8 @@ class FocusHostController(
     }
 }
 
-/** The one NPU, shared with local playback through [LocalFocusEngine]. */
-private class LocalFocusSeparator(private val engine: LocalFocusEngine) : HostSeparator {
+/** The one NPU, shared with local playback through [FocusHostLocalBridge]. */
+private class LocalFocusSeparator(private val engine: FocusHostLocalBridge) : HostSeparator {
     override val model: String = "inst_hq_4"
     override val device: String get() = engine.hostDevice
 
