@@ -150,12 +150,35 @@ std::atomic<bool> g_test_hk_gate_release{true};
 std::atomic<bool> g_test_handoff_gate_armed{false};
 std::atomic<bool> g_test_handoff_gate_entered{false};
 std::atomic<bool> g_test_handoff_gate_release{true};
+std::atomic<int> g_test_fail_handoff_node_alloc{0};
+std::atomic<int> g_test_handoff_node_alloc_failures{0};
+bool test_take_handoff_alloc_failure() {
+    int n = g_test_fail_handoff_node_alloc.load(std::memory_order_acquire);
+    while (n > 0) {
+        if (g_test_fail_handoff_node_alloc.compare_exchange_weak(n, n - 1, std::memory_order_acq_rel,
+                                                                 std::memory_order_acquire)) {
+            g_test_handoff_node_alloc_failures.fetch_add(1, std::memory_order_acq_rel);
+            return true;
+        }
+    }
+    return false;
+}
 #endif
 }  // namespace
 
 #ifdef XCORE_ENABLE_TEST_NO_DEVICE
 void engine_test_fail_thread_create(int ordinal) {
     g_test_fail_worker_thread.store(ordinal, std::memory_order_release);
+}
+void engine_test_fail_handoff_node_alloc(int count) {
+    if (count < 0) count = 0;
+    g_test_fail_handoff_node_alloc.store(count, std::memory_order_release);
+}
+void engine_test_reset_handoff_node_alloc_failures() {
+    g_test_handoff_node_alloc_failures.store(0, std::memory_order_release);
+}
+int engine_test_handoff_node_alloc_failures() {
+    return g_test_handoff_node_alloc_failures.load(std::memory_order_acquire);
 }
 #endif
 
@@ -385,8 +408,9 @@ Engine::~Engine() {
         sh_->retirer.set_callback_idle(true);
         sh_->callback_idle.store(true, std::memory_order_release);
         // Retirer lambdas route any retired Track reference to the cleanup queue (never dropping the final
-        // reference on a decoder worker); drain that queue through the cleanup worker before joining it.
-        sh_->retirer.collect(&sh_->gen);
+        // reference on a decoder worker); allocation-free final drain must run all pending callbacks even
+        // if an allocating collector failed, so no grace node/track can be stranded before cleanup stops.
+        sh_->retirer.drain_all();
     }
     {
         std::lock_guard<std::mutex> lk(cleanup_mu_);
@@ -394,7 +418,9 @@ Engine::~Engine() {
     }
     cleanup_cv_.notify_all();
     if (cleanup_thread_.joinable()) cleanup_thread_.join();
-    // Destroy tracks (which join their cancellable preparation workers) outside the control mutex.
+    // Destroy parked handoff fallbacks and tracks (which join their cancellable preparation workers) on
+    // the control thread, outside the control mutex.
+    for (auto& parked : handoff_parked_) parked.reset();
     drop_held.clear();
     if (ctx_inited_) {
         ma_context_uninit(&ctx_);
@@ -798,10 +824,12 @@ bool Engine::apply(const Command& c, bool callback_context) {
     auto step = [this](float ms) { return ms <= 0.f ? 1.f : 1.f / (ms * static_cast<float>(sample_rate_) / 1000.f); };
     const int64_t xf_frames = static_cast<int64_t>(kSeekFadeMs) * sample_rate_ / 1000;
     const int64_t start_ahead = kStartAheadMs * sample_rate_ / 1000;
-    // An audible position is faded out over 15 ms (never cut) when the playhead jumps elsewhere.
+    // An audible position is faded out over 15 ms (never cut) when the playhead jumps elsewhere. A
+    // promoted slot that has not rendered audio yet has no audible position at cursor zero: suppress its
+    // outgoing tail for every tail decision (seek/clear/replacement), independent of command sequence.
     auto tail_out = [&](Track* from) {
         const bool audible = cb_.state == XC_PLAYING && cb_.fade > 0.f && !cb_.waiting;
-        if (audible && from) {
+        if (audible && from && !cb_.promoted_unplayed) {
             cb_.xf_track = from;
             cb_.xf_from = cb_.cursor;
             cb_.xf_len = xf_frames;
@@ -913,16 +941,7 @@ bool Engine::apply(const Command& c, bool callback_context) {
             if (sr == TrackOpResult::Skipped) return true;  // a newer control request owns the token
             eq_reset_req_.fetch_add(1, std::memory_order_release);
             const int64_t end = cb_.cur->end_samples.load(std::memory_order_acquire);
-            bool audible;
-            if (cb_.promoted_unplayed) {
-                // The promoted slot has not rendered audio yet (even if this command superseded its inherited
-                // seek). Do not crossfade from the unplayed head at cursor zero; preserve current gain/state.
-                cb_.xf_left = 0;
-                cb_.xf_track = nullptr;
-                audible = cb_.state == XC_PLAYING && cb_.fade > 0.f && !cb_.waiting;
-            } else {
-                audible = tail_out(cb_.cur);
-            }
+            const bool audible = tail_out(cb_.cur);
             cb_.cursor = target;
             if (cb_.state == XC_ENDED) cb_.state = XC_PAUSED;
             cb_.primed = false;
@@ -2207,16 +2226,26 @@ void Engine::handoff_decoder_tracks(std::vector<std::shared_ptr<Track>>& tracks)
     if (tracks.empty()) return;
     // Any local reference to a track already retired from held_ is handed to the cleanup worker so a
     // decoder worker can never drop the final reference and join its prep thread here. Allocate the
-    // cleanup node outside mu_ (yielding on failure so OOM cannot stall control mutations), recheck
-    // membership, then move t itself into the node before enqueueing. Once enqueued this worker retains
-    // no final reference while cleanup may destroy the track.
+    // cleanup node outside mu_ with a bounded retry budget; if allocation persistently fails, park the
+    // reference in preallocated Engine storage so worker joins/shutdown never spin indefinitely and the
+    // control thread destroys it later. Once enqueued this worker retains no final reference while
+    // cleanup may destroy the track.
+    constexpr int kMaxHandoffAllocAttempts = 64;
     std::unique_lock<std::mutex> lk(mu_);
     for (auto& t : tracks) {
         if (!t) continue;
-        for (;;) {
-            if (std::find(held_.begin(), held_.end(), t) != held_.end()) break;
+        bool handled = false;
+        for (int attempt = 0; attempt < kMaxHandoffAllocAttempts; ++attempt) {
+            if (std::find(held_.begin(), held_.end(), t) != held_.end()) {
+                handled = true;
+                break;
+            }
             lk.unlock();
-            CleanupNode* node = new (std::nothrow) CleanupNode();
+            CleanupNode* node = nullptr;
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+            if (!test_take_handoff_alloc_failure())
+#endif
+                node = new (std::nothrow) CleanupNode();
             if (!node) {
                 std::this_thread::yield();
                 lk.lock();
@@ -2225,10 +2254,12 @@ void Engine::handoff_decoder_tracks(std::vector<std::shared_ptr<Track>>& tracks)
             lk.lock();
             if (!t) {
                 delete node;
+                handled = true;
                 break;
             }
             if (std::find(held_.begin(), held_.end(), t) != held_.end()) {
                 delete node;
+                handled = true;
                 break;
             }
             node->track = std::move(t);
@@ -2245,10 +2276,21 @@ void Engine::handoff_decoder_tracks(std::vector<std::shared_ptr<Track>>& tracks)
             }
 #endif
             lk.lock();
+            handled = true;
             break;
         }
+        if (!handled && t) {
+            // Preallocated fallback storage; lk is held and no allocation can fail here.
+            for (auto& parked : handoff_parked_) {
+                if (!parked) {
+                    parked = std::move(t);
+                    handled = true;
+                    break;
+                }
+            }
+        }
     }
-    tracks.clear();  // remaining refs are still owned by held_
+    tracks.clear();  // remaining refs are either owned by held_ or parked in preallocated fallback slots
 }
 
 void Engine::decoder_main() { decoder_main_worker(false); }

@@ -192,6 +192,10 @@ uint64_t engine_abi_signature();
 // Inject a one-shot failure before creating the Nth Engine worker thread (1-based), to exercise constructor
 // rollback of already-started joinable workers.
 void engine_test_fail_thread_create(int ordinal);
+// Inject bounded-handoff cleanup-node allocation failures and observe how many were consumed.
+void engine_test_fail_handoff_node_alloc(int count);
+void engine_test_reset_handoff_node_alloc_failures();
+int engine_test_handoff_node_alloc_failures();
 #endif
 
 class Engine {
@@ -487,6 +491,10 @@ private:
     CleanupNode* cleanup_tail_ = nullptr;
     bool cleanup_busy_ = false;
     bool cleanup_stop_ = false;
+    // Preallocated emergency storage for decoder snapshot references when cleanup-node allocation fails.
+    // Protected by mu_; cleared on the control thread during Engine destruction.
+    static constexpr size_t kHandoffParkedSlots = 16;
+    std::shared_ptr<Track> handoff_parked_[kHandoffParkedSlots];
     std::mutex dec_mu_;
     std::condition_variable dec_cv_;
     std::atomic<uint64_t> dec_wake_seq_{0};
