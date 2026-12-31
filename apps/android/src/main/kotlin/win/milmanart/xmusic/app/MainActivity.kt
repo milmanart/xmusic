@@ -98,15 +98,16 @@ class MainActivity : ComponentActivity() {
     }
     private val pendingBackupPassword = PendingBackupPassword()
     private val exportBackupLauncher = registerForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
-        val pw = pendingBackupPassword.consume(uriPresent = uri != null)
-        if (pw == null) return@registerForActivityResult
+        val targetUri = uri
+        val pw = pendingBackupPassword.consume(uriPresent = targetUri != null)
+        if (pw == null || targetUri == null) return@registerForActivityResult
         val app = application as XMusicApp
         lifecycleScope.launch(Dispatchers.IO) {
             runCatching {
                 app.flushTelemetry()
                 val snap = app.personalizationStore.exportSnapshot(Platform.nowMs())
                 val enc = AnalyticsBackupCrypto.encrypt(snap, pw)
-                contentResolver.openOutputStream(uri)?.use { it.write(enc) } ?: error("cannot open output stream")
+                contentResolver.openOutputStream(targetUri)?.use { it.write(enc) } ?: error("cannot open output stream")
                 Telemetry.log("backup_export", source = "SETTINGS", label = "ok", payload = buildJsonObject {
                     put("bytes", enc.size)
                     put("events", snap.events.size)
@@ -124,13 +125,14 @@ class MainActivity : ComponentActivity() {
         }
     }
     private val importBackupLauncher = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        val pw = pendingBackupPassword.consume(uriPresent = uri != null)
-        if (pw == null) return@registerForActivityResult
+        val targetUri = uri
+        val pw = pendingBackupPassword.consume(uriPresent = targetUri != null)
+        if (pw == null || targetUri == null) return@registerForActivityResult
         val app = application as XMusicApp
         lifecycleScope.launch(Dispatchers.IO) {
             runCatching {
                 app.flushTelemetry()
-                val bytes = contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: error("cannot open input stream")
+                val bytes = contentResolver.openInputStream(targetUri)?.use { it.readBytes() } ?: error("cannot open input stream")
                 val snap = AnalyticsBackupCrypto.decrypt(bytes, pw)
                 val res = app.personalizationStore.importSnapshot(snap)
                 app.homeSession.resetModelsToShadow()
