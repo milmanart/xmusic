@@ -110,4 +110,30 @@ class YouTubeSessionPersistenceTest {
         assertEquals(newCookie, restarted.restore())
         assertFalse(restarted.recoveryRequired)
     }
+
+    @Test
+    fun invalidSaveKeepsRecoveryRequiredWhilePendingMarkerRemains() {
+        val prefs = FakePrefs()
+        val secure = FakeSecurePrefs()
+        val key = aesKey()
+        val persistence = YouTubeSessionPersistence(prefs, stores(secure, key))
+
+        // Simulate a failed logout that leaves the durable clear marker in place.
+        prefs.failDurableRemove = true
+        assertFalse(persistence.clear())
+        assertTrue(persistence.recoveryRequired)
+        assertEquals("1", prefs.get(PREF_YOUTUBE_CLEAR_PENDING))
+
+        assertFalse(persistence.save(""), "empty cookie must not save")
+        assertTrue(persistence.recoveryRequired, "failed save must not clear recovery state while marker remains")
+        assertFalse(persistence.save("foo=bar"), "non-session cookie must not save")
+        assertTrue(persistence.recoveryRequired)
+        assertEquals("1", prefs.get(PREF_YOUTUBE_CLEAR_PENDING))
+
+        // Once marker cleanup can succeed, a valid save clears recoveryRequired again.
+        prefs.failDurableRemove = false
+        assertTrue(persistence.save("SAPISID=fresh; __Secure-3PAPISID=fresh-psid"))
+        assertFalse(persistence.recoveryRequired)
+        assertNull(prefs.get(PREF_YOUTUBE_CLEAR_PENDING))
+    }
 }

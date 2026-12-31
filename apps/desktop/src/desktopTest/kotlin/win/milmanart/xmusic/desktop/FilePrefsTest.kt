@@ -428,7 +428,7 @@ class FilePrefsTest {
 
     @Test
     fun windowsJunctionPrefsPathIsRejected() {
-        FilesystemTestFixtures.skipUnlessWindows("fileprefs-junction")
+        FilesystemTestFixtures.skipUnlessWindows("fileprefs-junction", kind = "windows-junction")
         val dir = tempDir()
         val target = dir.resolve("real")
         val link = dir.resolve("junc")

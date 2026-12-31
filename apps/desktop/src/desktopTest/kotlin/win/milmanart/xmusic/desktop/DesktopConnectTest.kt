@@ -84,6 +84,7 @@ class DesktopConnectTest {
         val putEntered = CountDownLatch(1)
         val releasePut = CountDownLatch(1)
         val putCalls = AtomicInteger()
+        val clearCalls = AtomicInteger()
         @Synchronized override fun get(): String? = value
         @Synchronized override fun put(json: String) {
             putCalls.incrementAndGet()
@@ -94,7 +95,10 @@ class DesktopConnectTest {
             }
             value = json
         }
-        @Synchronized override fun clear() { value = null }
+        @Synchronized override fun clear() {
+            clearCalls.incrementAndGet()
+            value = null
+        }
         override fun close() = Unit
     }
 
@@ -465,11 +469,14 @@ class DesktopConnectTest {
                 withTimeout(15_000) { signOut.await() }
 
                 assertTrue(secrets.putCalls.get() >= 1, "successful auth response reached the commit path")
+                assertTrue(secrets.clearCalls.get() >= 1, "cancelled commit must roll the secret back")
                 assertNull(secrets.get(), "sign-out racing a successful auth must leave no persisted credential")
+                assertEquals("1", prefs.get("connect.manual.unlink"))
                 assertFalse(client.ui.value.linked)
                 assertFalse(client.ui.value.signOutPending)
                 assertFalse(client.ui.value.connected)
                 assertFalse(client.ui.value.ready)
+                assertNull(client.ui.value.error)
                 assertNull(prefs.get("connect.signout.pending"))
             } finally {
                 secrets.releasePut.countDown()
@@ -536,11 +543,14 @@ class DesktopConnectTest {
                 withTimeout(15_000) { signOut.await() }
 
                 assertTrue(secrets.putCalls.get() >= 1, "successful Google auth response reached the commit path")
+                assertTrue(secrets.clearCalls.get() >= 1, "cancelled Google commit must roll the secret back")
                 assertNull(secrets.get(), "sign-out must clear Google credentials committed by the race")
+                assertEquals("1", prefs.get("connect.manual.unlink"))
                 assertFalse(client.ui.value.linked)
                 assertFalse(client.ui.value.signOutPending)
                 assertFalse(client.ui.value.connected)
                 assertFalse(client.ui.value.ready)
+                assertNull(client.ui.value.error)
                 assertNull(prefs.get("connect.signout.pending"))
             } finally {
                 secrets.releasePut.countDown()
@@ -550,6 +560,212 @@ class DesktopConnectTest {
             try {
                 assertFalse(fresh.ui.value.linked, "fresh client must not restore cancelled Google login")
                 assertNull(secrets.get())
+            } finally {
+                fresh.close()
+            }
+        }
+    }
+
+    @Test
+    fun pairSignOutBeforeBrokerReplySkipsCredentialPutAndFreshClientIsUnlinked() = runBlocking<Unit> {
+        DesktopTestBroker().use { broker ->
+            val secrets = BlockingSecretStore()
+            val prefs = MemoryPrefs()
+            val client = clientFor(broker, secrets, prefs)
+            val gate = broker.gateNextAuthReply("auth.pair")
+            try {
+                val pair = async(Dispatchers.Default) { client.pair("123456") }
+                assertTrue(gate.awaitEntered(15_000), "broker must hold auth.pair reply before storeCreds")
+                assertTrue(broker.receivedMessages("auth.pair").isNotEmpty())
+                withTimeout(15_000) { client.signOut() }
+                assertEquals("1", prefs.get("connect.manual.unlink"), "signOut marks manual unlink before reply")
+                gate.release()
+                val pairResult = withTimeout(15_000) { pair.await() }
+                assertTrue(pairResult.isFailure, "pairing cancelled before broker reply must fail")
+                assertTrue(awaitTrue(10_000) { broker.liveConnections() == 0 }, "gated auth socket must tear down")
+                delay(200)
+
+                assertEquals(0, secrets.putCalls.get(), "signOut before broker reply must skip secrets.put")
+                assertNull(secrets.get(), "no credential may be persisted")
+                assertEquals("1", prefs.get("connect.manual.unlink"))
+                assertNull(client.ui.value.error, "signOut error state must not be polluted by the late reply")
+                assertFalse(client.ui.value.linked)
+                assertFalse(client.ui.value.connected)
+                assertFalse(client.ui.value.ready)
+                assertFalse(client.ui.value.signOutPending)
+                assertNull(prefs.get("connect.signout.pending"))
+            } finally {
+                gate.release()
+                client.close()
+            }
+            val fresh = clientFor(broker, secrets, prefs)
+            try {
+                assertFalse(fresh.ui.value.linked, "fresh client must not restore a pre-reply cancelled pairing")
+                assertFalse(fresh.ui.value.ready)
+                assertNull(secrets.get())
+            } finally {
+                fresh.close()
+            }
+        }
+    }
+
+    @Test
+    fun googleSignOutBeforeBrokerReplySkipsCredentialPutAndFreshClientIsUnlinked() = runBlocking<Unit> {
+        DesktopTestBroker().use { broker ->
+            val secrets = BlockingSecretStore()
+            val prefs = MemoryPrefs()
+            val client = clientFor(broker, secrets, prefs)
+            val gate = broker.gateNextAuthReply("auth.google")
+            try {
+                val auth = async(Dispatchers.Default) {
+                    client.signInGoogle(syntheticGoogleIdToken("google-sub-late-reply"), "challenge-late")
+                }
+                assertTrue(gate.awaitEntered(15_000), "broker must hold auth.google reply before storeCreds")
+                assertTrue(broker.receivedMessages("auth.google").isNotEmpty())
+                withTimeout(15_000) { client.signOut() }
+                assertEquals("1", prefs.get("connect.manual.unlink"), "signOut marks manual unlink before reply")
+                gate.release()
+                val authResult = withTimeout(15_000) { auth.await() }
+                assertTrue(authResult.isFailure, "Google auth cancelled before broker reply must fail")
+                assertTrue(awaitTrue(10_000) { broker.liveConnections() == 0 }, "gated auth socket must tear down")
+                delay(200)
+
+                assertEquals(0, secrets.putCalls.get(), "signOut before broker reply must skip secrets.put")
+                assertNull(secrets.get(), "no Google credential may be persisted")
+                assertEquals("1", prefs.get("connect.manual.unlink"), "manual unlink must stay set")
+                assertNull(client.ui.value.error, "signOut error state must not be polluted by the late reply")
+                assertFalse(client.ui.value.linked)
+                assertFalse(client.ui.value.connected)
+                assertFalse(client.ui.value.ready)
+                assertFalse(client.ui.value.signOutPending)
+                assertNull(prefs.get("connect.signout.pending"))
+            } finally {
+                gate.release()
+                client.close()
+            }
+            val fresh = clientFor(broker, secrets, prefs)
+            try {
+                assertFalse(fresh.ui.value.linked, "fresh client must not restore pre-reply cancelled Google auth")
+                assertFalse(fresh.ui.value.ready)
+                assertNull(secrets.get())
+            } finally {
+                fresh.close()
+            }
+        }
+    }
+
+    @Test
+    fun pairCancellationDuringCredentialPutRollsBackAndFreshClientIsUnlinked() = runBlocking<Unit> {
+        DesktopTestBroker().use { broker ->
+            val secrets = BlockingSecretStore()
+            val prefs = MemoryPrefs(mapOf("connect.manual.unlink" to "1"))
+            val client = clientFor(broker, secrets, prefs)
+            try {
+                secrets.blockNextPut = true
+                val pair = async(Dispatchers.Default) { client.pair("123456") }
+                assertTrue(secrets.putEntered.await(15, TimeUnit.SECONDS), "pairing must reach credential put")
+                assertTrue(broker.receivedMessages("auth.pair").isNotEmpty())
+                pair.cancelAndJoin()
+                secrets.releasePut.countDown()
+                assertTrue(
+                    awaitTrue(10_000) { secrets.clearCalls.get() >= 1 },
+                    "cancelled auth must roll back persisted credentials after put returns",
+                )
+
+                assertEquals(1, secrets.putCalls.get())
+                assertNull(secrets.get(), "rolled-back credential must not remain on disk")
+                assertEquals("1", prefs.get("connect.manual.unlink"), "cancelled pairing must not touch manual unlink")
+                assertTrue(
+                    awaitTrue(5_000) { !client.ui.value.linked && !client.ui.value.connected && !client.ui.value.ready },
+                    "cancelled auth session must tear down after rollback",
+                )
+                assertNull(client.ui.value.error)
+                assertFalse(client.ui.value.signOutPending)
+            } finally {
+                secrets.releasePut.countDown()
+                client.close()
+            }
+            val fresh = clientFor(broker, secrets, prefs)
+            try {
+                assertFalse(fresh.ui.value.linked, "fresh client must not restore a rolled-back pairing")
+                assertNull(secrets.get())
+            } finally {
+                fresh.close()
+            }
+        }
+    }
+
+    @Test
+    fun googleCancellationDuringCredentialPutRollsBackAndFreshClientIsUnlinked() = runBlocking<Unit> {
+        DesktopTestBroker().use { broker ->
+            val secrets = BlockingSecretStore()
+            val prefs = MemoryPrefs(mapOf("connect.manual.unlink" to "1"))
+            val client = clientFor(broker, secrets, prefs)
+            try {
+                secrets.blockNextPut = true
+                val auth = async(Dispatchers.Default) {
+                    client.signInGoogle(syntheticGoogleIdToken("google-sub-cancelled-put"), "challenge-put")
+                }
+                assertTrue(secrets.putEntered.await(15, TimeUnit.SECONDS), "Google auth must reach credential put")
+                assertTrue(broker.receivedMessages("auth.google").isNotEmpty())
+                auth.cancelAndJoin()
+                secrets.releasePut.countDown()
+                assertTrue(
+                    awaitTrue(10_000) { secrets.clearCalls.get() >= 1 },
+                    "cancelled Google auth must roll back persisted credentials after put returns",
+                )
+
+                assertEquals(1, secrets.putCalls.get())
+                assertNull(secrets.get(), "rolled-back Google credential must not remain on disk")
+                assertEquals("1", prefs.get("connect.manual.unlink"), "cancelled Google auth must not clear manual unlink")
+                assertTrue(
+                    awaitTrue(5_000) { !client.ui.value.linked && !client.ui.value.connected && !client.ui.value.ready },
+                    "cancelled Google auth session must tear down after rollback",
+                )
+                assertNull(client.ui.value.error)
+                assertFalse(client.ui.value.signOutPending)
+            } finally {
+                secrets.releasePut.countDown()
+                client.close()
+            }
+            val fresh = clientFor(broker, secrets, prefs)
+            try {
+                assertFalse(fresh.ui.value.linked, "fresh client must not restore rolled-back Google auth")
+                assertNull(secrets.get())
+            } finally {
+                fresh.close()
+            }
+        }
+    }
+
+    @Test
+    fun pairSwitchingAccountsClearsCarriedGoogleSubject() = runBlocking<Unit> {
+        DesktopTestBroker().use { broker ->
+            val secrets = InMemorySecretStore()
+            val prefs = MemoryPrefs(mapOf("connect.manual.unlink" to "1"))
+            val client = clientFor(broker, secrets, prefs)
+            try {
+                val googleResult = client.signInGoogle(syntheticGoogleIdToken("google-sub-account-a"), "challenge-a")
+                assertTrue(googleResult.isSuccess, "Google auth failed: ${googleResult.exceptionOrNull()}")
+                assertTrue(awaitTrue { client.ui.value.linked && client.ui.value.ready })
+                assertTrue("\"google_sub\":\"google-sub-account-a\"" in assertNotNull(secrets.get()))
+
+                broker.nextIdentity("a2", "me2")
+                val pairResult = client.pair("123456")
+                assertTrue(pairResult.isSuccess, "pair failed: ${pairResult.exceptionOrNull()}")
+                assertEquals("a2", client.ui.value.accountId)
+                val persisted = assertNotNull(secrets.get())
+                assertTrue("\"account_id\":\"a2\"" in persisted)
+                assertFalse("google_sub" in persisted, "cross-account pair must clear carried google_sub: $persisted")
+            } finally {
+                client.close()
+            }
+            val fresh = clientFor(broker, secrets, prefs)
+            try {
+                assertTrue(fresh.ui.value.linked)
+                val persisted = assertNotNull(secrets.get())
+                assertTrue("\"account_id\":\"a2\"" in persisted)
+                assertFalse("google_sub" in persisted)
             } finally {
                 fresh.close()
             }

@@ -88,7 +88,7 @@ class DpapiSecretStoreTest {
 
     @Test
     fun dpapiRoundTripPersistsCiphertextAndSurvivesNewStoreInstance() {
-        FilesystemTestFixtures.skipUnlessWindows("dpapi-roundtrip")
+        FilesystemTestFixtures.skipUnlessWindows("dpapi-roundtrip", kind = "windows-dpapi")
         val dir = tempDir()
         try {
             val store = DesktopSecretStores.connectToken(dir, endpointA, DesktopOs.WINDOWS)
@@ -141,7 +141,7 @@ class DpapiSecretStoreTest {
 
     @Test
     fun dpapiRejectsWrongEntropyTamperingTruncationAndGarbage() {
-        FilesystemTestFixtures.skipUnlessWindows("dpapi-tamper")
+        FilesystemTestFixtures.skipUnlessWindows("dpapi-tamper", kind = "windows-dpapi")
         val dir = tempDir()
         try {
             val store = DpapiSecretStore(
@@ -391,7 +391,7 @@ class DpapiSecretStoreTest {
 
     @Test
     fun windowsJunctionSecretPathIsRejected() {
-        FilesystemTestFixtures.skipUnlessWindows("dpapi-junction")
+        FilesystemTestFixtures.skipUnlessWindows("dpapi-junction", kind = "windows-junction")
         val dir = tempDir()
         val target = dir.resolve("real")
         val link = dir.resolve("junc")

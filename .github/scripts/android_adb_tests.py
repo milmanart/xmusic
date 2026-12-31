@@ -409,6 +409,80 @@ class AdbTester:
         if missing:
             raise RuntimeError(f"Page {name} missing expected markers {missing}; visible text: {all_text[:1500]!r}")
 
+    def _wait_cookie_probe_lines(self, markers: list[str], timeout_s: int = 30) -> dict[str, str]:
+        deadline = time.time() + timeout_s
+        found: dict[str, str] = {}
+        last = ""
+        while time.time() < deadline:
+            last = self.run("logcat", "-d", "-v", "brief", timeout=30, check=False)
+            for line in last.splitlines():
+                if "cookie_probe:" not in line:
+                    continue
+                for marker in markers:
+                    if marker in line and marker not in found:
+                        found[marker] = line
+            if len(found) == len(markers):
+                return found
+            time.sleep(0.5)
+        raise RuntimeError(
+            f"Cookie probe markers not found {markers}; last logcat tail: {last[-2500:]!r}"
+        )
+
+    @staticmethod
+    def _require_probe_tokens(line: str, tokens: list[str]) -> None:
+        missing = [token for token in tokens if token not in line]
+        if missing:
+            raise RuntimeError(f"Cookie probe line missing {missing}: {line}")
+
+    def verify_webview_cookie_cleanup(self) -> None:
+        self.log("Verifying real WebView CookieManager cleanup and process restart")
+        self.shell("am", "force-stop", PACKAGE, check=False)
+        self.run("logcat", "-c", check=False)
+        self.shell(
+            "am", "start", "-n", ACTIVITY, "--es", "cookie_cleanup_probe", "seed",
+            timeout=90, check=False,
+        )
+        seed_lines = self._wait_cookie_probe_lines(
+            ["cookie_probe: seed ", "cookie_probe: cleanup "], timeout_s=30
+        )
+        seed_logcat = self.run("logcat", "-d", "-v", "threadtime", timeout=60, check=False)
+        (self.out_dir / "webview-cookie-probe-seed.txt").write_text(seed_logcat, encoding="utf-8")
+        self.assert_process_alive()
+        self._require_probe_tokens(seed_lines["cookie_probe: seed "], ["seeded=true"])
+        self._require_probe_tokens(
+            seed_lines["cookie_probe: cleanup "],
+            [
+                "requested=true", "completed=true", "flushed=true",
+                "removedAny=true", "ok=true", "remaining=false",
+            ],
+        )
+
+        # Force-stop and restart the process: the probe cookie must stay removed from the persistent jar.
+        self.shell("am", "force-stop", PACKAGE, check=False)
+        time.sleep(1.0)
+        self.run("logcat", "-c", check=False)
+        self.shell(
+            "am", "start", "-n", ACTIVITY, "--es", "cookie_cleanup_probe", "verify",
+            timeout=90, check=False,
+        )
+        verify_lines = self._wait_cookie_probe_lines(
+            ["cookie_probe: verify ", "cookie_probe: verify_cleanup "], timeout_s=30
+        )
+        verify_logcat = self.run("logcat", "-d", "-v", "threadtime", timeout=60, check=False)
+        (self.out_dir / "webview-cookie-probe-verify.txt").write_text(verify_logcat, encoding="utf-8")
+        self.assert_process_alive()
+        self._require_probe_tokens(verify_lines["cookie_probe: verify "], ["present=false"])
+        self._require_probe_tokens(
+            verify_lines["cookie_probe: verify_cleanup "],
+            [
+                "requested=true", "completed=true", "flushed=true",
+                "removedAny=false", "ok=true", "remaining=false",
+            ],
+        )
+        self.shell("am", "force-stop", PACKAGE, check=False)
+        self.log("WebView cookie cleanup verified across process restart "
+                 "(empty-jar callback false treated as completed/ok)")
+
     def check_logcat(self) -> None:
         logcat = self.run("logcat", "-d", "-v", "threadtime", timeout=90)
         (self.out_dir / "logcat.txt").write_text(logcat, encoding="utf-8")
@@ -441,6 +515,7 @@ class AdbTester:
         self.write_summary()
         self.wait_for_boot()
         self.install()
+        self.verify_webview_cookie_cleanup()
         self.launch()
         self.check_focus("launch")
         self.screenshot("01-launch")

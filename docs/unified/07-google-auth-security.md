@@ -29,8 +29,11 @@ Defense in depth applied to the implicit fallback:
   too-far-future values in addition to `exp`/`nbf` checks. Android local claim validation follows the same contract.
 - Connect authentication captures a sign-out generation when the auth request is created and carries it through the
   broker reply, credential commit, welcome handling, and completion. `auth.google` subject persistence, manual-unlink
-  clearing, and the device token are written in one serialized, epoch-checked credential commit; a sign-out racing a
-  successful broker reply leaves no persisted credential and a fresh client stays unlinked.
+  clearing, and the device token are written in one serialized, epoch-checked credential commit. Cancellation or a
+  sign-out racing the blocking secret write is re-checked after `secrets.put` and rolls the blob back via
+  clear/tombstone without committing in-memory credentials or clearing manual-unlink state; sign-out/cancelled
+  terminal errors do not re-pollute `ui.error`, and a non-Google pair that switches accounts clears any carried
+  `google_sub`. A sign-out before the broker reply leaves no persisted credential and a fresh client stays unlinked.
 - Successful login after a failed clear requires checked durable removal of the prior pending-clear marker. If marker
   removal fails, the new secret is rolled back/tombstoned and states report an explicit recovery/fail-closed condition
   instead of claiming a login that would be deleted on restart.
@@ -54,15 +57,23 @@ Defense in depth applied to the implicit fallback:
   `connect/src/androidMain/.../KeystoreSecretStore.kt` remains byte-identical because it is a sync-manifest `copy`
   file; it is no longer used by production wiring.
 - **WebView cookie cleanup**: `XMusicApp.cleanupWebViewCookies()` / `WebViewCleanup` centralize
-  `CookieManager.removeAllCookies(callback)` and call `flush()` only after the asynchronous callback completes;
-  cleanup failure (`requested/completed/flushed`) is tracked independently from Keystore/marker deletion.
-  `YouTubeLoginActivity.onDestroy` and `saveYouTubeCookie(null)` use this path. Deterministic JVM unit seams cover
-  late callbacks, failed removals/flushes, and separation from Keystore deletion. **Native-platform verification:**
-  real `CookieManager` completion/restart behavior still needs an Android instrumentation/ADB test on an emulator or
-  device; this repository has no instrumentation runner/Gradle dependency for it and such a test was not executed
-  locally (documented residual risk).
+  `CookieManager.removeAllCookies(callback)` and call `flush()` only after the asynchronous callback completes.
+  `AndroidCookieCleanupTarget` obtains `CookieManager.getInstance()` lazily through a provider inside the guarded
+  cleanup call, so a missing/updating WebView package records `requested=false, completed=false, flushed=false`
+  without crashing sign-out/`onDestroy` and without calling `flush()`. Callback invocation itself means
+  `completed=true`; `removedAny` separately records `true` (cookies existed and were removed) vs `false` (the jar was
+  already empty, which is still a successful cleanup). Cleanup failure (`requested/completed/flushed`) is tracked
+  independently from Keystore/marker deletion. `YouTubeLoginActivity.onDestroy` and `saveYouTubeCookie(null)` use this
+  path. Deterministic JVM unit seams cover provider/removal throws, empty-jar callback `false`, late callbacks,
+  failed flushes, and separation from Keystore deletion. **Native-platform verification:** the API-36 emulator job in
+  `.github/workflows/android-test.yml` runs an ADB-only debug probe in `.github/scripts/android_adb_tests.py`
+  (`--es cookie_cleanup_probe seed|verify`) that seeds a real WebView cookie, exercises cleanup, force-stops and
+  restarts the process, and asserts the cookie stays removed and an empty-jar cleanup reports
+  `completed=true/ok=true`. The probe requires the Android emulator workflow and was not executed in this local
+  environment (no Android SDK/emulator; still a CI residual risk until the workflow run passes).
 - **Pending-marker recovery**: `YouTubeSessionPersistence` makes failed marker removal on re-login fail closed, rolls
-  back the new blob, exposes `ytRecoveryRequired`, and retries cleanup on a fresh instance. In the desktop tests,
+  back the new blob, exposes `ytRecoveryRequired`, keeps it set on failed/invalid saves while the pending marker
+  remains, and retries cleanup on a fresh instance. In the desktop tests,
   Windows junction fixtures fail if creation fails, unsupported symbolic-link fixtures are explicit JUnit skips, and
   executed fixture counts are printed into the test report (`FILESYSTEM_FIXTURE_COUNTS`).
 
@@ -87,8 +98,8 @@ Fixes applied:
 Residual risks: Connect broker-side ID-token verification and `yt.sync.*` authorization remain outside this
 repository; Android ID-token signature verification remains broker-authoritative; legacy `KeystoreSecretStore.kt`
 stays in the tree unused (manifest copy constraint); native-platform WebView cookie cleanup completion/restart is
-covered by deterministic seams and must still be verified by an Android instrumentation/ADB run on real
-AndroidWebView; Windows DPAPI/junction safety requires the Windows CI job (junction fixture creation is now required
+covered by deterministic seams and the ADB emulator probe wired into the Android CI workflow, but that workflow run
+was not executed locally; Windows DPAPI/junction safety requires the Windows CI job (junction fixture creation is now required
 to succeed and fixture counts are reported); the live account card intentionally displays the signed-in user's own
 name/email in memory/UI (not logged or persisted); opening the system browser necessarily passes the short-lived OAuth
 auth URL (state/nonce/code_challenge, never `id_token`/tokens) to the browser launcher process; explicit

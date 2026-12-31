@@ -119,11 +119,60 @@ class XMusicApp : Application() {
      * Cleanup failure is tracked in [WebViewCleanup.lastCookieCleanupReport] independently from Keystore deletion.
      */
     internal fun cleanupWebViewCookies(onComplete: ((CookieCleanupReport) -> Unit)? = null) {
-        WebViewCleanup.clearAllCookies(AndroidCookieCleanupTarget(CookieManager.getInstance())) { report ->
+        WebViewCleanup.clearAllCookies(AndroidCookieCleanupTarget { CookieManager.getInstance() }) { report ->
             if (!report.ok) {
                 xlog("yt: WebView cookie cleanup incomplete (requested=${report.requested} completed=${report.completed} flushed=${report.flushed})")
             }
             onComplete?.invoke(report)
+        }
+    }
+
+    /**
+     * Debug builds only (`--es cookie_cleanup_probe seed|verify`), exercised by `.github/scripts/android_adb_tests.py`
+     * on the API-36 emulator: seeds a probe cookie via the real WebView CookieManager, runs the production cleanup
+     * path, then verifies after force-stop/process restart that the cookie stays removed.
+     */
+    fun debugWebViewCookieCleanupProbe(mode: String) {
+        val url = "https://music.youtube.com"
+        val probeCookie = "xmusic_probe_cookie=1"
+        fun hasProbeCookie(): Boolean? = runCatching {
+            CookieManager.getInstance().getCookie(url)?.contains(probeCookie) == true
+        }.getOrNull()
+        val handler = android.os.Handler(android.os.Looper.getMainLooper())
+        when (mode) {
+            "seed" -> {
+                val seededWrite = runCatching {
+                    val cm = CookieManager.getInstance()
+                    cm.setCookie(url, "$probeCookie; Path=/")
+                    cm.flush()
+                    true
+                }.getOrDefault(false)
+                handler.postDelayed({
+                    val seeded = seededWrite && hasProbeCookie() == true
+                    xlog("cookie_probe: seed seeded=$seeded")
+                    cleanupWebViewCookies { report ->
+                        val remaining = hasProbeCookie()
+                        xlog(
+                            "cookie_probe: cleanup requested=${report.requested} completed=${report.completed} " +
+                                "flushed=${report.flushed} removedAny=${report.removedAny} ok=${report.ok} remaining=$remaining",
+                        )
+                    }
+                }, 300)
+            }
+            "verify" -> {
+                handler.postDelayed({
+                    val present = hasProbeCookie()
+                    xlog("cookie_probe: verify present=$present")
+                    cleanupWebViewCookies { report ->
+                        val remaining = hasProbeCookie()
+                        xlog(
+                            "cookie_probe: verify_cleanup requested=${report.requested} completed=${report.completed} " +
+                                "flushed=${report.flushed} removedAny=${report.removedAny} ok=${report.ok} remaining=$remaining",
+                        )
+                    }
+                }, 300)
+            }
+            else -> xlog("cookie_probe: ignored mode")
         }
     }
 

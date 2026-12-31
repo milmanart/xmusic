@@ -14,12 +14,15 @@ class WebViewCleanupTest {
         var removeCalls = 0
         var flushCalls = 0
         var accept = true
+        var throwOnRemove = false
         var flushOk = true
+        var flushThrows = false
         var pending: ((Boolean?) -> Unit)? = null
 
         override fun removeAllCookies(onComplete: (Boolean?) -> Unit): Boolean {
             removeCalls++
             order.add("remove")
+            if (throwOnRemove) throw IllegalStateException("removeAllCookies threw")
             if (!accept) return false
             pending = onComplete
             return true
@@ -28,6 +31,7 @@ class WebViewCleanupTest {
         override fun flush(): Boolean {
             flushCalls++
             order.add("flush")
+            if (flushThrows) throw IllegalStateException("flush threw")
             return flushOk
         }
     }
@@ -47,6 +51,8 @@ class WebViewCleanupTest {
         callback(true)
         val result = assertNotNull(report)
         assertTrue(result.ok)
+        assertTrue(result.requested && result.completed && result.flushed)
+        assertEquals(true, result.removedAny)
         assertEquals(1, target.flushCalls)
         assertEquals(listOf("remove", "flush"), target.order)
         assertEquals(result, WebViewCleanup.lastCookieCleanupReport)
@@ -57,18 +63,59 @@ class WebViewCleanupTest {
     }
 
     @Test
-    fun failedRemovalAndFailedFlushAreReportedIndependently() {
+    fun emptyCookieJarCallbackFalseCompletesSuccessfullyAndStillFlushes() {
         WebViewCleanup.resetForTest()
         val target = FakeCookieTarget()
         var report: CookieCleanupReport? = null
         WebViewCleanup.clearAllCookies(target) { report = it }
         assertNotNull(target.pending).invoke(false)
-        val failedRemoval = assertNotNull(report)
-        assertTrue(failedRemoval.requested)
-        assertFalse(failedRemoval.completed)
-        assertTrue(failedRemoval.flushed)
-        assertFalse(failedRemoval.ok)
-        assertEquals(failedRemoval, WebViewCleanup.lastCookieCleanupReport)
+        val emptyJar = assertNotNull(report)
+        assertTrue(emptyJar.requested, "removal request was accepted")
+        assertTrue(emptyJar.completed, "callback invocation means removal completed")
+        assertEquals(false, emptyJar.removedAny, "false only means no cookies were present")
+        assertTrue(emptyJar.flushed)
+        assertTrue(emptyJar.ok, "an already-empty cookie jar is a successful cleanup")
+        assertEquals(1, target.flushCalls)
+    }
+
+    @Test
+    fun cookieManagerProviderThrowIsReportedWithoutCrashOrFlush() {
+        WebViewCleanup.resetForTest()
+        val providerTarget = AndroidCookieCleanupTarget { error("WebView package unavailable") }
+        var report: CookieCleanupReport? = null
+        WebViewCleanup.clearAllCookies(providerTarget) { report = it }
+        val unavailable = assertNotNull(report)
+        assertFalse(unavailable.requested)
+        assertFalse(unavailable.completed)
+        assertFalse(unavailable.flushed)
+        assertFalse(unavailable.ok)
+        assertNull(unavailable.removedAny)
+        assertEquals(unavailable, WebViewCleanup.lastCookieCleanupReport)
+    }
+
+    @Test
+    fun failedRemovalAndFailedFlushAreReportedIndependently() {
+        WebViewCleanup.resetForTest()
+        val throwing = FakeCookieTarget().apply { throwOnRemove = true }
+        var throwingReport: CookieCleanupReport? = null
+        WebViewCleanup.clearAllCookies(throwing) { throwingReport = it }
+        val removalThrew = assertNotNull(throwingReport)
+        assertFalse(removalThrew.requested)
+        assertFalse(removalThrew.completed)
+        assertFalse(removalThrew.flushed)
+        assertFalse(removalThrew.ok)
+        assertEquals(0, throwing.flushCalls, "a failed removal request must not flush")
+
+        WebViewCleanup.resetForTest()
+        val rejected = FakeCookieTarget().apply { accept = false }
+        var rejectedReport: CookieCleanupReport? = null
+        WebViewCleanup.clearAllCookies(rejected) { rejectedReport = it }
+        val notRequested = assertNotNull(rejectedReport)
+        assertFalse(notRequested.requested)
+        assertFalse(notRequested.completed)
+        assertFalse(notRequested.flushed)
+        assertFalse(notRequested.ok)
+        assertEquals(0, rejected.flushCalls)
 
         WebViewCleanup.resetForTest()
         val flushFail = FakeCookieTarget().apply { flushOk = false }
@@ -79,15 +126,18 @@ class WebViewCleanupTest {
         assertTrue(failedFlush.requested && failedFlush.completed)
         assertFalse(failedFlush.flushed)
         assertFalse(failedFlush.ok)
+        assertEquals(1, flushFail.flushCalls)
 
         WebViewCleanup.resetForTest()
-        val rejected = FakeCookieTarget().apply { accept = false }
-        var rejectedReport: CookieCleanupReport? = null
-        WebViewCleanup.clearAllCookies(rejected) { rejectedReport = it }
-        val notRequested = assertNotNull(rejectedReport)
-        assertFalse(notRequested.requested)
-        assertFalse(notRequested.ok)
-        assertFalse(notRequested.completed)
+        val flushThrow = FakeCookieTarget().apply { flushThrows = true }
+        var throwReport: CookieCleanupReport? = null
+        WebViewCleanup.clearAllCookies(flushThrow) { throwReport = it }
+        assertNotNull(flushThrow.pending).invoke(false)
+        val failedThrow = assertNotNull(throwReport)
+        assertTrue(failedThrow.requested && failedThrow.completed)
+        assertFalse(failedThrow.flushed)
+        assertFalse(failedThrow.ok)
+        assertEquals(false, failedThrow.removedAny)
     }
 
     @Test
@@ -109,10 +159,10 @@ class WebViewCleanupTest {
         val persistence = YouTubeSessionPersistence(prefs, secrets)
         assertTrue(persistence.clear(), "Keystore deletion succeeds independently")
 
-        val target = FakeCookieTarget()
+        val target = FakeCookieTarget().apply { flushOk = false }
         var report: CookieCleanupReport? = null
         WebViewCleanup.clearAllCookies(target) { report = it }
-        assertNotNull(target.pending).invoke(false)
+        assertNotNull(target.pending).invoke(true)
         assertFalse(assertNotNull(report).ok, "WebView cleanup failure is recorded separately")
         assertNull(secrets.get(), "Keystore deletion result remains successful and separate")
     }
