@@ -719,6 +719,31 @@ def run_probe_parser_self_tests() -> None:
         ["present=false"],
         "duplicate key",
     )
+    # camelCase cleanup fields must parse and match exact values in both success and failure records.
+    must_pass(
+        "cookie_probe: cleanup removedAny=true webStorageCleared=true",
+        ["removedAny=true", "webStorageCleared=true"],
+    )
+    must_pass(
+        "cookie_probe: verify_cleanup removedAny=false webStorageCleared=true",
+        ["removedAny=false", "webStorageCleared=true"],
+    )
+    must_fail(
+        "cookie_probe: cleanup removedAny=false webStorageCleared=true",
+        ["removedAny=true", "webStorageCleared=true"],
+        "camelCase removedAny mismatch",
+    )
+    must_fail(
+        "cookie_probe: cleanup removedAny=true webStorageCleared=false",
+        ["removedAny=true", "webStorageCleared=true"],
+        "camelCase webStorageCleared mismatch",
+    )
+    # Snake-case lookalikes must not satisfy camelCase cleanup fields.
+    must_fail(
+        "cookie_probe: cleanup removed_any=true web_storage_cleared=true",
+        ["removedAny=true", "webStorageCleared=true"],
+        "camelCase field name mismatch",
+    )
 
 
 def resolve_adb() -> str:

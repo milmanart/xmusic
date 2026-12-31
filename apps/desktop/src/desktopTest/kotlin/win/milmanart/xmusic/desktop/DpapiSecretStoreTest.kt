@@ -17,6 +17,9 @@ import kotlin.test.assertNotEquals
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import win.milmanart.xmusic.connect.SecretReadResult
+import win.milmanart.xmusic.connect.SecretStore
+import win.milmanart.xmusic.connect.StrictSecretStore
+import win.milmanart.xmusic.connect.readStrict
 
 class DpapiSecretStoreTest {
     private fun tempDir(): Path = Files.createTempDirectory("xmusic-dpapi-store-test-")
@@ -264,6 +267,22 @@ class DpapiSecretStoreTest {
         } finally {
             deleteRecursively(dir)
         }
+    }
+
+    @Test
+    fun readStrictExtensionDispatchesStrictImplementationThroughSecretStoreReference() {
+        val store: SecretStore = object : StrictSecretStore {
+            override fun get(): String? = null
+            override fun put(json: String) = Unit
+            override fun clear() = Unit
+            override fun readStrict(): SecretReadResult =
+                SecretReadResult.Unreadable(IllegalStateException("simulated strict read failure"))
+        }
+        assertNull(store.get(), "compatibility get must stay null-compatible")
+        assertIs<SecretReadResult.Unreadable>(
+            store.readStrict(),
+            "SecretStore.readStrict() must dispatch to StrictSecretStore instead of mapping get()==null to Missing",
+        )
     }
 
     // ---- file store mechanics with a fake protector (OS independent) ----

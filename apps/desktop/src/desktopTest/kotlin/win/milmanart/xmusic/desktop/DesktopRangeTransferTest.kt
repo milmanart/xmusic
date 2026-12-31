@@ -4,11 +4,8 @@ import com.sun.net.httpserver.HttpExchange
 import com.sun.net.httpserver.HttpServer
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.okhttp.OkHttp
-import okhttp3.Call
+import io.ktor.client.request.get
 import okhttp3.OkHttpClient
-import okhttp3.Response
-import java.io.IOException
-import java.util.WeakHashMap
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -21,6 +18,7 @@ import win.milmanart.xmusic.innertube.InnerTube
 import win.milmanart.xmusic.innertube.JsChallengeSolver
 import win.milmanart.xmusic.innertube.Quality
 import win.milmanart.xmusic.innertube.Song
+import win.milmanart.xmusic.noRedirectHttpClient
 import win.milmanart.xmusic.player.DownloadRepresentationLost
 import win.milmanart.xmusic.player.FolderStatus
 import win.milmanart.xmusic.player.downloadTrackAudioDetailed
@@ -46,17 +44,17 @@ import kotlin.test.fail
  * Exercises the desktop -> player range transfer layer entirely against a loopback-only HTTP server. Every
  * outgoing request is rewritten to 127.0.0.1 by an OkHttp interceptor, so the test can never reach the network.
  */
-class DesktopRangeTransferTest {
-    private class SingleExchangeNetworkInterceptor : okhttp3.Interceptor {
-        private val seen: MutableMap<Call, Boolean> = java.util.Collections.synchronizedMap(WeakHashMap())
-        override fun intercept(chain: okhttp3.Interceptor.Chain): Response {
-            val call = chain.call()
-            val first = synchronized(seen) { seen.put(call, true) == null }
-            if (!first) throw IOException("consent-bound transport blocked an automatic follow-up request")
-            return chain.proceed(chain.request())
-        }
-    }
+/**
+ * The production single-exchange interceptor is internal to :base and the production factory has no loopback
+ * rewrite seam yet, so rewritten loopback clients reuse the actual production interceptor class instead of a
+ * test-local copy. Tests below also exercise the public production factory directly on loopback URLs.
+ */
+private fun productionSingleExchangeInterceptor(): okhttp3.Interceptor {
+    val type = Class.forName("win.milmanart.xmusic.SingleExchangeNetworkInterceptor")
+    return type.getDeclaredConstructor().newInstance() as okhttp3.Interceptor
+}
 
+class DesktopRangeTransferTest {
     private class FakeSolver : JsChallengeSolver {
         override suspend fun solve(
             playerKey: String,
@@ -136,7 +134,7 @@ class DesktopRangeTransferTest {
                 .followRedirects(false)
                 .followSslRedirects(false)
                 .retryOnConnectionFailure(false)
-                .addNetworkInterceptor(SingleExchangeNetworkInterceptor())
+                .addNetworkInterceptor(productionSingleExchangeInterceptor())
                 .build()
             httpNoFollow = HttpClient(OkHttp) {
                 engine { preconfigured = okNoFollow }
@@ -877,6 +875,91 @@ class DesktopRangeTransferTest {
                 runCatching { Files.walk(profile).use { s -> s.sorted(Comparator.reverseOrder()).forEach { runCatching { Files.deleteIfExists(it) } } } }
                 runCatching { Files.walk(root).use { s -> s.sorted(Comparator.reverseOrder()).forEach { runCatching { Files.deleteIfExists(it) } } } }
             }
+        }
+    }
+
+    @Test
+    fun productionNoRedirectClientBlocksAutomaticFollowUpOnGated503() = runBlocking<Unit> {
+        val gateEntered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val released = AtomicBoolean(false)
+        val physicalRequests = AtomicInteger()
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/") { exchange ->
+            try {
+                physicalRequests.incrementAndGet()
+                exchange.requestBody.use { it.readBytes() }
+                gateEntered.countDown()
+                if (release.await(10, TimeUnit.SECONDS)) released.set(true)
+                exchange.responseHeaders.add("Retry-After", "0")
+                exchange.sendResponseHeaders(503, -1)
+                exchange.close()
+            } catch (_: Throwable) {
+                runCatching { exchange.close() }
+            }
+        }
+        server.executor = Executors.newCachedThreadPool { r ->
+            Thread(r, "w3f-production-503-loopback").apply { isDaemon = true }
+        }
+        server.start()
+        val caller = noRedirectHttpClient()
+        val outcome = CompletableDeferred<Result<Int>>()
+        val job = launch(Dispatchers.IO) {
+            outcome.complete(
+                runCatching {
+                    caller.get("http://127.0.0.1:${server.address.port}/gated503").status.value
+                },
+            )
+        }
+        try {
+            assertTrue(gateEntered.await(10, TimeUnit.SECONDS), "production transport should reach the loopback server")
+            release.countDown()
+            withTimeout(5_000L) { job.join() }
+            assertTrue(released.get(), "503 gate must be released by countDown, not timeout")
+            val result = withTimeout(2_000L) { outcome.await() }
+            assertTrue(result.isFailure, "production transport must abort the automatic 503 follow-up: $result")
+            assertEquals(1, physicalRequests.get(), "503 Retry-After:0 must produce exactly one physical exchange")
+        } finally {
+            release.countDown()
+            runCatching { withTimeout(3_000L) { job.join() } }
+            server.stop(0)
+        }
+    }
+
+    @Test
+    fun productionNoRedirectClientDoesNotFollow421WithSecondExchange() = runBlocking<Unit> {
+        val physicalRequests = AtomicInteger()
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/") { exchange ->
+            try {
+                val call = physicalRequests.incrementAndGet()
+                exchange.requestBody.use { it.readBytes() }
+                if (call == 1) {
+                    exchange.responseHeaders.add("Location", "http://127.0.0.1:${server.address.port}/retry")
+                    exchange.sendResponseHeaders(421, -1)
+                    exchange.close()
+                } else {
+                    val body = "{}".toByteArray(Charsets.UTF_8)
+                    exchange.responseHeaders.add("Content-Type", "application/json")
+                    exchange.sendResponseHeaders(200, body.size.toLong())
+                    exchange.responseBody.use { it.write(body) }
+                }
+            } catch (_: Throwable) {
+                runCatching { exchange.close() }
+            }
+        }
+        server.executor = Executors.newCachedThreadPool { r ->
+            Thread(r, "w3f-production-421-loopback").apply { isDaemon = true }
+        }
+        server.start()
+        try {
+            val response = withTimeout(5_000L) {
+                noRedirectHttpClient().get("http://127.0.0.1:${server.address.port}/original")
+            }
+            assertEquals(421, response.status.value, "production transport must expose the original 421 response")
+            assertEquals(1, physicalRequests.get(), "421 must not produce a second physical exchange")
+        } finally {
+            server.stop(0)
         }
     }
 
