@@ -271,7 +271,10 @@ internal class DesktopFolderSettings(
             plain.fill(0)
         }
         if (blob == null || blob.isEmpty() || blob.size > MAX_BLOB_BYTES) {
-            if (persistedRootMatches(canonical) || sameSessionRoot) {
+            // Only a durably persisted matching root is handled as a durable-root failure. A repeated selection
+            // of a session-only root must stay session-only and must not stage profile-wide fail-closed state
+            // against a different persisted folder.
+            if (persistedRootMatches(canonical)) {
                 return persistedWriteFailureLocked(canonical, config.allowNetwork, FolderSettingsError.PROTECT_FAILED)
             }
             return sessionOnlyFailure(
@@ -283,7 +286,7 @@ internal class DesktopFolderSettings(
         }
         val encoded = Base64.getEncoder().encodeToString(blob)
         if (encoded.length > MAX_ENCODED_CHARS) {
-            if (persistedRootMatches(canonical) || sameSessionRoot) {
+            if (persistedRootMatches(canonical)) {
                 return persistedWriteFailureLocked(canonical, config.allowNetwork, FolderSettingsError.PROTECT_FAILED)
             }
             return sessionOnlyFailure(
@@ -298,14 +301,16 @@ internal class DesktopFolderSettings(
         // unchanged persisted root writes "1". A previously session-only root that is still the active session
         // root is not "new": saving it with explicit consent true must persist "1" (never report success while
         // silently persisting "0"). Both keys are updated in one transactional putBatch call.
-        val alreadyPersisted = persistedRootMatches(canonical) || sameSessionRoot
-        val networkValue = if (config.allowNetwork && alreadyPersisted) "1" else "0"
+        // Session consent only affects the explicit value we commit; durable failure/fail-closed handling below
+        // must be bound to the actually persisted root, never to session-only state.
+        val durablyPersisted = persistedRootMatches(canonical)
+        val networkValue = if (config.allowNetwork && (durablyPersisted || sameSessionRoot)) "1" else "0"
         val persisted = prefs.putBatch(
             mapOf(KEY_FOLDER to encoded, KEY_NETWORK to networkValue),
             writeGuard = stillDesired,
         )
         if (!persisted) {
-            if (alreadyPersisted) {
+            if (durablyPersisted) {
                 return persistedWriteFailureLocked(canonical, config.allowNetwork, FolderSettingsError.WRITE_FAILED)
             }
             return sessionOnlyFailure(
