@@ -327,9 +327,10 @@ private:
         Track* xf_track = nullptr;  // old position fading out (seek / track switch)
         int64_t xf_from = 0, xf_left = 0, xf_len = 1;
         float xf_gain = 1.f;
-        // Sequence of an inherited current-slot seek that promotion transferred to the next slot; its
-        // queued Seek command must not crossfade from the promoted track's unplayed head.
-        uint64_t inherited_seek_seq = 0;
+        // True from slot promotion until that promoted current slot actually renders audio. A seek applied
+        // before then (including one superseding an inherited seek command) must not crossfade from the
+        // unplayed head at cursor zero.
+        bool promoted_unplayed = false;
     };
 
     bool ensure_context_locked();
@@ -357,6 +358,7 @@ private:
     void push_event(int type, int64_t arg, int64_t track_id);
     void decoder_main();
     void decoder_main_worker(bool next_worker);
+    void handoff_decoder_tracks(std::vector<std::shared_ptr<Track>>& tracks) noexcept;
     void eq_main();
     void render_mixer(float* out, uint32_t frames);
     void render_pipeline(float* out, uint32_t frames);

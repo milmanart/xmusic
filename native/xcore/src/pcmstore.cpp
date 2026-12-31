@@ -19,6 +19,7 @@ namespace {
 std::atomic<bool> g_retirer_collect_gate_armed{false};
 std::atomic<bool> g_retirer_collect_gate_entered{false};
 std::atomic<bool> g_retirer_collect_gate_release{true};
+std::atomic<int> g_retirer_fail_batch_alloc{0};
 std::atomic<bool> g_read_ready_gate_armed{false};
 std::atomic<bool> g_read_ready_gate_entered{false};
 std::atomic<bool> g_read_ready_gate_release{true};
@@ -52,6 +53,23 @@ void retirer_test_collect_gate_reach() {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     g_retirer_collect_gate_entered.store(false, std::memory_order_release);
+}
+void retirer_test_fail_batch_alloc(int count) {
+    if (count < 0) count = 0;
+    g_retirer_fail_batch_alloc.store(count, std::memory_order_release);
+}
+int retirer_test_fail_batch_alloc_remaining() {
+    return g_retirer_fail_batch_alloc.load(std::memory_order_acquire);
+}
+bool retirer_test_take_fail_batch_alloc() {
+    int n = g_retirer_fail_batch_alloc.load(std::memory_order_acquire);
+    while (n > 0) {
+        if (g_retirer_fail_batch_alloc.compare_exchange_weak(n, n - 1, std::memory_order_acq_rel,
+                                                             std::memory_order_acquire)) {
+            return true;
+        }
+    }
+    return false;
 }
 void pcmstore_test_ready_run_gate_arm(bool on) {
     g_ready_run_gate_entered.store(false, std::memory_order_relaxed);

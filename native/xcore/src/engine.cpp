@@ -847,7 +847,7 @@ bool Engine::apply(const Command& c, bool callback_context) {
             cb_.host_mix = 0.f;
             cb_.primed = false;
             cb_.starving = false;
-            cb_.inherited_seek_seq = 0;
+            cb_.promoted_unplayed = false;
             if (!c.track) {
                 cb_.cursor = std::max<int64_t>(0, c.value);
                 cb_.state = XC_STOPPED;
@@ -905,23 +905,18 @@ bool Engine::apply(const Command& c, bool callback_context) {
             if (c.value <= 0) cb_.fade = 0.f;
             return true;
         case Command::Seek: {
-            if (!cb_.cur) {
-                cb_.inherited_seek_seq = 0;
-                return true;
-            }
+            if (!cb_.cur) return true;
             int64_t target = 0;
             const TrackOpResult sr = cb_.cur->cb_apply_seek(c.seq, c.expected_token,
                                                             std::max<int64_t>(0, c.value), &target);
             if (sr == TrackOpResult::Retry) return false;
-            const bool inherited_seek = (cb_.inherited_seek_seq == c.seq);
-            if (inherited_seek) cb_.inherited_seek_seq = 0;
             if (sr == TrackOpResult::Skipped) return true;  // a newer control request owns the token
             eq_reset_req_.fetch_add(1, std::memory_order_release);
             const int64_t end = cb_.cur->end_samples.load(std::memory_order_acquire);
             bool audible;
-            if (inherited_seek) {
-                // The promoted track has not rendered its unplayed head; do not crossfade from cursor zero.
-                // Preserve the current playback gain/state while clearing any stale outgoing tail.
+            if (cb_.promoted_unplayed) {
+                // The promoted slot has not rendered audio yet (even if this command superseded its inherited
+                // seek). Do not crossfade from the unplayed head at cursor zero; preserve current gain/state.
                 cb_.xf_left = 0;
                 cb_.xf_track = nullptr;
                 audible = cb_.state == XC_PLAYING && cb_.fade > 0.f && !cb_.waiting;
@@ -1690,7 +1685,7 @@ void Engine::render_mixer(float* out, uint32_t frames) {
                                     cb_.host_on = false;
                                     cb_.host_mix = 0.f;
                                     cb_.primed = false;
-                                    cb_.inherited_seek_seq = has_seek ? pending_seek : 0;
+                                    cb_.promoted_unplayed = true;
                                     set_buffering(false, nx);
                                     push_event(XC_EV_TRACK_CHANGED, 0, nx->id);
                                     promoted = true;
@@ -1861,6 +1856,7 @@ void Engine::render_mixer(float* out, uint32_t frames) {
         }
         cb_.cursor += got;
         pos += static_cast<uint32_t>(got);
+        if (got > 0) cb_.promoted_unplayed = false;
         if (cb_.fade > 0.f) cb_.primed = true;
         if (cb_.starving && cb_.fade <= 0.f) {
             // The smooth pause has faded out: resume once 3 s are decoded ahead.
@@ -2207,6 +2203,54 @@ void Engine::housekeeping_locked_at(int64_t now) {
     }
 }
 
+void Engine::handoff_decoder_tracks(std::vector<std::shared_ptr<Track>>& tracks) noexcept {
+    if (tracks.empty()) return;
+    // Any local reference to a track already retired from held_ is handed to the cleanup worker so a
+    // decoder worker can never drop the final reference and join its prep thread here. Allocate the
+    // cleanup node outside mu_ (yielding on failure so OOM cannot stall control mutations), recheck
+    // membership, then move t itself into the node before enqueueing. Once enqueued this worker retains
+    // no final reference while cleanup may destroy the track.
+    std::unique_lock<std::mutex> lk(mu_);
+    for (auto& t : tracks) {
+        if (!t) continue;
+        for (;;) {
+            if (std::find(held_.begin(), held_.end(), t) != held_.end()) break;
+            lk.unlock();
+            CleanupNode* node = new (std::nothrow) CleanupNode();
+            if (!node) {
+                std::this_thread::yield();
+                lk.lock();
+                continue;
+            }
+            lk.lock();
+            if (!t) {
+                delete node;
+                break;
+            }
+            if (std::find(held_.begin(), held_.end(), t) != held_.end()) {
+                delete node;
+                break;
+            }
+            node->track = std::move(t);
+            lk.unlock();
+            enqueue_cleanup_node(node);
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+            if (g_test_handoff_gate_armed.exchange(false, std::memory_order_acq_rel)) {
+                g_test_handoff_gate_entered.store(true, std::memory_order_release);
+                while (!g_test_handoff_gate_release.load(std::memory_order_acquire) &&
+                       !quit_.load(std::memory_order_acquire)) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+                g_test_handoff_gate_entered.store(false, std::memory_order_release);
+            }
+#endif
+            lk.lock();
+            break;
+        }
+    }
+    tracks.clear();  // remaining refs are still owned by held_
+}
+
 void Engine::decoder_main() { decoder_main_worker(false); }
 
 void Engine::decoder_main_worker(bool next_worker) {
@@ -2228,9 +2272,11 @@ void Engine::decoder_main_worker(bool next_worker) {
     std::map<int64_t, std::unique_ptr<DecoderContext>> aac_ctxs;
     const int want_role = next_worker ? kRoleNext : kRoleCurrent;
     while (!quit_.load()) {
+        // Declared outside try so any exception after the snapshot transfers its references to cleanup
+        // instead of destroying a final track reference on this decoder worker.
+        std::vector<std::shared_ptr<Track>> tracks;
         try {
             const uint64_t wake_seen = dec_wake_seq_.load(std::memory_order_acquire);
-            std::vector<std::shared_ptr<Track>> tracks;
             {
                 std::lock_guard<std::mutex> lk(mu_);
                 if (!next_worker) {
@@ -2351,52 +2397,7 @@ void Engine::decoder_main_worker(bool next_worker) {
                 }
             }
             sh_->retirer.collect(&sh_->gen);
-            if (!tracks.empty()) {
-                // Any local reference to a track already retired from held_ is handed to the cleanup worker
-                // so this decoder worker can never drop the final reference and join its prep thread here.
-                // Allocate the cleanup node outside mu_ (yielding on failure so OOM cannot stall control
-                // mutations), recheck membership, then move t itself into the node before enqueueing. Once
-                // enqueued this worker retains no final reference while cleanup may destroy the track.
-                std::unique_lock<std::mutex> lk(mu_);
-                for (auto& t : tracks) {
-                    if (!t) continue;
-                    for (;;) {
-                        if (std::find(held_.begin(), held_.end(), t) != held_.end()) break;
-                        lk.unlock();
-                        CleanupNode* node = new (std::nothrow) CleanupNode();
-                        if (!node) {
-                            std::this_thread::yield();
-                            lk.lock();
-                            continue;
-                        }
-                        lk.lock();
-                        if (!t) {
-                            delete node;
-                            break;
-                        }
-                        if (std::find(held_.begin(), held_.end(), t) != held_.end()) {
-                            delete node;
-                            break;
-                        }
-                        node->track = std::move(t);
-                        lk.unlock();
-                        enqueue_cleanup_node(node);
-#ifdef XCORE_ENABLE_TEST_NO_DEVICE
-                        if (g_test_handoff_gate_armed.exchange(false, std::memory_order_acq_rel)) {
-                            g_test_handoff_gate_entered.store(true, std::memory_order_release);
-                            while (!g_test_handoff_gate_release.load(std::memory_order_acquire) &&
-                                   !quit_.load(std::memory_order_acquire)) {
-                                std::this_thread::sleep_for(std::chrono::milliseconds(1));
-                            }
-                            g_test_handoff_gate_entered.store(false, std::memory_order_release);
-                        }
-#endif
-                        lk.lock();
-                        break;
-                    }
-                }
-                tracks.clear();  // remaining refs are still owned by held_
-            }
+            handoff_decoder_tracks(tracks);
 #ifdef XCORE_ENABLE_TEST_NO_DEVICE
             {
                 std::lock_guard<std::mutex> pass_lk(test_worker_gate_mu_);
@@ -2415,8 +2416,10 @@ void Engine::decoder_main_worker(bool next_worker) {
                 });
             }
         } catch (...) {
-            // Allocation/other failure inside the worker loop: latch failure, release AAC sessions, sleep
-            // briefly and continue serving WebM without terminating the process.
+            // Allocation/other failure inside the worker loop: transfer any snapshot references to cleanup
+            // before unwinding, latch failure, release AAC sessions, sleep briefly and continue serving
+            // WebM without terminating the process.
+            handoff_decoder_tracks(tracks);
             worker_failed = true;
             try {
                 aac_ctxs.clear();
