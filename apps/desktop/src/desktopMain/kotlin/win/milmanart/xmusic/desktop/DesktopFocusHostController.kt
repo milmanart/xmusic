@@ -21,7 +21,6 @@ import win.milmanart.xmusic.capability.FeatureState
 import win.milmanart.xmusic.capability.ReasonCode
 import win.milmanart.xmusic.connect.ConnectClient
 import win.milmanart.xmusic.connect.HostInfo
-import win.milmanart.xmusic.connect.sendRtcScoped
 import win.milmanart.xmusic.innertube.Prefs
 import win.milmanart.xmusic.offload.IceCand
 import win.milmanart.xmusic.offload.IceFilter
