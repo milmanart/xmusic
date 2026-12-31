@@ -26,18 +26,28 @@ internal class YtSessionPublicationGate(
 ) {
     private val lock = Any()
 
+    /**
+     * Immutable successfully published cookie+epoch. Reads never re-read persistence after a failed/ambiguous write,
+     * because Android SharedPreferences may expose the rejected replacement in memory while disk retains the old one.
+     */
+    private var published: YtCookieSnapshot? = runCatching { currentCookie() }.getOrNull()?.let {
+        YtCookieSnapshot(currentEpoch(), it)
+    }
+
     fun save(cookie: String): YtSessionSaveResult = synchronized(lock) {
-        val saved = persistSave(cookie)
+        val saved = runCatching { persistSave(cookie) }.getOrDefault(false)
         if (saved) {
             val sanitized = sanitize(cookie)
             if (sanitized == null) return YtSessionSaveResult.Invalid
             setCookie(sanitized)
             onEpochPublished()
+            published = YtCookieSnapshot(currentEpoch(), sanitized)
             YtSessionSaveResult.Saved(sanitized)
         } else {
             if (recoveryRequired()) {
                 setCookie(null)
                 onEpochPublished()
+                published = null
             }
             YtSessionSaveResult.Failed(recoveryRequired())
         }
@@ -46,6 +56,7 @@ internal class YtSessionPublicationGate(
     fun clearExplicit(): Boolean = synchronized(lock) {
         setCookie(null)
         onEpochPublished()
+        published = null
         persistClear()
     }
 
@@ -54,6 +65,7 @@ internal class YtSessionPublicationGate(
         if (catalogGeneration() != generation) return null
         setCookie(null)
         onEpochPublished()
+        published = null
         persistClear()
     }
 
@@ -62,13 +74,16 @@ internal class YtSessionPublicationGate(
      * either it returns the cookie owned by [YtCookieSnapshot.epoch], or (during publication) waits for completion.
      */
     fun cookieSnapshot(): YtCookieSnapshot? = synchronized(lock) {
-        val cookie = currentCookie() ?: return null
-        YtCookieSnapshot(currentEpoch(), cookie)
+        val snapshot = published ?: return null
+        if (snapshot.epoch != currentEpoch()) return null
+        snapshot
     }
 
-    /** Reads the persisted cookie only while [expectedEpoch] still owns the published YouTube session. */
+    /** Reads the published cookie only while [expectedEpoch] still owns the published YouTube session. */
     fun cookieForEpoch(expectedEpoch: Long): String? = synchronized(lock) {
         if (currentEpoch() != expectedEpoch) return null
-        currentCookie()
+        val snapshot = published ?: return null
+        if (snapshot.epoch != expectedEpoch) return null
+        snapshot.cookie
     }
 }

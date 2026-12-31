@@ -211,25 +211,59 @@ class YtSyncHost(private val app: XMusicApp) {
         return app.ytSessionEpoch == offerEpoch
     }
 
+    private fun sendExpiredPinnedLocked(from: String, reqId: Int, sid: String) {
+        val client = boundClient ?: return
+        val ticket = offerTicket ?: client.syncSession.value ?: return
+        client.trySendYtSyncRes(
+            from,
+            reqId,
+            sid,
+            error = "expired",
+            expectedSession = ticket,
+            authorize = { synchronized(lock) { boundClient === client && client.syncSession.value === ticket } },
+        )
+    }
+
+    private fun sendPinnedError(
+        from: String,
+        reqId: Int,
+        sid: String,
+        error: String,
+        pinnedClient: ConnectClient,
+        pinnedTicket: ConnectClient.SyncSession,
+    ) {
+        pinnedClient.trySendYtSyncRes(
+            from,
+            reqId,
+            sid,
+            error = error,
+            expectedSession = pinnedTicket,
+            authorize = { synchronized(lock) { boundClient === pinnedClient } },
+        )
+    }
+
     private fun onRequest(from: String, reqId: Int, sid: String, challenge: String) {
         val request: YtSyncOfferState.HeldRequest
         val pinnedTicket: ConnectClient.SyncSession
+        val pinnedClient: ConnectClient
         val requestEpoch: Long
         val sendJob: Job
         synchronized(lock) {
             val live = liveReadyLocked()
             val ticket = offerTicket
-            if (!live || ticket == null) {
-                scope.launch { app.connect.sendYtSyncRes(from, reqId, sid, error = "expired") }
+            val client = boundClient
+            if (!live || ticket == null || client == null) {
+                sendExpiredPinnedLocked(from, reqId, sid)
                 return
             }
             val begun = state.beginRequest(from, sid, liveReady = true)
             if (begun == null) {
-                scope.launch { app.connect.sendYtSyncRes(from, reqId, sid, error = "expired") }
+                sendExpiredPinnedLocked(from, reqId, sid)
                 return
             }
             request = begun
             pinnedTicket = ticket
+            pinnedClient = client
             requestEpoch = offerEpoch
             _ui.value = state.snapshotUi()
             // Launch and register under the revocation lock so cancel/expire/refresh cannot miss this job.
@@ -239,13 +273,13 @@ class YtSyncHost(private val app: XMusicApp) {
                     // published or has already replaced this offer's epoch.
                     val cookies = app.youtubeCookieForEpoch(requestEpoch)
                     if (!hasYouTubeSessionCookie(cookies)) {
-                        scope.launch { app.connect.sendYtSyncRes(from, reqId, sid, error = "not_signed_in") }
+                        sendPinnedError(from, reqId, sid, "not_signed_in", pinnedClient, pinnedTicket)
                         return@launch
                     }
                     val sealed = runCatching {
                         sealYtSync(request.key, sid, request.offer.deviceId, from, challenge, cookies!!)
                     }.getOrElse {
-                        scope.launch { app.connect.sendYtSyncRes(from, reqId, sid, error = "expired") }
+                        sendPinnedError(from, reqId, sid, "expired", pinnedClient, pinnedTicket)
                         return@launch
                     }
                     beforeFinalDeliveryForTest?.invoke()
@@ -255,7 +289,7 @@ class YtSyncHost(private val app: XMusicApp) {
                     val client = boundClient ?: return@launch
                     synchronized(lock) {
                         val stillValid = liveReadyLocked() && state.requestStillValid(request, liveReady = true)
-                        if (stillValid) {
+                        if (stillValid && client === pinnedClient) {
                             client.trySendYtSyncRes(
                                 from,
                                 reqId,
