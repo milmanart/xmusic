@@ -1,8 +1,11 @@
 package win.milmanart.xmusic.app
 
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -568,6 +571,87 @@ class FocusHostControllerRebindingTest {
             releaseSend.complete(Unit)
             messages.await("rtc.offer", "sid-cancel")
             assertTrue(endpoint.sends.none { it.t == "rtc.answer" && it.sid == "sid-cancel" })
+        } finally {
+            releaseSend.complete(Unit)
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun sendAdmissionDoesNotInvokeEndpointProviderUnderControllerLock() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val answerers = CopyOnWriteArrayList<TestAnswerer>()
+        val messages = MessageBarriers()
+        val endpointA = FakeEndpoint().apply { currentTicket = "ticket-a" }
+        val endpointB = FakeEndpoint().apply { currentTicket = "ticket-b" }
+        val bindingMonitor = Any()
+        val currentProvider = AtomicReference<FocusHostEndpoint?>(endpointA)
+        val watchProvider = AtomicBoolean(false)
+        val providerAttempted = CountDownLatch(1)
+        val sendEntered = CompletableDeferred<Unit>()
+        val releaseSend = CompletableDeferred<Unit>()
+        val controller = FocusHostController(
+            scope = scope,
+            prefs = MapPrefs(),
+            localFocus = FakeLocalFocus(),
+            endpointProvider = {
+                if (watchProvider.get()) providerAttempted.countDown()
+                synchronized(bindingMonitor) { currentProvider.get() }
+            },
+            answererFactory = { TestAnswerer().also { answerers.add(it) } },
+            log = {},
+        )
+        controller.onRtcMessageFinishedForTest = { t, sid -> messages.record(t, sid) }
+        controller.beforeRtcSendAdmissionForTest = { t, sid ->
+            if (t == "rtc.answer" && sid == "sid-deadlock") {
+                watchProvider.set(true)
+                sendEntered.complete(Unit)
+                releaseSend.await()
+            }
+        }
+        val monitorHeld = CountDownLatch(1)
+        val rebindDone = CountDownLatch(1)
+        val rebindFailure = AtomicReference<Throwable?>()
+        try {
+            controller.rebindEndpoint(endpointA)
+            controller.enable(byUser = true)
+            assertTrue(awaitTrue { controller.isEnabled })
+            val rtcHandler = assertNotNull(endpointA.rtcHandler)
+            rtcHandler.invoke(offer("laptop", "sid-deadlock", "v=0 offer-deadlock"))
+            withTimeout(3_000) { sendEntered.await() }
+            val answerer = answerers.single()
+
+            // Hold the shared binding monitor on another thread, then call rebindEndpoint while it is held.
+            val rebindThread = Thread({
+                try {
+                    synchronized(bindingMonitor) {
+                        monitorHeld.countDown()
+                        assertTrue(
+                            providerAttempted.await(3, TimeUnit.SECONDS),
+                            "send admission must reach endpointProvider",
+                        )
+                        currentProvider.set(endpointB)
+                        controller.rebindEndpoint(endpointB)
+                    }
+                } catch (t: Throwable) {
+                    rebindFailure.set(t)
+                } finally {
+                    rebindDone.countDown()
+                }
+            }, "focus-rebind-deadlock-regression").apply {
+                isDaemon = true
+                start()
+            }
+
+            assertTrue(monitorHeld.await(3, TimeUnit.SECONDS), "binding monitor must be held")
+            releaseSend.complete(Unit)
+            messages.await("rtc.offer", "sid-deadlock", timeoutMs = 4_000L)
+            assertTrue(rebindDone.await(3, TimeUnit.SECONDS), "rebindEndpoint must complete without deadlock")
+            assertNull(rebindFailure.get(), "rebindEndpoint must not fail: ${rebindFailure.get()}")
+            assertFalse(rebindThread.isAlive, "rebind thread must finish")
+            assertTrue(answerer.closed.get(), "stale admission must be rejected and closed")
+            assertTrue(endpointA.sends.none { it.t == "rtc.answer" && it.sid == "sid-deadlock" })
+            assertTrue(endpointB.sends.none { it.t == "rtc.answer" && it.sid == "sid-deadlock" })
         } finally {
             releaseSend.complete(Unit)
             scope.cancel()

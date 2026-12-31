@@ -952,8 +952,8 @@ class FocusHostController private constructor(
                 sid = sid,
                 answer = answer,
                 stillAllowed = {
+                    val currentProvider = runCatching { endpointProvider() }.getOrNull()
                     synchronized(lock) {
-                        val currentProvider = runCatching { endpointProvider() }.getOrNull()
                         isAnswerAuthorizedLocked(sid, myGen, endpoint, sessionTicket, bindingGen) &&
                             pendingAnswerers[sid] === created &&
                             pendingFrom[sid] == from &&
