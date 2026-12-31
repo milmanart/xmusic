@@ -14910,43 +14910,43 @@ static void test_queued_seek_assignment_identity() {
     fill_tone_pcm(pcm, frames, 440.0, 8000.0, 48000);
     // set_next(t), set_track(t, 0), seek(192000) queued before a render.
     {
-        Engine e(48000, 0);
-        e.test_set_auto_housekeeping(false);
-        e.test_set_fake_device(true);
-        auto t = make_pcm_track(e, pcm, frames);
-        CHECK(e.set_next(t) == XC_OK);
-        CHECK(e.set_track(t, 0) == XC_OK);
+        auto e = std::make_unique<Engine>(48000, 0);
+        e->test_set_auto_housekeeping(false);
+        e->test_set_fake_device(true);
+        auto t = make_pcm_track(*e, pcm, frames);
+        CHECK(e->set_next(t) == XC_OK);
+        CHECK(e->set_track(t, 0) == XC_OK);
         CHECK(t->op_snapshot().playhead == 0);
-        CHECK(e.seek(192000) == XC_OK);
+        CHECK(e->seek(192000) == XC_OK);
         CHECK(t->op_snapshot().playhead == 192000);
         std::vector<float> out(2 * 960, 0.f);
-        e.render(out.data(), 960);
+        e->render(out.data(), 960);
         xc_engine_status st{};
-        e.status(&st);
+        e->status(&st);
         CHECK(st.cursor == 192000);
         CHECK(t->op_snapshot().playhead == 192000);
-        e.stop();
-        e.set_track(nullptr, 0);
-        e.test_set_fake_device(false);
+        e->stop();
+        e->set_track(nullptr, 0);
+        e->test_set_fake_device(false);
     }
     // Two consecutive SetTrack assignments followed by Seek.
     {
-        Engine e(48000, 0);
-        e.test_set_auto_housekeeping(false);
-        e.test_set_fake_device(true);
-        auto t = make_pcm_track(e, pcm, frames);
-        CHECK(e.set_track(t, 0) == XC_OK);
-        CHECK(e.set_track(t, 0) == XC_OK);
-        CHECK(e.seek(192000) == XC_OK);
+        auto e = std::make_unique<Engine>(48000, 0);
+        e->test_set_auto_housekeeping(false);
+        e->test_set_fake_device(true);
+        auto t = make_pcm_track(*e, pcm, frames);
+        CHECK(e->set_track(t, 0) == XC_OK);
+        CHECK(e->set_track(t, 0) == XC_OK);
+        CHECK(e->seek(192000) == XC_OK);
         std::vector<float> out(2 * 960, 0.f);
-        e.render(out.data(), 960);
+        e->render(out.data(), 960);
         xc_engine_status st{};
-        e.status(&st);
+        e->status(&st);
         CHECK(st.cursor == 192000);
         CHECK(t->op_snapshot().playhead == 192000);
-        e.stop();
-        e.set_track(nullptr, 0);
-        e.test_set_fake_device(false);
+        e->stop();
+        e->set_track(nullptr, 0);
+        e->test_set_fake_device(false);
     }
     // Promotion during an in-flight render must not lose a seek queued while the render is paused.
     {
@@ -14965,31 +14965,31 @@ static void test_queued_seek_assignment_identity() {
         fill_tone_pcm(next_pcm, next_frames, 1300.0, 8000.0, 48000, target + 960, target + 1920);
         fill_tone_pcm(next_pcm, next_frames, 1500.0, 8000.0, 48000, target2, target2 + 960);
         fill_tone_pcm(next_pcm, next_frames, 1700.0, 8000.0, 48000, target2 + 960, target2 + 1920);
-        Engine e(48000, 0);
-        e.test_set_auto_housekeeping(false);
-        e.test_set_fake_device(true);
-        auto cur = make_pcm_track(e, cur_pcm, cur_frames);
-        auto nxt = make_pcm_track(e, next_pcm, next_frames);
-        CHECK(e.set_track(cur, 0) == XC_OK);
-        CHECK(e.set_next(nxt) == XC_OK);
-        CHECK(e.play(0) == XC_OK);
+        auto e = std::make_unique<Engine>(48000, 0);
+        e->test_set_auto_housekeeping(false);
+        e->test_set_fake_device(true);
+        auto cur = make_pcm_track(*e, cur_pcm, cur_frames);
+        auto nxt = make_pcm_track(*e, next_pcm, next_frames);
+        CHECK(e->set_track(cur, 0) == XC_OK);
+        CHECK(e->set_next(nxt) == XC_OK);
+        CHECK(e->play(0) == XC_OK);
         std::vector<float> out(2 * 1920, 0.f);
-        e.test_mixer_after_commands_arm(true);
-        std::thread renderer([&] { e.render(out.data(), 1920); });
-        CHECK(e.test_wait_mixer_after_commands_entered(3000));
-        CHECK(e.seek(target) == XC_OK);
-        e.test_mixer_after_commands_release();
+        e->test_mixer_after_commands_arm(true);
+        std::thread renderer([&] { e->render(out.data(), 1920); });
+        CHECK(e->test_wait_mixer_after_commands_entered(3000));
+        CHECK(e->seek(target) == XC_OK);
+        e->test_mixer_after_commands_release();
         renderer.join();
-        e.test_mixer_after_commands_arm(false);
+        e->test_mixer_after_commands_arm(false);
         // M2: queue a second seek after promotion. The inherited command is Skipped, so the winning seek
         // must still know the promoted slot has never rendered audio and suppress the cursor-zero tail.
-        CHECK(e.seek(target2) == XC_OK);
+        CHECK(e->seek(target2) == XC_OK);
         // Next render drains the queued seeks against the promoted current track and renders the winning
         // target interval once; the following render must continue with its next consecutive interval.
         std::vector<float> out2(2 * 960, 0.f);
-        e.render(out2.data(), 960);
+        e->render(out2.data(), 960);
         xc_engine_status st{};
-        e.status(&st);
+        e->status(&st);
         CHECK(st.track_id == nxt->id);
         CHECK(st.cursor == target2 + 960);
         CHECK(nxt->op_snapshot().playhead == target2);
@@ -15001,8 +15001,8 @@ static void test_queued_seek_assignment_identity() {
             CHECK(std::fabs(out2[2 * i + 1] - want) < 1e-4f);
         }
         std::vector<float> out3(2 * 960, 0.f);
-        e.render(out3.data(), 960);
-        e.status(&st);
+        e->render(out3.data(), 960);
+        e->status(&st);
         CHECK(st.cursor == target2 + 1920);
         for (int i = 0; i < 960; ++i) {
             const float want = next_pcm[static_cast<size_t>(target2 + 960 + i) * 2] / 32768.0f;
@@ -15010,9 +15010,9 @@ static void test_queued_seek_assignment_identity() {
             CHECK(std::fabs(out3[2 * i + 1] - want) < 1e-4f);
         }
         CHECK(nxt->op_snapshot().playhead == target2 + 1920);
-        e.stop();
-        e.set_track(nullptr, 0);
-        e.test_set_fake_device(false);
+        e->stop();
+        e->set_track(nullptr, 0);
+        e->test_set_fake_device(false);
     }
     // M8: clearing a promoted, unrendered slot while its inherited seek is still queued must not fade
     // samples from the promoted track's unplayed head at cursor zero.
@@ -15026,35 +15026,35 @@ static void test_queued_seek_assignment_identity() {
         fill_tone_pcm(next_pcm, next_frames, 500.0, 8000.0, 48000);
         fill_tone_pcm(next_pcm, next_frames, 300.0, 8000.0, 48000, 0, 960);
         fill_tone_pcm(next_pcm, next_frames, 1100.0, 8000.0, 48000, target, target + 960);
-        Engine e(48000, 0);
-        e.test_set_auto_housekeeping(false);
-        e.test_set_fake_device(true);
-        auto cur = make_pcm_track(e, cur_pcm, cur_frames);
-        auto nxt = make_pcm_track(e, next_pcm, next_frames);
-        CHECK(e.set_track(cur, 0) == XC_OK);
-        CHECK(e.set_next(nxt) == XC_OK);
-        CHECK(e.play(0) == XC_OK);
+        auto e = std::make_unique<Engine>(48000, 0);
+        e->test_set_auto_housekeeping(false);
+        e->test_set_fake_device(true);
+        auto cur = make_pcm_track(*e, cur_pcm, cur_frames);
+        auto nxt = make_pcm_track(*e, next_pcm, next_frames);
+        CHECK(e->set_track(cur, 0) == XC_OK);
+        CHECK(e->set_next(nxt) == XC_OK);
+        CHECK(e->play(0) == XC_OK);
         std::vector<float> out(2 * 1920, 0.f);
-        e.test_mixer_after_commands_arm(true);
-        std::thread renderer([&] { e.render(out.data(), 1920); });
-        CHECK(e.test_wait_mixer_after_commands_entered(3000));
-        CHECK(e.seek(target) == XC_OK);
-        e.test_mixer_after_commands_release();
+        e->test_mixer_after_commands_arm(true);
+        std::thread renderer([&] { e->render(out.data(), 1920); });
+        CHECK(e->test_wait_mixer_after_commands_entered(3000));
+        CHECK(e->seek(target) == XC_OK);
+        e->test_mixer_after_commands_release();
         renderer.join();
-        e.test_mixer_after_commands_arm(false);
-        CHECK(e.set_track(nullptr, 0) == XC_OK);
+        e->test_mixer_after_commands_arm(false);
+        CHECK(e->set_track(nullptr, 0) == XC_OK);
         std::vector<float> out2(2 * 960, 0.f);
-        e.render(out2.data(), 960);
+        e->render(out2.data(), 960);
         xc_engine_status st{};
-        e.status(&st);
+        e->status(&st);
         CHECK(st.track_id == 0);
         CHECK(st.state == XC_STOPPED);
         float peak = 0.f;
         for (float v : out2) peak = std::max(peak, std::fabs(v));
         CHECK(peak < 1e-6f);
-        e.stop();
-        e.set_track(nullptr, 0);
-        e.test_set_fake_device(false);
+        e->stop();
+        e->set_track(nullptr, 0);
+        e->test_set_fake_device(false);
     }
     // M8: replacing a promoted, unrendered slot must start the replacement without fading the old
     // promoted track's unplayed head; compare unique replacement PCM with its normal fade-in.
@@ -15071,28 +15071,28 @@ static void test_queued_seek_assignment_identity() {
         fill_tone_pcm(next_pcm, next_frames, 1100.0, 8000.0, 48000, target, target + 960);
         std::vector<int16_t> repl_pcm(static_cast<size_t>(repl_frames) * 2, 0);
         fill_tone_pcm(repl_pcm, repl_frames, 1900.0, 8000.0, 48000);
-        Engine e(48000, 0);
-        e.test_set_auto_housekeeping(false);
-        e.test_set_fake_device(true);
-        auto cur = make_pcm_track(e, cur_pcm, cur_frames);
-        auto nxt = make_pcm_track(e, next_pcm, next_frames);
-        auto repl = make_pcm_track(e, repl_pcm, repl_frames);
-        CHECK(e.set_track(cur, 0) == XC_OK);
-        CHECK(e.set_next(nxt) == XC_OK);
-        CHECK(e.play(0) == XC_OK);
+        auto e = std::make_unique<Engine>(48000, 0);
+        e->test_set_auto_housekeeping(false);
+        e->test_set_fake_device(true);
+        auto cur = make_pcm_track(*e, cur_pcm, cur_frames);
+        auto nxt = make_pcm_track(*e, next_pcm, next_frames);
+        auto repl = make_pcm_track(*e, repl_pcm, repl_frames);
+        CHECK(e->set_track(cur, 0) == XC_OK);
+        CHECK(e->set_next(nxt) == XC_OK);
+        CHECK(e->play(0) == XC_OK);
         std::vector<float> out(2 * 1920, 0.f);
-        e.test_mixer_after_commands_arm(true);
-        std::thread renderer([&] { e.render(out.data(), 1920); });
-        CHECK(e.test_wait_mixer_after_commands_entered(3000));
-        CHECK(e.seek(target) == XC_OK);
-        e.test_mixer_after_commands_release();
+        e->test_mixer_after_commands_arm(true);
+        std::thread renderer([&] { e->render(out.data(), 1920); });
+        CHECK(e->test_wait_mixer_after_commands_entered(3000));
+        CHECK(e->seek(target) == XC_OK);
+        e->test_mixer_after_commands_release();
         renderer.join();
-        e.test_mixer_after_commands_arm(false);
-        CHECK(e.set_track(repl, 0) == XC_OK);
+        e->test_mixer_after_commands_arm(false);
+        CHECK(e->set_track(repl, 0) == XC_OK);
         std::vector<float> out2(2 * 960, 0.f);
-        e.render(out2.data(), 960);
+        e->render(out2.data(), 960);
         xc_engine_status st{};
-        e.status(&st);
+        e->status(&st);
         CHECK(st.track_id == repl->id);
         CHECK(repl->op_role() == kRoleCurrent);
         CHECK(nxt->op_role() == kRoleNone);
@@ -15104,9 +15104,9 @@ static void test_queued_seek_assignment_identity() {
             CHECK(std::fabs(out2[2 * i] - want) < 1e-4f);
             CHECK(std::fabs(out2[2 * i + 1] - want) < 1e-4f);
         }
-        e.stop();
-        e.set_track(nullptr, 0);
-        e.test_set_fake_device(false);
+        e->stop();
+        e->set_track(nullptr, 0);
+        e->test_set_fake_device(false);
     }
     // H1b: seek(192000) followed by set_next(B) while the A->B promotion render is paused. The pending
     // seek must follow the promoted current slot and render the target once, not be lost/near zero.
@@ -15120,27 +15120,27 @@ static void test_queued_seek_assignment_identity() {
         fill_tone_pcm(next_pcm, next_frames, 500.0, 8000.0, 48000);
         fill_tone_pcm(next_pcm, next_frames, 300.0, 8000.0, 48000, 0, 960);
         fill_tone_pcm(next_pcm, next_frames, 1100.0, 8000.0, 48000, target, target + 960);
-        Engine e(48000, 0);
-        e.test_set_auto_housekeeping(false);
-        e.test_set_fake_device(true);
-        auto cur = make_pcm_track(e, cur_pcm, cur_frames);
-        auto nxt = make_pcm_track(e, next_pcm, next_frames);
-        CHECK(e.set_track(cur, 0) == XC_OK);
-        CHECK(e.set_next(nxt) == XC_OK);
-        CHECK(e.play(0) == XC_OK);
+        auto e = std::make_unique<Engine>(48000, 0);
+        e->test_set_auto_housekeeping(false);
+        e->test_set_fake_device(true);
+        auto cur = make_pcm_track(*e, cur_pcm, cur_frames);
+        auto nxt = make_pcm_track(*e, next_pcm, next_frames);
+        CHECK(e->set_track(cur, 0) == XC_OK);
+        CHECK(e->set_next(nxt) == XC_OK);
+        CHECK(e->play(0) == XC_OK);
         std::vector<float> out(2 * 1920, 0.f);
-        e.test_mixer_after_commands_arm(true);
-        std::thread renderer([&] { e.render(out.data(), 1920); });
-        CHECK(e.test_wait_mixer_after_commands_entered(3000));
-        CHECK(e.seek(target) == XC_OK);
-        CHECK(e.set_next(nxt) == XC_OK);  // re-publish B next while seek waits to be consumed
-        e.test_mixer_after_commands_release();
+        e->test_mixer_after_commands_arm(true);
+        std::thread renderer([&] { e->render(out.data(), 1920); });
+        CHECK(e->test_wait_mixer_after_commands_entered(3000));
+        CHECK(e->seek(target) == XC_OK);
+        CHECK(e->set_next(nxt) == XC_OK);  // re-publish B next while seek waits to be consumed
+        e->test_mixer_after_commands_release();
         renderer.join();
-        e.test_mixer_after_commands_arm(false);
+        e->test_mixer_after_commands_arm(false);
         std::vector<float> out2(2 * 960, 0.f);
-        e.render(out2.data(), 960);
+        e->render(out2.data(), 960);
         xc_engine_status st{};
-        e.status(&st);
+        e->status(&st);
         CHECK(st.track_id == nxt->id);
         CHECK(st.cursor == target + 960);
         CHECK(nxt->op_role() == kRoleCurrent);
@@ -15152,9 +15152,9 @@ static void test_queued_seek_assignment_identity() {
             CHECK(std::fabs(out2[2 * i] - want) < 1e-4f);
             CHECK(std::fabs(out2[2 * i + 1] - want) < 1e-4f);
         }
-        e.stop();
-        e.set_track(nullptr, 0);
-        e.test_set_fake_device(false);
+        e->stop();
+        e->set_track(nullptr, 0);
+        e->test_set_fake_device(false);
     }
     // H1b: B precedes A in held_, and promotion wins between seek sequence publication and token publication.
     // The seek must validate role, retry routing to the promoted current B, and render its target once.
@@ -15168,21 +15168,21 @@ static void test_queued_seek_assignment_identity() {
         fill_tone_pcm(next_pcm, next_frames, 500.0, 8000.0, 48000);
         fill_tone_pcm(next_pcm, next_frames, 300.0, 8000.0, 48000, 0, 960);
         fill_tone_pcm(next_pcm, next_frames, 1100.0, 8000.0, 48000, target, target + 960);
-        Engine e(48000, 0);
-        e.test_set_auto_housekeeping(false);
-        e.test_set_fake_device(true);
-        auto cur = make_pcm_track(e, cur_pcm, cur_frames);
-        auto nxt = make_pcm_track(e, next_pcm, next_frames);
-        CHECK(e.set_next(nxt) == XC_OK);   // B first in held_
-        CHECK(e.set_track(cur, 0) == XC_OK);
-        CHECK(e.play(0) == XC_OK);
+        auto e = std::make_unique<Engine>(48000, 0);
+        e->test_set_auto_housekeeping(false);
+        e->test_set_fake_device(true);
+        auto cur = make_pcm_track(*e, cur_pcm, cur_frames);
+        auto nxt = make_pcm_track(*e, next_pcm, next_frames);
+        CHECK(e->set_next(nxt) == XC_OK);   // B first in held_
+        CHECK(e->set_track(cur, 0) == XC_OK);
+        CHECK(e->play(0) == XC_OK);
         std::vector<float> out(2 * 1920, 0.f);
-        e.test_mixer_after_commands_arm(true);
-        std::thread renderer([&] { e.render(out.data(), 1920); });
-        CHECK(e.test_wait_mixer_after_commands_entered(3000));
+        e->test_mixer_after_commands_arm(true);
+        std::thread renderer([&] { e->render(out.data(), 1920); });
+        CHECK(e->test_wait_mixer_after_commands_entered(3000));
         track_ctrl_publish_test_arm(true);
         int seek_rc = XC_ERR_STATE;
-        std::thread seeker([&] { seek_rc = e.seek(target); });
+        std::thread seeker([&] { seek_rc = e->seek(target); });
         const bool ctrl_paused = track_ctrl_publish_test_wait_entered(3000);
         CHECK(ctrl_paused);
         // Seek holds slot_transition_ through token publication: release the seek first, then let the
@@ -15194,15 +15194,15 @@ static void test_queued_seek_assignment_identity() {
         CHECK(seek_rc == XC_OK);
         CHECK(nxt->op_role() == kRoleNext);
         CHECK(cur->op_role() == kRoleCurrent);
-        e.test_mixer_after_commands_release();
+        e->test_mixer_after_commands_release();
         renderer.join();
-        e.test_mixer_after_commands_arm(false);
+        e->test_mixer_after_commands_arm(false);
         CHECK(nxt->op_role() == kRoleCurrent);
         CHECK(cur->op_role() == kRoleNone);
         std::vector<float> out2(2 * 960, 0.f);
-        e.render(out2.data(), 960);
+        e->render(out2.data(), 960);
         xc_engine_status st{};
-        e.status(&st);
+        e->status(&st);
         CHECK(st.track_id == nxt->id);
         CHECK(st.cursor == target + 960);
         CHECK(nxt->op_snapshot().playhead == target);
@@ -15211,9 +15211,9 @@ static void test_queued_seek_assignment_identity() {
             CHECK(std::fabs(out2[2 * i] - want) < 1e-4f);
             CHECK(std::fabs(out2[2 * i + 1] - want) < 1e-4f);
         }
-        e.stop();
-        e.set_track(nullptr, 0);
-        e.test_set_fake_device(false);
+        e->stop();
+        e->set_track(nullptr, 0);
+        e->test_set_fake_device(false);
     }
     // H2 (Neon native final): B precedes A in held_; pause seek after observing B as kRoleNext via the
     // generation-bump commit hook (while it still owns slot_transition_), verify promotion is serialized,
@@ -15225,27 +15225,27 @@ static void test_queued_seek_assignment_identity() {
         fill_tone_pcm(cur_pcm, cur_frames, 300.0, 8000.0, 48000);
         std::vector<int16_t> next_pcm(static_cast<size_t>(next_frames) * 2, 0);
         fill_tone_pcm(next_pcm, next_frames, 500.0, 8000.0, 48000);
-        Engine e(48000, 0);
-        e.test_set_auto_housekeeping(false);
-        e.test_set_fake_device(true);
-        auto cur = make_pcm_track(e, cur_pcm, cur_frames);
-        auto nxt = make_pcm_track(e, next_pcm, next_frames);
-        CHECK(e.set_next(nxt) == XC_OK);  // B first in held_
-        CHECK(e.set_track(cur, 0) == XC_OK);
-        CHECK(e.play(0) == XC_OK);
+        auto e = std::make_unique<Engine>(48000, 0);
+        e->test_set_auto_housekeeping(false);
+        e->test_set_fake_device(true);
+        auto cur = make_pcm_track(*e, cur_pcm, cur_frames);
+        auto nxt = make_pcm_track(*e, next_pcm, next_frames);
+        CHECK(e->set_next(nxt) == XC_OK);  // B first in held_
+        CHECK(e->set_track(cur, 0) == XC_OK);
+        CHECK(e->play(0) == XC_OK);
         std::vector<float> out(2 * 1920, 0.f);
-        e.test_mixer_after_commands_arm(true);
-        std::thread renderer([&] { e.render(out.data(), 1920); });
-        CHECK(e.test_wait_mixer_after_commands_entered(3000));
+        e->test_mixer_after_commands_arm(true);
+        std::thread renderer([&] { e->render(out.data(), 1920); });
+        CHECK(e->test_wait_mixer_after_commands_entered(3000));
         const int64_t target = 192000;
         track_op_commit_test_arm(true);
         int seek_rc = XC_ERR_STATE;
-        std::thread seeker([&] { seek_rc = e.seek(target); });
+        std::thread seeker([&] { seek_rc = e->seek(target); });
         const bool paused_at_b = track_op_commit_test_wait_entered(3000);
         CHECK(paused_at_b);
         // We are paused in B's kRoleNext generation bump, before A is inspected, while seek owns the
         // slot-transition serialization.
-        CHECK(e.test_slot_transition_held());
+        CHECK(e->test_slot_transition_held());
         CHECK(nxt->op_role() == kRoleNext);
         CHECK(cur->op_role() == kRoleCurrent);
         // Resume seek first: it routes to A and publishes the pending seek; then release the paused
@@ -15254,18 +15254,18 @@ static void test_queued_seek_assignment_identity() {
         seeker.join();
         track_op_commit_test_arm(false);
         CHECK(seek_rc == XC_OK);
-        CHECK(!e.test_slot_transition_held());
+        CHECK(!e->test_slot_transition_held());
         CHECK(nxt->op_role() == kRoleNext);
         CHECK(cur->op_role() == kRoleCurrent);
-        e.test_mixer_after_commands_release();
+        e->test_mixer_after_commands_release();
         renderer.join();
-        e.test_mixer_after_commands_arm(false);
+        e->test_mixer_after_commands_arm(false);
         CHECK(nxt->op_role() == kRoleCurrent);
         CHECK(cur->op_role() == kRoleNone);
         std::vector<float> out2(2 * 960, 0.f);
-        e.render(out2.data(), 960);
+        e->render(out2.data(), 960);
         xc_engine_status st{};
-        e.status(&st);
+        e->status(&st);
         CHECK(st.track_id == nxt->id);
         CHECK(st.cursor == target + 960);
         CHECK(nxt->op_snapshot().playhead == target);
@@ -15274,9 +15274,9 @@ static void test_queued_seek_assignment_identity() {
             CHECK(std::fabs(out2[2 * i] - want) < 1e-4f);
             CHECK(std::fabs(out2[2 * i + 1] - want) < 1e-4f);
         }
-        e.stop();
-        e.set_track(nullptr, 0);
-        e.test_set_fake_device(false);
+        e->stop();
+        e->set_track(nullptr, 0);
+        e->test_set_fake_device(false);
     }
     // H1a: newer current assignment during in-flight render must abort promotion (A stays current, no
     // partially committed transition, B never left with a pending bit, and A's authoritative position
@@ -15288,45 +15288,45 @@ static void test_queued_seek_assignment_identity() {
         fill_tone_pcm(cur_pcm, cur_frames, 300.0, 8000.0, 48000);
         std::vector<int16_t> next_pcm(static_cast<size_t>(next_frames) * 2, 0);
         fill_tone_pcm(next_pcm, next_frames, 500.0, 8000.0, 48000);
-        Engine e(48000, 0);
-        e.test_set_auto_housekeeping(false);
-        e.test_set_fake_device(true);
-        auto a = make_pcm_track(e, cur_pcm, cur_frames);
-        auto b = make_pcm_track(e, next_pcm, next_frames);
-        CHECK(e.set_track(a, 0) == XC_OK);
-        CHECK(e.set_next(b) == XC_OK);
-        CHECK(e.play(0) == XC_OK);
+        auto e = std::make_unique<Engine>(48000, 0);
+        e->test_set_auto_housekeeping(false);
+        e->test_set_fake_device(true);
+        auto a = make_pcm_track(*e, cur_pcm, cur_frames);
+        auto b = make_pcm_track(*e, next_pcm, next_frames);
+        CHECK(e->set_track(a, 0) == XC_OK);
+        CHECK(e->set_next(b) == XC_OK);
+        CHECK(e->play(0) == XC_OK);
         std::vector<float> out(2 * 9600, 0.f);
-        e.test_mixer_after_commands_arm(true);
-        std::thread renderer([&] { e.render(out.data(), 9600); });
-        CHECK(e.test_wait_mixer_after_commands_entered(3000));
-        CHECK(e.set_track(a, 0) == XC_OK);  // newer assignment while renderer is paused before mixer
-        e.test_mixer_after_commands_release();
+        e->test_mixer_after_commands_arm(true);
+        std::thread renderer([&] { e->render(out.data(), 9600); });
+        CHECK(e->test_wait_mixer_after_commands_entered(3000));
+        CHECK(e->set_track(a, 0) == XC_OK);  // newer assignment while renderer is paused before mixer
+        e->test_mixer_after_commands_release();
         renderer.join();
-        e.test_mixer_after_commands_arm(false);
+        e->test_mixer_after_commands_arm(false);
         CHECK(a->op_role() == kRoleCurrent);
         CHECK(b->op_role() == kRoleNext);
         CHECK(!b->op_pending());
         std::vector<float> out2(2 * 960, 0.f);
-        e.render(out2.data(), 960);  // applies the newer A assignment from cursor 0
+        e->render(out2.data(), 960);  // applies the newer A assignment from cursor 0
         xc_engine_status st{};
-        e.status(&st);
+        e->status(&st);
         CHECK(st.track_id == a->id);
         const int64_t cursor_after_reset = st.cursor;
         CHECK(cursor_after_reset > 0 && cursor_after_reset < 960);
         CHECK(a->op_role() == kRoleCurrent);
         CHECK(b->op_role() == kRoleNext);
         CHECK(!b->op_pending());
-        e.render(out2.data(), 960);  // next consecutive block advances A's authoritative position
-        e.status(&st);
+        e->render(out2.data(), 960);  // next consecutive block advances A's authoritative position
+        e->status(&st);
         CHECK(st.track_id == a->id);
         CHECK(st.cursor == cursor_after_reset + 960);
         CHECK(a->op_snapshot().playhead == st.cursor);
         CHECK(b->op_role() == kRoleNext);
         CHECK(!b->op_pending());
-        e.stop();
-        e.set_track(nullptr, 0);
-        e.test_set_fake_device(false);
+        e->stop();
+        e->set_track(nullptr, 0);
+        e->test_set_fake_device(false);
     }
     // Medium: queued current/next alias detection must use ordered structural slot transitions even when an
     // earlier assignment is skipped by position/command supersession. A current, queue set_track(B),
@@ -15339,30 +15339,30 @@ static void test_queued_seek_assignment_identity() {
         fill_tone_pcm(pcm_a, short_frames, 300.0, 8000.0, 48000);
         fill_tone_pcm(pcm_b, short_frames, 400.0, 8000.0, 48000);
         fill_tone_pcm(pcm_c, short_frames, 500.0, 8000.0, 48000);
-        Engine e(48000, 0);
-        e.test_set_auto_housekeeping(false);
-        e.test_set_fake_device(true);
-        auto a = make_pcm_track(e, pcm_a, short_frames);
-        auto b = make_pcm_track(e, pcm_b, short_frames);
-        auto c = make_pcm_track(e, pcm_c, short_frames);
-        CHECK(e.set_track(a, 0) == XC_OK);
-        CHECK(e.play(0) == XC_OK);
+        auto e = std::make_unique<Engine>(48000, 0);
+        e->test_set_auto_housekeeping(false);
+        e->test_set_fake_device(true);
+        auto a = make_pcm_track(*e, pcm_a, short_frames);
+        auto b = make_pcm_track(*e, pcm_b, short_frames);
+        auto c = make_pcm_track(*e, pcm_c, short_frames);
+        CHECK(e->set_track(a, 0) == XC_OK);
+        CHECK(e->play(0) == XC_OK);
         std::vector<float> out(2 * 960, 0.f);
-        e.render(out.data(), 960);  // establish A current/playing
-        CHECK(e.set_track(b, 0) == XC_OK);
-        CHECK(e.set_next(a) == XC_OK);
-        CHECK(e.set_track(c, 0) == XC_OK);
-        e.render(out.data(), 960);  // drain queued structural transitions and play C through its end
-        e.render(out.data(), 960);  // C ends -> legitimate next A promotes
+        e->render(out.data(), 960);  // establish A current/playing
+        CHECK(e->set_track(b, 0) == XC_OK);
+        CHECK(e->set_next(a) == XC_OK);
+        CHECK(e->set_track(c, 0) == XC_OK);
+        e->render(out.data(), 960);  // drain queued structural transitions and play C through its end
+        e->render(out.data(), 960);  // C ends -> legitimate next A promotes
         xc_engine_status st{};
-        e.status(&st);
+        e->status(&st);
         CHECK(st.track_id == a->id);
         CHECK(a->op_role() == kRoleCurrent);
         CHECK(c->op_role() == kRoleNone);
         CHECK(!a->op_pending());
-        e.stop();
-        e.set_track(nullptr, 0);
-        e.test_set_fake_device(false);
+        e->stop();
+        e->set_track(nullptr, 0);
+        e->test_set_fake_device(false);
     }
     // H1a: replacing current with C during in-flight promotion must never leave two kRoleCurrent tracks.
     {
@@ -15375,23 +15375,23 @@ static void test_queued_seek_assignment_identity() {
         fill_tone_pcm(pcm_b, next_frames, 500.0, 8000.0, 48000);
         fill_tone_pcm(pcm_c, next_frames, 700.0, 8000.0, 48000);
         std::vector<int16_t> short_a(pcm_a.begin(), pcm_a.begin() + cur_frames * 2);
-        Engine e(48000, 0);
-        e.test_set_auto_housekeeping(false);
-        e.test_set_fake_device(true);
-        auto a = make_pcm_track(e, short_a, cur_frames);
-        auto b = make_pcm_track(e, pcm_b, next_frames);
-        auto c = make_pcm_track(e, pcm_c, next_frames);
-        CHECK(e.set_track(a, 0) == XC_OK);
-        CHECK(e.set_next(b) == XC_OK);
-        CHECK(e.play(0) == XC_OK);
+        auto e = std::make_unique<Engine>(48000, 0);
+        e->test_set_auto_housekeeping(false);
+        e->test_set_fake_device(true);
+        auto a = make_pcm_track(*e, short_a, cur_frames);
+        auto b = make_pcm_track(*e, pcm_b, next_frames);
+        auto c = make_pcm_track(*e, pcm_c, next_frames);
+        CHECK(e->set_track(a, 0) == XC_OK);
+        CHECK(e->set_next(b) == XC_OK);
+        CHECK(e->play(0) == XC_OK);
         std::vector<float> out(2 * 1920, 0.f);
-        e.test_mixer_after_commands_arm(true);
-        std::thread renderer([&] { e.render(out.data(), 1920); });
-        CHECK(e.test_wait_mixer_after_commands_entered(3000));
-        CHECK(e.set_track(c, 0) == XC_OK);  // newer current assignment during promotion interval
-        e.test_mixer_after_commands_release();
+        e->test_mixer_after_commands_arm(true);
+        std::thread renderer([&] { e->render(out.data(), 1920); });
+        CHECK(e->test_wait_mixer_after_commands_entered(3000));
+        CHECK(e->set_track(c, 0) == XC_OK);  // newer current assignment during promotion interval
+        e->test_mixer_after_commands_release();
         renderer.join();
-        e.test_mixer_after_commands_arm(false);
+        e->test_mixer_after_commands_arm(false);
         auto current_count = [&] {
             int n = 0;
             if (a->op_role() == kRoleCurrent) ++n;
@@ -15403,16 +15403,16 @@ static void test_queued_seek_assignment_identity() {
         CHECK(c->op_role() == kRoleCurrent);
         CHECK(b->op_role() == kRoleNext);
         std::vector<float> out2(2 * 960, 0.f);
-        e.render(out2.data(), 960);
+        e->render(out2.data(), 960);
         xc_engine_status st{};
-        e.status(&st);
+        e->status(&st);
         CHECK(st.track_id == c->id);
         CHECK(current_count() == 1);
         CHECK(c->op_role() == kRoleCurrent);
         CHECK(b->op_role() == kRoleNext);
-        e.stop();
-        e.set_track(nullptr, 0);
-        e.test_set_fake_device(false);
+        e->stop();
+        e->set_track(nullptr, 0);
+        e->test_set_fake_device(false);
     }
     // H1b: A already current; queue seek(S) then set_next(A). The alias is a cancellation-only generation
     // bump; it must not supersede the queued seek or detach A on same-track promotion.
@@ -15420,20 +15420,20 @@ static void test_queued_seek_assignment_identity() {
         const int64_t frames = 48000 * 8;
         std::vector<int16_t> pcm(static_cast<size_t>(frames) * 2, 0);
         fill_tone_pcm(pcm, frames, 440.0, 8000.0, 48000);
-        Engine e(48000, 0);
-        e.test_set_auto_housekeeping(false);
-        e.test_set_fake_device(true);
-        auto a = make_pcm_track(e, pcm, frames);
-        CHECK(e.set_track(a, 0) == XC_OK);
-        CHECK(e.play(0) == XC_OK);
+        auto e = std::make_unique<Engine>(48000, 0);
+        e->test_set_auto_housekeeping(false);
+        e->test_set_fake_device(true);
+        auto a = make_pcm_track(*e, pcm, frames);
+        CHECK(e->set_track(a, 0) == XC_OK);
+        CHECK(e->play(0) == XC_OK);
         std::vector<float> out(2 * 960, 0.f);
-        e.render(out.data(), 960);
+        e->render(out.data(), 960);
         const int64_t target = 192000;
-        CHECK(e.seek(target) == XC_OK);
-        CHECK(e.set_next(a) == XC_OK);
-        e.render(out.data(), 960);
+        CHECK(e->seek(target) == XC_OK);
+        CHECK(e->set_next(a) == XC_OK);
+        e->render(out.data(), 960);
         xc_engine_status st{};
-        e.status(&st);
+        e->status(&st);
         CHECK(a->op_role() == kRoleCurrent);
         CHECK(a->op_snapshot().playhead == target);
         CHECK(!a->op_pending());
@@ -15442,53 +15442,53 @@ static void test_queued_seek_assignment_identity() {
         const int64_t short_frames = 960;
         std::vector<int16_t> short_pcm(static_cast<size_t>(short_frames) * 2, 0);
         fill_tone_pcm(short_pcm, short_frames, 500.0, 8000.0, 48000);
-        auto b = make_pcm_track(e, short_pcm, short_frames);
-        CHECK(e.set_track(b, 0) == XC_OK);
-        CHECK(e.play(0) == XC_OK);
-        CHECK(e.set_next(b) == XC_OK);
+        auto b = make_pcm_track(*e, short_pcm, short_frames);
+        CHECK(e->set_track(b, 0) == XC_OK);
+        CHECK(e->play(0) == XC_OK);
+        CHECK(e->set_next(b) == XC_OK);
         bool ended_b = false;
         xc_event ev{};
         for (int i = 0; i < 40 && !ended_b; ++i) {
-            e.render(out.data(), 960);
-            while (e.poll_event(&ev)) {
+            e->render(out.data(), 960);
+            while (e->poll_event(&ev)) {
                 if (ev.type == XC_EV_TRACK_ENDED && ev.track_id == b->id) ended_b = true;
             }
         }
         CHECK(ended_b);
         CHECK(b->op_role() == kRoleCurrent);
-        e.stop();
-        e.set_track(nullptr, 0);
-        e.test_set_fake_device(false);
+        e->stop();
+        e->set_track(nullptr, 0);
+        e->test_set_fake_device(false);
     }
     // H1a: already assigned next B, then queue set_next(nullptr), set_track(B, 0), seek(192000). The old
     // callback detachment must not clear B's newer current role, and the final current assignment must
     // establish kRoleCurrent independently of seek supersession so fresh uncached PCM is decoded.
     {
         auto file = tone_webm();
-        Engine e(48000, 0);
-        e.test_set_auto_housekeeping(false);
-        e.test_set_fake_device(true);
-        auto b = std::make_shared<Track>(e.next_track_id(), e.shared(), static_cast<int64_t>(file.size()), 0);
+        auto e = std::make_unique<Engine>(48000, 0);
+        e->test_set_auto_housekeeping(false);
+        e->test_set_fake_device(true);
+        auto b = std::make_shared<Track>(e->next_track_id(), e->shared(), static_cast<int64_t>(file.size()), 0);
         CHECK(b->feed(0, file.data(), file.size()) == XC_OK);
         CHECK(b->ready.load());
         const int64_t target = 192000;
         CHECK(b->orig.first_missing(target, target + 4800) == target);
         // Hold the next worker before it decodes the prefetched head so the target stays genuinely uncached.
         local_test::decode_dispatch_gate_arm(true, kRoleNext);
-        CHECK(e.set_next(b) == XC_OK);
+        CHECK(e->set_next(b) == XC_OK);
         std::vector<float> out(2 * 960, 0.f);
-        e.render(out.data(), 960);  // establish cb_.next == B
+        e->render(out.data(), 960);  // establish cb_.next == B
         CHECK(local_test::decode_dispatch_gate_wait_entered(5000));
         CHECK(b->op_role() == kRoleNext);
         CHECK(b->orig.first_missing(target, target + 4800) == target);
-        CHECK(e.set_next(nullptr) == XC_OK);
-        CHECK(e.set_track(b, 0) == XC_OK);
-        CHECK(e.seek(target) == XC_OK);
-        e.render(out.data(), 960);  // drain detach -> assignment -> seek
+        CHECK(e->set_next(nullptr) == XC_OK);
+        CHECK(e->set_track(b, 0) == XC_OK);
+        CHECK(e->seek(target) == XC_OK);
+        e->render(out.data(), 960);  // drain detach -> assignment -> seek
         CHECK(b->op_role() == kRoleCurrent);
         CHECK(!b->op_pending());
         xc_engine_status st{};
-        e.status(&st);
+        e->status(&st);
         CHECK(st.track_id == b->id);
         CHECK(st.cursor == target);
         CHECK(b->op_snapshot().playhead == target);
@@ -15506,9 +15506,9 @@ static void test_queued_seek_assignment_identity() {
         CHECK(b->op_role() == kRoleCurrent);
         local_test::decode_dispatch_gate_release();
         local_test::decode_dispatch_gate_arm(false, kRoleNext);
-        e.stop();
-        e.set_track(nullptr, 0);
-        e.test_set_fake_device(false);
+        e->stop();
+        e->set_track(nullptr, 0);
+        e->test_set_fake_device(false);
     }
 #endif
 }
