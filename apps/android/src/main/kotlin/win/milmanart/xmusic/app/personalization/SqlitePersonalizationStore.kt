@@ -20,7 +20,7 @@ import win.milmanart.xmusic.personalization.ChoiceRecord
 import win.milmanart.xmusic.personalization.ChoiceSource
 import win.milmanart.xmusic.personalization.ContextSnapshot
 import win.milmanart.xmusic.personalization.DevicePreferenceBucket
-import win.milmanart.xmusic.personalization.EraseGuardedPersonalizationStore
+import win.milmanart.xmusic.app.EraseGuardedPersonalizationStore
 import win.milmanart.xmusic.personalization.FeatureSchemaV2
 import win.milmanart.xmusic.personalization.HabitSnapshot
 import win.milmanart.xmusic.personalization.HomeFilterRanker

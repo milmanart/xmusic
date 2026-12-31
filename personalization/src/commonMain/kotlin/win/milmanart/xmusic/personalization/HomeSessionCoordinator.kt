@@ -12,14 +12,6 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
 /**
- * Optional ownership-aware erase hook for durable stores. [eraseAllIfOwned] must check [guard] inside the store
- * lock immediately before committing the transaction; returning null means ownership was lost and nothing committed.
- */
-interface EraseGuardedPersonalizationStore {
-    fun eraseAllIfOwned(guard: () -> Boolean): Long?
-}
-
-/**
  * Coordinates the Home session recommendation slot:
  * - Fresh snapshot & score on each new Home session / foreground return (no 30-min lock).
  * - Reuses the process session id with [ChoiceTracker] so same-session choice linking works within 10 min.
@@ -560,22 +552,9 @@ class HomeSessionCoordinator(
         return rolled
     }
 
-    /**
-     * Owner erase of local history and models. [guard] is checked before any mutation and inside the durable store
-     * transaction immediately before commit; false rejects the operation without touching the current owner's data.
-     * @return true only when the erase committed and local models/UI were reset.
-     */
-    fun eraseHistoryAndModels(guard: () -> Boolean = { true }): Boolean {
-        if (!guard()) return false
-        val guardedStore = store as? EraseGuardedPersonalizationStore
-        if (guardedStore != null) {
-            if (guardedStore.eraseAllIfOwned(guard) == null) return false
-        } else {
-            if (!guard()) return false
-            store.eraseAll()
-        }
-        if (!guard()) return false
+    fun eraseHistoryAndModels() {
         stateEpoch++
+        store.eraseAll()
         registry.clearAll()
         currentAlpha = 0.0
         consecutiveWins = 0
@@ -585,7 +564,6 @@ class HomeSessionCoordinator(
         _ui.value = HomeRecommendationUi(ready = true)
         // Deliberately no event here: "erase history" must leave the database empty.
         refreshMetrics()
-        return true
     }
 
     /** Applies the 14-day rollback independently of retraining; diagnostics never promote alpha automatically. */

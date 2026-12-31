@@ -122,8 +122,9 @@ class HistoryOwnershipTest {
             ),
         )
         val originalGeneration = store.dataGeneration()
+        val guardedStore = OwnershipGuardedPersonalizationStore(store)
         val home = HomeSessionCoordinator(
-            store = store,
+            store = guardedStore,
             registry = InMemoryModelRegistry(),
             snapshotProvider = { error("not used by erase") },
             candidateProvider = { emptyList() },
@@ -136,7 +137,18 @@ class HistoryOwnershipTest {
         val serverCalls = mutableListOf<Pair<String, Long>>()
         val coordinator = HistoryEraseCoordinator(
             flushTelemetry = {},
-            eraseLocal = { guard -> home.eraseHistoryAndModels(guard) },
+            eraseLocal = { guard ->
+                if (!guard()) {
+                    false
+                } else {
+                    try {
+                        guardedStore.withOwnershipGuard(guard) { home.eraseHistoryAndModels() }
+                        true
+                    } catch (_: EraseOwnershipLostException) {
+                        false
+                    }
+                }
+            },
             clearAnalyticsCursor = { prefs.put(ANALYTICS_UPLOAD_CURSOR_KEY, null) },
             readClearEpoch = {
                 store.pendingClearEpoch().takeIf { it > 0L } ?: store.prefsEraseEpoch()
@@ -163,16 +175,24 @@ class HistoryOwnershipTest {
             ),
         )
         val generation = store.dataGeneration()
+        val guarded = OwnershipGuardedPersonalizationStore(store)
         val home = HomeSessionCoordinator(
-            store = store,
+            store = guarded,
             registry = InMemoryModelRegistry(),
             snapshotProvider = { error("not used by erase") },
             candidateProvider = { emptyList() },
             nowUtcMs = { 200L },
         )
         var checks = 0
-        val erased = home.eraseHistoryAndModels {
-            checks++
+        val erased = try {
+            guarded.withOwnershipGuard({
+                checks++
+                false
+            }) {
+                home.eraseHistoryAndModels()
+            }
+            true
+        } catch (_: EraseOwnershipLostException) {
             false
         }
         assertFalse(erased)

@@ -947,6 +947,9 @@ class XMusicApp : Application() {
 
     // Local-only personalization store, model registry, context probe, choice tracker & Home session coordinator.
     val personalizationStore: SqlitePersonalizationStore by lazy { SqlitePersonalizationStore(this) }
+    private val homePersonalizationStore: OwnershipGuardedPersonalizationStore by lazy {
+        OwnershipGuardedPersonalizationStore(personalizationStore)
+    }
     private val prefsSync by lazy {
         PrefsSyncCoordinator(
             store = personalizationStore,
@@ -984,7 +987,7 @@ class XMusicApp : Application() {
 
     val homeSession: HomeSessionCoordinator by lazy {
         HomeSessionCoordinator(
-            store = personalizationStore,
+            store = homePersonalizationStore,
             registry = modelRegistry,
             snapshotProvider = { contextProbe.captureBurst(forceFresh = true) },
             candidateProvider = { habits ->
@@ -1208,7 +1211,20 @@ class XMusicApp : Application() {
     private val historyEraseCoordinator by lazy {
         HistoryEraseCoordinator(
             flushTelemetry = { timeoutMs -> flushTelemetry(timeoutMs) },
-            eraseLocal = { guard -> homeSession.eraseHistoryAndModels(guard) },
+            eraseLocal = { guard ->
+                if (!guard()) {
+                    false
+                } else {
+                    try {
+                        homePersonalizationStore.withOwnershipGuard(guard) {
+                            homeSession.eraseHistoryAndModels()
+                        }
+                        true
+                    } catch (_: EraseOwnershipLostException) {
+                        false
+                    }
+                }
+            },
             clearAnalyticsCursor = { prefs.put(PREF_ANALYTICS_CURSOR, null) },
             readClearEpoch = {
                 personalizationStore.pendingClearEpoch().takeIf { it > 0L } ?: personalizationStore.prefsEraseEpoch()
