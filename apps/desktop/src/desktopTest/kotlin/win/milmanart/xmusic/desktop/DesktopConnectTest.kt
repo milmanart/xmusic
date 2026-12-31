@@ -77,12 +77,15 @@ class DesktopConnectTest {
     private class MemoryPrefs(initial: Map<String, String> = emptyMap()) : Prefs {
         private val map = LinkedHashMap(initial)
         var failDurableRemove = false
+        @Volatile var failDurableWrite: ((String, String?) -> Boolean)? = null
         @Synchronized override fun get(key: String): String? = map[key]
         @Synchronized override fun put(key: String, value: String?) {
             if (value == null) map.remove(key) else map[key] = value
         }
         @Synchronized override fun putDurable(key: String, value: String?): Boolean {
             if (value == null && map[key] == "1" && failDurableRemove) return false
+            val hook = failDurableWrite
+            if (hook != null && hook(key, value)) return false
             return try {
                 put(key, value)
                 get(key) == value
@@ -204,6 +207,20 @@ class DesktopConnectTest {
         device = { DeviceInfo("pc", "windows", "model", "1.0") },
         urlProvider = { broker.url() },
         userAgent = "xMusic/test",
+    )
+
+    private fun offlineClient(
+        secrets: SecretStore,
+        prefs: Prefs,
+        initMarkerInspected: (() -> Unit)? = null,
+    ): ConnectClient = ConnectClient(
+        http = HttpClient { install(WebSockets) },
+        secrets = secrets,
+        prefs = prefs,
+        device = { DeviceInfo("pc", "windows", "model", "1.0") },
+        urlProvider = { "ws://127.0.0.1:9/never-connected" },
+        userAgent = "xMusic/test",
+        onInitMarkerInspectedForTest = initMarkerInspected,
     )
 
     private fun credentialField(raw: String, field: String): String =
@@ -1600,7 +1617,7 @@ class DesktopConnectTest {
     @Test
     fun connectLoginPendingMarkerRemovalFailureFailsClosedAndFreshClientRecovers() = runBlocking<Unit> {
         DesktopTestBroker().use { broker ->
-            val secrets = InMemorySecretStore()
+            val secrets = BlockingSecretStore()
             val prefs = MemoryPrefs()
             val client = clientFor(broker, secrets, prefs)
             try {
@@ -2302,7 +2319,9 @@ class DesktopConnectTest {
                     )
                     val staged = assertNotNull(secrets.get())
                     assertTrue(staged != previous, "staged envelope must preserve the previous credential separately")
-                    val during = clientFor(broker, secrets, prefs)
+                    // Model a fresh process: it reads the shared backing through a reconstructed wrapper whose
+                    // transaction monitor is not the in-flight writer's monitor.
+                    val during = clientFor(broker, SharedEndpointSecretStore(secrets, Any()), prefs)
                     try {
                         val stagedActive = (Json.parseToJsonElement(staged) as JsonObject)["active"]
                         if (previous == null) {
@@ -2407,7 +2426,8 @@ class DesktopConnectTest {
                     )
                     val staged = assertNotNull(secrets.get())
                     assertTrue(staged != previous)
-                    val during = clientFor(broker, secrets, prefs)
+                    // Model a fresh process with an independent transaction monitor over the shared backing.
+                    val during = clientFor(broker, SharedEndpointSecretStore(secrets, Any()), prefs)
                     try {
                         val stagedActive = (Json.parseToJsonElement(staged) as JsonObject)["active"]
                         if (previous == null) {
@@ -2854,7 +2874,8 @@ class DesktopConnectTest {
                     val staged = assertNotNull(secrets.get())
                     val stagedObj = Json.parseToJsonElement(staged) as JsonObject
                     assertTrue(stagedObj["active"] is JsonNull, "$authKind must stage no eligible previous credential: staged=$staged")
-                    val fresh = clientFor(broker, secrets, prefs)
+                    // Reconstruct from the shared backing with a fresh process' independent transaction monitor.
+                    val fresh = clientFor(broker, SharedEndpointSecretStore(secrets, Any()), prefs)
                     try {
                         assertFalse(fresh.ui.value.linked, "$authKind must not restore stale credential after marker removal")
                         assertNull(fresh.ui.value.accountId)
@@ -3672,17 +3693,31 @@ class DesktopConnectTest {
         }
     }
 
-    @Test
-    fun fallbackCredentialLockRegistryDoesNotRetainDiscardedStoresOrClients() {
-        val (storeRef, clientRef) = createDiscardableFallbackClient()
+    private fun assertWeakReferencesCollectable(vararg refs: WeakReference<*>) {
+        var witnessObject: Any? = Any()
+        val witness = WeakReference(witnessObject)
+        witnessObject = null
         var attempts = 0
-        while ((storeRef.get() != null || clientRef.get() != null) && attempts < 200) {
+        while (attempts < 200 && (refs.any { it.get() != null } || witness.get() != null)) {
             System.gc()
             Thread.sleep(10)
             attempts++
         }
-        assertNull(storeRef.get(), "discarded plain SecretStore must be collectable after $attempts GC attempts")
-        assertNull(clientRef.get(), "discarded ConnectClient must be collectable after $attempts GC attempts")
+        if (refs.all { it.get() == null }) return
+        if (witness.get() != null) {
+            println("skipping explicit-GC collection assertion after $attempts attempts: independent witness was not collected")
+            return
+        }
+        assertTrue(
+            refs.all { it.get() == null },
+            "discarded objects must be collectable once explicit GC demonstrably collected the independent witness",
+        )
+    }
+
+    @Test
+    fun fallbackCredentialLockRegistryDoesNotRetainDiscardedStoresOrClients() {
+        val (storeRef, clientRef) = createDiscardableFallbackClient()
+        assertWeakReferencesCollectable(storeRef, clientRef)
     }
 
     @Test
@@ -3929,4 +3964,370 @@ class DesktopConnectTest {
             }
         }
     }
+
+    @Test
+    fun repeatedSignOutDuringUnreadableStoragePreservesRecordedCredentialOwnership() = runBlocking<Unit> {
+        val saved = """{"device_token":"tok-saved","account_id":"a1","device_id":"me"}"""
+        val prefs = MemoryPrefs()
+        val secrets = BlockingSecretStore(saved)
+        val client = offlineClient(secrets, prefs)
+        try {
+            assertTrue(client.ui.value.linked)
+            secrets.failGet = true
+            withTimeout(15_000) { client.signOut() }
+            assertTrue(client.ui.value.signOutPending)
+            assertTrue(client.ui.value.signOutPendingDurable)
+            val ownerBefore = assertNotNull(prefs.get("connect.signout.pending.owner"))
+            assertFalse("none" in ownerBefore, "sign-out must record the credential fingerprint: $ownerBefore")
+            withTimeout(15_000) { client.signOut() }
+            assertTrue(client.ui.value.signOutPending)
+            assertEquals(ownerBefore, prefs.get("connect.signout.pending.owner"), "repeated sign-out must not overwrite recorded ownership")
+            assertEquals("1", prefs.get("connect.signout.pending"))
+        } finally {
+            client.close()
+        }
+        secrets.failGet = false
+        assertEquals(saved, secrets.get())
+        val fresh = offlineClient(secrets, prefs)
+        try {
+            assertFalse(fresh.ui.value.linked, "recorded credential must not be restored as a replacement")
+            assertFalse(fresh.ui.value.signOutPending)
+            assertNull(secrets.get())
+            assertNull(prefs.get("connect.signout.pending"))
+            assertNull(prefs.get("connect.signout.pending.owner"))
+            assertEquals("1", prefs.get("connect.manual.unlink"))
+        } finally {
+            fresh.close()
+        }
+    }
+
+    @Test
+    fun overlappingPendingCredentialsAreMergedAndNeverDowngradedToAbsence() = runBlocking<Unit> {
+        val savedA = """{"device_token":"tok-a","account_id":"a1","device_id":"me"}"""
+        val savedB = """{"device_token":"tok-b","account_id":"b2","device_id":"me2"}"""
+        val savedC = """{"device_token":"tok-c","account_id":"c3","device_id":"me3"}"""
+        for (storedChoice in 0..2) {
+            val prefs = MemoryPrefs()
+            val backing = BlockingSecretStore(savedA)
+            val endpointLock = Any()
+            val clientA = offlineClient(SharedEndpointSecretStore(backing, endpointLock), prefs)
+            backing.put(savedB)
+            val clientB = offlineClient(SharedEndpointSecretStore(backing, endpointLock), prefs)
+            try {
+                assertEquals("a1", clientA.ui.value.accountId)
+                assertEquals("b2", clientB.ui.value.accountId)
+                backing.failGet = true
+                val signOutA = async(Dispatchers.Default) { clientA.signOut() }
+                val signOutB = async(Dispatchers.Default) { clientB.signOut() }
+                withTimeout(15_000) { signOutA.await() }
+                withTimeout(15_000) { signOutB.await() }
+                val owner = assertNotNull(prefs.get("connect.signout.pending.owner"))
+                assertEquals(
+                    2,
+                    owner.substringAfterLast(':').split(',').filter { it.isNotEmpty() }.size,
+                    "overlapping independently pending credentials must retain both targets: $owner",
+                )
+                assertFalse("none" in owner, "absence must not replace pending credential targets: $owner")
+            } finally {
+                backing.failGet = false
+                clientA.close()
+                clientB.close()
+            }
+            when (storedChoice) {
+                0 -> backing.put(savedA)
+                1 -> backing.put(savedB)
+                else -> backing.put(savedC)
+            }
+            val fresh = offlineClient(SharedEndpointSecretStore(backing, endpointLock), prefs)
+            try {
+                if (storedChoice == 2) {
+                    assertTrue(fresh.ui.value.linked, "unrelated replacement credential must be preserved")
+                    assertEquals("c3", fresh.ui.value.accountId)
+                    assertEquals(savedC, backing.get())
+                    assertNull(prefs.get("connect.signout.pending"))
+                    assertNull(prefs.get("connect.signout.pending.owner"))
+                } else {
+                    assertFalse(fresh.ui.value.linked, "any pending credential target must be deleted, not restored")
+                    assertFalse(fresh.ui.value.signOutPending)
+                    assertNull(backing.get())
+                    assertNull(prefs.get("connect.signout.pending"))
+                    assertNull(prefs.get("connect.signout.pending.owner"))
+                }
+            } finally {
+                fresh.close()
+            }
+        }
+    }
+
+    @Test
+    fun interruptedPendingSignOutMetadataWriteIsRecoveredFromSurvivingEvidence() = runBlocking<Unit> {
+        val saved = """{"device_token":"tok-saved","account_id":"a1","device_id":"me"}"""
+        for (outcome in listOf("ownerOnly", "markerOnly")) {
+            val prefs = MemoryPrefs()
+            val secrets = BlockingSecretStore(saved)
+            val client = offlineClient(secrets, prefs)
+            try {
+                assertTrue(client.ui.value.linked)
+                secrets.failGet = true
+                var injected = false
+                prefs.failDurableWrite = { key, value ->
+                    if (!injected && outcome == "ownerOnly" && key == "connect.signout.pending" && value == "1") {
+                        injected = true
+                        true
+                    } else if (!injected && outcome == "markerOnly" && key == "connect.signout.pending.owner" && value != null) {
+                        injected = true
+                        true
+                    } else {
+                        false
+                    }
+                }
+                withTimeout(15_000) { client.signOut() }
+                assertTrue(injected, "$outcome must inject a partial metadata write failure")
+                assertTrue(client.ui.value.signOutPending)
+                assertTrue(client.ui.value.signOutPendingDurable)
+                if (outcome == "ownerOnly") {
+                    assertNull(prefs.get("connect.signout.pending"), "marker write was interrupted")
+                    assertNotNull(prefs.get("connect.signout.pending.owner"), "owner metadata survived")
+                } else {
+                    assertEquals("1", prefs.get("connect.signout.pending"), "marker write survived")
+                    assertNull(prefs.get("connect.signout.pending.owner"), "owner write was interrupted")
+                }
+            } finally {
+                prefs.failDurableWrite = null
+                secrets.failGet = false
+                client.close()
+            }
+            val fresh = offlineClient(secrets, prefs)
+            try {
+                assertFalse(fresh.ui.value.linked, "$outcome: credential A must never be restored after interrupted marker persistence")
+                if (outcome == "ownerOnly") {
+                    assertFalse(fresh.ui.value.signOutPending)
+                    assertNull(secrets.get(), "surviving owner metadata must drive deletion of A")
+                    assertNull(prefs.get("connect.signout.pending"))
+                    assertNull(prefs.get("connect.signout.pending.owner"))
+                    assertEquals("1", prefs.get("connect.manual.unlink"))
+                } else {
+                    // Marker without owner metadata is fail-closed legacy/incomplete evidence: keep A suppressed.
+                    assertTrue(fresh.ui.value.signOutPending)
+                    assertEquals(saved, secrets.get(), "unknown-target marker must not delete an unidentifiable credential")
+                    assertEquals("1", prefs.get("connect.signout.pending"))
+                }
+            } finally {
+                fresh.close()
+            }
+        }
+    }
+
+    @Test
+    fun unsuccessfulPendingRecoveryPersistenceIsReportedHonestlyAndRetryKeepsCredentialTarget() = runBlocking<Unit> {
+        val saved = """{"device_token":"tok-saved","account_id":"a1","device_id":"me"}"""
+        val prefs = MemoryPrefs()
+        val secrets = BlockingSecretStore(saved)
+        val client = offlineClient(secrets, prefs)
+        try {
+            assertTrue(client.ui.value.linked)
+            secrets.failGet = true
+            secrets.failClear = true
+            secrets.failTombstone = true
+            prefs.failDurableWrite = { _, _ -> true }
+            withTimeout(15_000) { client.signOut() }
+            assertTrue(client.ui.value.signOutPending)
+            assertFalse(client.ui.value.signOutPendingDurable, "no durable evidence or invalidation must surface honest failure")
+            assertNull(prefs.get("connect.signout.pending"))
+            assertNull(prefs.get("connect.signout.pending.owner"))
+            secrets.failGet = false
+            assertEquals(saved, secrets.get(), "A remains until retry can persist recovery")
+            secrets.failGet = true
+
+            // Once prefs can persist again, a retry still knows the original credential target from RAM.
+            prefs.failDurableWrite = null
+            withTimeout(15_000) { client.signOut() }
+            assertTrue(client.ui.value.signOutPending)
+            assertTrue(client.ui.value.signOutPendingDurable)
+            assertNotNull(prefs.get("connect.signout.pending"))
+            val owner = assertNotNull(prefs.get("connect.signout.pending.owner"))
+            assertFalse("none" in owner, "retry must persist the original credential fingerprint: $owner")
+        } finally {
+            prefs.failDurableWrite = null
+            client.close()
+        }
+        secrets.failGet = false
+        secrets.failClear = false
+        secrets.failTombstone = false
+        val fresh = offlineClient(secrets, prefs)
+        try {
+            assertFalse(fresh.ui.value.linked)
+            assertFalse(fresh.ui.value.signOutPending)
+            assertNull(secrets.get())
+            assertNull(prefs.get("connect.signout.pending"))
+            assertNull(prefs.get("connect.signout.pending.owner"))
+        } finally {
+            fresh.close()
+        }
+    }
+
+    @Test
+    fun pendingSignOutMarkerSurvivesRamOnlyFallbackLaunchAndHealthyPersistentLaunchNeverRestores() = runBlocking<Unit> {
+        val saved = """{"device_token":"tok-saved","account_id":"a1","device_id":"me"}"""
+        val prefs = MemoryPrefs()
+        val backing = BlockingSecretStore(saved)
+        val first = offlineClient(backing, prefs)
+        try {
+            assertTrue(first.ui.value.linked)
+            backing.failClear = true
+            backing.failTombstone = true
+            withTimeout(15_000) { first.signOut() }
+            assertTrue(first.ui.value.signOutPending)
+            assertTrue(first.ui.value.signOutPendingDurable)
+            assertEquals(saved, backing.get())
+            assertEquals("1", prefs.get("connect.signout.pending"))
+            assertNotNull(prefs.get("connect.signout.pending.owner"))
+        } finally {
+            first.close()
+        }
+        val fallback = offlineClient(InMemorySecretStore(), prefs)
+        try {
+            assertFalse(fallback.ui.value.linked, "RAM-only fallback must not resolve the persistent marker as absence")
+            assertTrue(fallback.ui.value.signOutPending)
+            assertTrue(fallback.ui.value.signOutPendingDurable)
+            assertEquals("1", prefs.get("connect.signout.pending"), "fallback launch must keep durable marker")
+            assertNotNull(prefs.get("connect.signout.pending.owner"), "fallback launch must keep owner metadata")
+        } finally {
+            fallback.close()
+        }
+        backing.failClear = false
+        backing.failTombstone = false
+        val healthy = offlineClient(backing, prefs)
+        try {
+            assertFalse(healthy.ui.value.linked, "original persistent credential A must never restore")
+            assertFalse(healthy.ui.value.signOutPending)
+            assertNull(backing.get())
+            assertNull(prefs.get("connect.signout.pending"))
+            assertNull(prefs.get("connect.signout.pending.owner"))
+            assertEquals("1", prefs.get("connect.manual.unlink"))
+        } finally {
+            healthy.close()
+        }
+    }
+
+    @Test
+    fun initMarkerDecisionIsSerializedWithOtherClientSignOutAndAutoTokenAuthRespectsPendingInvalidation() = runBlocking<Unit> {
+        DesktopTestBroker().use { broker ->
+            val saved = """{"device_token":"tok-saved","account_id":"a1","device_id":"me"}"""
+            val sharedPrefs = MemoryPrefs()
+            val backing = BlockingSecretStore(saved)
+            val endpointLock = Any()
+            val other = clientFor(broker, SharedEndpointSecretStore(backing, endpointLock), sharedPrefs)
+            assertTrue(other.ui.value.linked)
+            val inspected = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            val hookTimedOut = AtomicBoolean(false)
+            val http = HttpClient { install(WebSockets) }
+            val initClient = async(Dispatchers.Default) {
+                ConnectClient(
+                    http = http,
+                    secrets = SharedEndpointSecretStore(backing, endpointLock),
+                    prefs = sharedPrefs,
+                    device = { DeviceInfo("pc", "windows", "model", "1.0") },
+                    urlProvider = { broker.url() },
+                    userAgent = "xMusic/test",
+                    onInitMarkerInspectedForTest = {
+                        inspected.countDown()
+                        if (!release.await(60, TimeUnit.SECONDS)) hookTimedOut.set(true)
+                    },
+                )
+            }
+            val clearEntered = CountDownLatch(1)
+            other.onBeforeCredentialClear = { clearEntered.countDown() }
+            var signOut: kotlinx.coroutines.Deferred<Unit>? = null
+            var startedInit: ConnectClient? = null
+            try {
+                assertTrue(inspected.await(60, TimeUnit.SECONDS), "init must reach marker inspection gate")
+                backing.failClear = true
+                backing.failTombstone = true
+                signOut = async(Dispatchers.Default) { other.signOut() }
+                assertTrue(clearEntered.await(60, TimeUnit.SECONDS), "other client must reach its credential clear boundary")
+                delay(150)
+                assertFalse(signOut.isCompleted, "sign-out transaction must serialize behind gated initialization")
+                assertNull(sharedPrefs.get("connect.signout.pending"), "sign-out must not insert marker between init marker check and snapshot read")
+                release.countDown()
+                val initialized = withTimeout(15_000) { initClient.await() }
+                startedInit = initialized
+                assertFalse(hookTimedOut.get(), "init marker inspection gate must be released")
+                assertTrue(initialized.ui.value.linked, "init snapshot taken before concurrent sign-out still restores its captured credential")
+                assertEquals("a1", initialized.ui.value.accountId)
+                withTimeout(15_000) { signOut.await() }
+                assertTrue(other.ui.value.signOutPending)
+                assertEquals("1", sharedPrefs.get("connect.signout.pending"))
+                assertNotNull(sharedPrefs.get("connect.signout.pending.owner"))
+
+                broker.nextIdentity("a1", "me", "tok-saved")
+                initialized.start()
+                assertTrue(
+                    awaitTrue(10_000) { !initialized.ui.value.linked && initialized.ui.value.signOutPending },
+                    "automatic token auth must fail closed after another client established pending sign-out",
+                )
+                assertEquals("1", sharedPrefs.get("connect.signout.pending"), "automatic token auth must not clear another client's pending marker")
+                assertNotNull(sharedPrefs.get("connect.signout.pending.owner"))
+                assertTrue(initialized.ui.value.signOutPendingDurable)
+                assertNull(initialized.ui.value.error)
+            } finally {
+                release.countDown()
+                if (!initClient.isCompleted) runCatching { withTimeoutOrNull(5_000) { initClient.await() }?.close() }
+                startedInit?.close()
+                runCatching { withTimeoutOrNull(5_000) { signOut?.await() } }
+                other.onBeforeCredentialClear = null
+                other.close()
+                runCatching { http.close() }
+            }
+            backing.failClear = false
+            backing.failTombstone = false
+            val healthy = offlineClient(SharedEndpointSecretStore(backing, endpointLock), sharedPrefs)
+            try {
+                assertFalse(healthy.ui.value.linked, "pending invalidation must still retire A on the next healthy launch")
+                assertFalse(healthy.ui.value.signOutPending)
+                assertNull(backing.get())
+                assertNull(sharedPrefs.get("connect.signout.pending"))
+                assertEquals("1", sharedPrefs.get("connect.manual.unlink"))
+            } finally {
+                healthy.close()
+            }
+        }
+    }
+
+    @Test
+    fun accountDeletionPinsPrePickerOriginAndRejectsReplacementBeforeChallengeOrDelete() = runBlocking<Unit> {
+        DesktopTestBroker().use { broker ->
+            val client = clientFor(broker, BlockingSecretStore(), MemoryPrefs(mapOf("connect.manual.unlink" to "1")))
+            try {
+                assertTrue(client.pair("123456").isSuccess)
+                awaitSyncSession(client)
+                // Captured before the deletion challenge/picker; then the same client signs in replacement B.
+                val deletion = client.beginAccountDeletion().getOrThrow()
+                assertFalse(deletion.toString().contains("tok-"))
+                broker.nextIdentity("a2", "dev2", "tok-b")
+                assertTrue(withTimeout(15_000) { client.pair("654321") }.isSuccess)
+                assertTrue(
+                    awaitTrue(5_000) {
+                        client.ui.value.ready && client.ui.value.accountId == "a2" && client.ui.value.deviceId == "dev2"
+                    },
+                )
+                val ticketB = assertNotNull(client.syncSession.value)
+                val challenge = client.requestAuthChallenge("delete", deletion)
+                assertTrue(challenge.isFailure, "stale deletion origin must reject challenge request")
+                assertEquals("stale_session", (challenge.exceptionOrNull() as? ConnectException)?.code)
+                val deleted = client.deleteAccount("id-token", "challenge-delete", deletion)
+                assertTrue(deleted.isFailure, "stale deletion origin must reject account.delete")
+                assertEquals("stale_session", (deleted.exceptionOrNull() as? ConnectException)?.code)
+                assertTrue(broker.receivedMessages("auth.challenge").isEmpty(), "stale origin must not send challenge through B")
+                assertTrue(broker.receivedMessages("account.delete").isEmpty(), "account.delete must never reach replacement B")
+                assertTrue(client.ui.value.linked && client.ui.value.ready)
+                assertTrue(client.isCurrent(ticketB))
+                assertTrue(broker.receivedMessages("auth.pair").isNotEmpty())
+            } finally {
+                client.close()
+            }
+        }
+    }
+
 }

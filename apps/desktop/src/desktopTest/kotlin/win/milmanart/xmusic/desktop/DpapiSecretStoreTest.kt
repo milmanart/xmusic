@@ -594,19 +594,69 @@ class DpapiSecretStoreTest {
         }
     }
 
+    private fun assertWeakReferencesCollectable(vararg refs: WeakReference<*>) {
+        var witnessObject: Any? = Any()
+        val witness = WeakReference(witnessObject)
+        witnessObject = null
+        var attempts = 0
+        while (attempts < 200 && (refs.any { it.get() != null } || witness.get() != null)) {
+            System.gc()
+            Thread.sleep(10)
+            attempts++
+        }
+        if (refs.all { it.get() == null }) return
+        if (witness.get() != null) {
+            println("skipping explicit-GC collection assertion after $attempts attempts: independent witness was not collected")
+            return
+        }
+        assertTrue(
+            refs.all { it.get() == null },
+            "discarded wrappers/locks must be collectable once explicit GC demonstrably collected the independent witness",
+        )
+    }
+
     @Test
     fun reconstructedCredentialTransactionLocksDoNotRetainDiscardedWrappers() {
         val dir = tempDir()
         try {
             val (storeRef, lockRef) = createDiscardableDpapiWrappers(dir)
-            var attempts = 0
-            while ((storeRef.get() != null || lockRef.get() != null) && attempts < 200) {
-                System.gc()
-                Thread.sleep(10)
-                attempts++
-            }
-            assertNull(storeRef.get(), "discarded DpapiSecretStore wrapper must be collectable after $attempts GC attempts")
-            assertNull(lockRef.get(), "transaction lock must not be strongly retained after $attempts GC attempts")
+            assertWeakReferencesCollectable(storeRef, lockRef)
+        } finally {
+            deleteRecursively(dir)
+        }
+    }
+
+    @Test
+    fun windowsCaseAliasedCredentialPathsShareTransactionLock() {
+        if (!isWindows) return
+        val dir = tempDir()
+        try {
+            val protector = FakeProtector()
+            val storeA = DpapiSecretStore(
+                file = dir.resolve("Secrets").resolve("Shared.V1.dpapi"),
+                purpose = "test",
+                protector = protector,
+            )
+            val storeB = DpapiSecretStore(
+                file = dir.resolve("secrets").resolve("shared.v1.dpapi"),
+                purpose = "test",
+                protector = protector,
+            )
+            val storeC = DpapiSecretStore(
+                file = dir.resolve("SECRETS").resolve("nested").resolve("..").resolve("SHARED.V1.DPAPI"),
+                purpose = "test",
+                protector = protector,
+            )
+            assertSame(
+                storeA.credentialTransactionLock,
+                storeB.credentialTransactionLock,
+                "differently capitalized Windows paths to one credential file must share a transaction lock",
+            )
+            assertSame(
+                storeA.credentialTransactionLock,
+                storeC.credentialTransactionLock,
+                "case aliases combined with normalization must share a transaction lock",
+            )
         } finally {
             deleteRecursively(dir)
         }

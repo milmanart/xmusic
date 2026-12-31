@@ -198,10 +198,17 @@ fun ConnectSettingsCard(
             if (ui.signOutPending) {
                 Spacer(Modifier.height(6.dp))
                 StatusLine(
-                    tr(
-                        "Не удалось удалить сохранённый токен — выход повторится при следующем запуске",
-                        "Saved credentials could not be removed — sign-out will be retried on the next launch",
-                    ),
+                    if (ui.signOutPendingDurable) {
+                        tr(
+                            "Не удалось удалить сохранённый токен — выход повторится при следующем запуске",
+                            "Saved credentials could not be removed — sign-out will be retried on the next launch",
+                        )
+                    } else {
+                        tr(
+                            "Не удалось удалить сохранённый токен и сохранить повторную попытку — удалите данные профиля вручную",
+                            "Saved credentials could not be removed and the retry could not be saved — remove the saved profile credential manually",
+                        )
+                    },
                 )
             }
             if (!ui.linked) {
@@ -392,10 +399,17 @@ fun ConnectSettingsCard(
                             onYouTubeSignOut?.invoke()
                             if (connect.ui.value.signOutPending) {
                                 onToast(
-                                    tr(
-                                        "Вы вышли, но сохранённые данные не удалось удалить — повторим при следующем запуске",
-                                        "You're signed out, but saved credentials could not be removed — we'll retry on next launch",
-                                    ),
+                                    if (connect.ui.value.signOutPendingDurable) {
+                                        tr(
+                                            "Вы вышли, но сохранённые данные не удалось удалить — повторим при следующем запуске",
+                                            "You're signed out, but saved credentials could not be removed — we'll retry on next launch",
+                                        )
+                                    } else {
+                                        tr(
+                                            "Вы вышли, но сохранённые данные не удалось удалить и сохранить повторную попытку — удалите данные профиля вручную",
+                                            "You're signed out, but saved credentials could not be removed or marked for retry — remove the saved profile credential manually",
+                                        )
+                                    },
                                 )
                             } else {
                                 onToast(tr("Вы вышли", "You're signed out"))
@@ -534,9 +548,12 @@ fun ConnectSettingsCard(
                                 scope.launch {
                                     busy = true
                                     try {
-                                        val ch = connect.requestAuthChallenge("delete").getOrThrow()
+                                        // Capture the original session before requesting the challenge or suspending in
+                                        // the Google picker; a same-client replacement must never receive A's deletion.
+                                        val deletion = connect.beginAccountDeletion().getOrThrow()
+                                        val ch = connect.requestAuthChallenge("delete", deletion).getOrThrow()
                                         val tok = onGoogleSignIn(ch).getOrThrow()
-                                        connect.deleteAccount(tok, ch).getOrThrow()
+                                        connect.deleteAccount(tok, ch, deletion).getOrThrow()
                                         Telemetry.log("delete_sync_data", source = "CONNECT", label = "ok")
                                         showDeleteConfirm = false
                                         onToast(tr("Данные синхронизации удалены", "Sync data deleted"))

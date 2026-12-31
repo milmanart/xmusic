@@ -72,6 +72,16 @@ interface CredentialTransactionLockProvider {
 }
 
 /**
+ * Optional capability reporting whether the backing store is an actual persistent credential slot. ConnectClient
+ * uses it to avoid resolving durable sign-out recovery metadata against a RAM-only fallback store (for example an
+ * empty InMemorySecretStore supplied while DPAPI self-test is failing). Stores that do not implement this capability
+ * keep the historical persistent-slot assumptions.
+ */
+interface PersistentSecretStoreCapability {
+    val isPersistent: Boolean
+}
+
+/**
  * Lock per store instance used only when the store does not expose its own shared transaction lock. The store
  * object itself is the identity monitor: clients sharing the exact store instance serialize on it by identity,
  * while no process-wide registry retains discarded stores or clients (L3).
@@ -105,6 +115,8 @@ class ConnectClient(
     private val signOutPendingKey: String = CONNECT_SIGNOUT_PENDING_KEY_PREFIX,
     /** Optional listener available from construction (also covers secret-store failures during init). */
     private val secretStoreFailureListener: ((op: String, error: Throwable) -> Unit)? = null,
+    /** Test seam invoked inside the shared credential transaction after init marker inspection, before snapshot read. */
+    private val onInitMarkerInspectedForTest: (() -> Unit)? = null,
 ) {
     private val json = Json {
         ignoreUnknownKeys = true
@@ -307,6 +319,10 @@ class ConnectClient(
     private var pendingPairConfirmSession: SyncSession? = null
     private var pairConfirmPromptSeq = 0L
     private var signOutPending = false
+    /** False when a pending sign-out could neither be persisted durably nor invalidate the credential itself. */
+    private var signOutPendingDurable = true
+    /** Unresolved sign-out targets retained in RAM so repeated/overlapping operations cannot downgrade ownership. */
+    private var unresolvedPendingSignOut: PendingSignOutMetadata? = null
     private var configVer: Int = prefs.get(KEY_CONFIG_VER)?.toIntOrNull() ?: 0
 
     /** A `host_takeover` asked for while offline rides on the next `hello` (spec B3). */
@@ -381,42 +397,36 @@ class ConnectClient(
 
     init {
         // A previous sign-out could not delete the persisted credential (I/O/OS error): never restore that token.
-        // Retry the deletion now; while it keeps failing the pending flag stays and auto-restore stays suppressed.
-        // Destructive recovery is serialized with credential transactions of other clients sharing the endpoint.
-        var handledPendingMarker = false
-        if (isSignOutPendingMarkerPresent()) {
-            platformLocked(credentialLock) {
-                if (isSignOutPendingMarkerPresent()) {
-                    handledPendingMarker = true
-                    signOutPending = true
-                    val restored = recoverPendingSignOutLocked()
-                    if (restored != null) applyRestoredCredential(restored)
-                }
-            }
-        }
-        if (!handledPendingMarker) {
-            val saved = readActiveCredentialForInit()
-            if (isSecretStoreTombstone(saved)) {
-                // A tombstoned credential is never restored; try to finish deleting it and stay fail-closed.
-                // Re-read under the shared credential lock so a concurrent successful login is not erased.
-                platformLocked(credentialLock) {
-                    val current = readActiveCredentialForInit()
-                    if (isSecretStoreTombstone(current) || current == null) {
-                        signOutPending = true
-                        val cleared = clearSecretsWithTombstoneFallback()
-                        if (cleared) {
-                            signOutPending = !clearSignOutPendingMarker()
-                        } else {
-                            persistSignOutPendingMarker(currentStoredOwnershipForMarker())
-                        }
-                    } else {
-                        applyRestoredCredential(current)
-                    }
-                }
+        // Retry the deletion now; while it keeps failing the pending evidence stays and auto-restore stays suppressed.
+        // Marker inspection, recovery and the ordinary credential snapshot are serialized with every credential
+        // transaction on this slot, so a concurrent sign-out cannot slip between the marker check and snapshot read.
+        var restored: String? = null
+        platformLocked(credentialLock) {
+            if (hasSignOutPendingEvidence()) {
+                signOutPending = true
+                restored = recoverPendingSignOutLocked()
             } else {
-                applyRestoredCredential(saved)
+                runCatching { onInitMarkerInspectedForTest?.invoke() }
+                val saved = readActiveCredentialForInit()
+                if (isSecretStoreTombstone(saved)) {
+                    // A tombstoned credential is never restored; try to finish deleting it and stay fail-closed.
+                    signOutPending = true
+                    val invalidation = clearSecretsWithTombstoneFallback()
+                    if (invalidation.cleared) {
+                        val markerCleared = clearSignOutPendingMarker()
+                        signOutPending = !markerCleared
+                        signOutPendingDurable = true
+                    } else {
+                        val persisted = persistSignOutPendingMarkerDetailed(currentStoredOwnershipForMarker())
+                        signOutPending = true
+                        signOutPendingDurable = persisted.durable || invalidation.invalidated
+                    }
+                } else {
+                    restored = saved
+                }
             }
         }
+        applyRestoredCredential(restored)
         // Account display name/email are personal data: keep them in RAM only for the live session and purge any
         // legacy plaintext copies from service prefs.
         profileName = null
@@ -627,10 +637,44 @@ class ConnectClient(
         return authenticate(buildJsonObject { put("t", "auth.pair"); put("code", clean) })
     }
 
+    /**
+     * Opaque authorization for one account-deletion workflow. Capture it before requesting the deletion challenge
+     * (and before suspending in the Google picker) so confirmation and `account.delete` stay pinned to the exact
+     * original session socket/generation/epoch even if the same client signs in a replacement meanwhile.
+     */
+    class AccountDeletionOrigin internal constructor(
+        internal val owner: ConnectClient,
+        internal val handle: Any,
+    )
+
+    /** Captures the immutable deletion origin from the currently ready session; fails offline/stale. */
+    suspend fun beginAccountDeletion(): Result<AccountDeletionOrigin> = runCatching {
+        AccountDeletionOrigin(this, captureOperationOrigin(requireReady = true))
+    }
+
+    private fun resolveDeletionOrigin(origin: AccountDeletionOrigin): OperationOrigin {
+        if (origin.owner !== this) throw staleSession()
+        val captured = origin.handle as? OperationOrigin ?: throw staleSession()
+        if (!operationOriginCurrent(captured)) throw staleSession()
+        return captured
+    }
+
     /** Obtains a one-time server challenge for Google sign-in or `account.delete`. */
-    suspend fun requestAuthChallenge(op: String = "sign_in"): Result<String> = runCatching {
+    suspend fun requestAuthChallenge(
+        op: String = "sign_in",
+        origin: AccountDeletionOrigin? = null,
+    ): Result<String> = runCatching {
+        val deletionOrigin = origin?.let {
+            if (op != "delete") throw ConnectException("bad_request", "Deletion origin requires delete operation")
+            resolveDeletionOrigin(it)
+        }
         if (op == "delete" || (_ui.value.ready && session.value != null)) {
-            val res = rpc(buildJsonObject { put("t", "auth.challenge"); put("op", op) }, AUTH_TIMEOUT_MS)
+            val res = rpc(
+                buildJsonObject { put("t", "auth.challenge"); put("op", op) },
+                AUTH_TIMEOUT_MS,
+                expectedOrigin = deletionOrigin,
+            )
+            if (deletionOrigin != null && !operationOriginCurrent(deletionOrigin)) throw staleSession()
             return@runCatching res.str("challenge")
                 ?: throw ConnectException("bad_challenge", "No challenge returned")
         }
@@ -777,9 +821,21 @@ class ConnectClient(
         }.map { }
     }
 
-    /** Deletes the Connect account and all server data after fresh Google re-auth bound to [challenge]. */
-    suspend fun deleteAccount(idToken: String, challenge: String): Result<Unit> = runCatching {
-        val origin = captureOperationOrigin(requireReady = true)
+    /**
+     * Deletes the Connect account and all server data after fresh Google re-auth bound to [challenge].
+     * When [origin] is supplied (the production confirmation workflow) the original pre-picker session is required
+     * at admission and after the reply; replacing that session on the same client rejects the deletion before send.
+     */
+    suspend fun deleteAccount(
+        idToken: String,
+        challenge: String,
+        origin: AccountDeletionOrigin? = null,
+    ): Result<Unit> = runCatching {
+        val captured = if (origin == null) {
+            captureOperationOrigin(requireReady = true)
+        } else {
+            resolveDeletionOrigin(origin)
+        }
         rpc(
             buildJsonObject {
                 put("t", "account.delete")
@@ -788,9 +844,10 @@ class ConnectClient(
                 put("confirm", true)
             },
             AUTH_TIMEOUT_MS,
-            expectedOrigin = origin,
+            expectedOrigin = captured,
         )
-        clearCreds(origin.clearRequest(), markManualUnlink = true)
+        if (!operationOriginCurrent(captured)) throw staleSession()
+        clearCreds(captured.clearRequest(), markManualUnlink = true)
     }
 
     /** Renames this device on the Connect account (`device.update`). */
@@ -2531,7 +2588,7 @@ class ConnectClient(
                 stoppedCancellation = pre.second
                 if (failure == null && stoppedCancellation == null) {
                     val stageResult = platformLocked(credentialLock) {
-                        hadPendingSignOutMarker = signOutPending || prefs.get(signOutPendingKey) == "1"
+                        hadPendingSignOutMarker = hasSignOutPendingEvidence()
                         val previousResult = try {
                             secrets.readStrict()
                         } catch (t: Throwable) {
@@ -2542,12 +2599,32 @@ class ConnectClient(
                             is SecretReadResult.Unreadable -> previousResult
                             is SecretReadResult.Present -> activeCredentialFromStored(previousResult.value)
                         }
+                        val automaticTokenAuth = attempt.auth == null
+                        val storedMatchesOwned = when (previousActive) {
+                            SecretReadResult.Missing -> ownedCredential == null
+                            is SecretReadResult.Present -> ownedCredential == previousActive.value
+                            else -> false
+                        }
                         if (previousActive is SecretReadResult.Unreadable) {
                             val err = previousActive.error ?: IllegalStateException("secret read failed")
                             log("secret read failed (${err::class.simpleName ?: "error"})")
                             notifySecretStoreFailure("read", err)
                             // Never convert a read failure into absence: abort without writing or clearing the prior login.
                             StageResult.ReadFailed(ConnectException("secret_read_failed", "Stored credential could not be read"))
+                        } else if (automaticTokenAuth && (hadPendingSignOutMarker || !storedMatchesOwned)) {
+                            // Automatic token reconnection may only promote a credential that is still ours in the
+                            // shared slot and not shadowed by a pending invalidation another client established.
+                            StageResult.Rejected(
+                                ConnectException("signed_out", "Signed out during authentication"),
+                                keepPending = hadPendingSignOutMarker,
+                            )
+                        } else if (hadPendingSignOutMarker && !hasAuthoritativePersistentSlot()) {
+                            // A RAM-only fallback cannot resolve a durable pending marker belonging to the persistent
+                            // credential slot; fail closed instead of clearing the marker on promotion.
+                            StageResult.Rejected(
+                                ConnectException("sign_out_pending", "Pending sign-out cannot be resolved without persistent credential storage"),
+                                keepPending = true,
+                            )
                         } else {
                             // A pending sign-out means no credential is eligible for restoration/preservation (H1).
                             previousSecret =
@@ -2598,6 +2675,18 @@ class ConnectClient(
                     when (stageResult) {
                         is StageResult.ReadFailed -> failure = stageResult.error
                         is StageResult.WriteFailed -> throw stageResult.error
+                        is StageResult.Rejected -> {
+                            failure = stageResult.error
+                            if (stageResult.keepPending) {
+                                signOutPending = true
+                                signOutPendingDurable = hasDurablePendingSignOutEvidence() || signOutPendingDurable
+                            } else {
+                                signOutPending = false
+                                signOutPendingDurable = true
+                            }
+                            clearCredentialFieldsLocked()
+                            _ui.value = snapshotUi()
+                        }
                         StageResult.Staged -> Unit
                     }
                     if (failure == null && stagedWritten) {
@@ -2644,6 +2733,8 @@ class ConnectClient(
                                                         val ownershipChanged = finalAccount != accountId
                                                         if (ownershipChanged) clearAccountDependentStateLocked()
                                                         signOutPending = false
+                                                        signOutPendingDurable = true
+                                                        unresolvedPendingSignOut = null
                                                         accountId = finalAccount
                                                         deviceId = finalDevice
                                                         deviceToken = token
@@ -2688,9 +2779,10 @@ class ConnectClient(
                                 } else if (markerClearFailed) {
                                     // Pending-clear marker still shadows the credential: invalidate the replacement fail-closed.
                                     val cleared = runCatching { secrets.clear() }.isSuccess
-                                    if (!cleared) runCatching { secrets.writeTombstone() }
-                                    persistSignOutPendingMarker(currentStoredOwnershipForMarker())
+                                    val tombstoned = if (cleared) false else runCatching { secrets.writeTombstone() }.getOrDefault(false)
+                                    val persisted = persistSignOutPendingMarkerDetailed(currentStoredOwnershipForMarker())
                                     signOutPending = true
+                                    signOutPendingDurable = cleared || tombstoned || persisted.durable
                                     clearCredentialFieldsLocked()
                                     _ui.value = snapshotUi()
                                     rollbackDone = true
@@ -2733,11 +2825,12 @@ class ConnectClient(
         data object Staged : StageResult
         data class ReadFailed(val error: ConnectException) : StageResult
         data class WriteFailed(val error: Throwable) : StageResult
+        data class Rejected(val error: ConnectException, val keepPending: Boolean) : StageResult
     }
 
     private fun shouldPreservePreviousLocked(attempt: AttemptSnapshot): Boolean =
         attempt.auth?.signedOutCancellation != true && signOutEpoch == attempt.epoch &&
-            !signOutPending && prefs.get(signOutPendingKey) != "1"
+            !hasSignOutPendingEvidence()
 
     private sealed interface StoredCredential {
         data class Active(val value: String?) : StoredCredential
@@ -2837,8 +2930,9 @@ class ConnectClient(
         notifySecretStoreFailure("clear", clearResult.exceptionOrNull() ?: IllegalStateException("secret rollback clear failed"))
         val tombstoned = runCatching { secrets.writeTombstone() }.getOrDefault(false)
         if (!tombstoned) log("secret rollback tombstone failed")
-        persistSignOutPendingMarker(currentStoredOwnershipForMarker())
+        val persisted = persistSignOutPendingMarkerDetailed(currentStoredOwnershipForMarker())
         signOutPending = true
+        signOutPendingDurable = tombstoned || persisted.durable
         clearCredentialFieldsLocked()
         _ui.value = snapshotUi()
     }
@@ -2893,16 +2987,18 @@ class ConnectClient(
         }
     }
 
-    private fun clearSecretsWithTombstoneFallback(): Boolean {
+    private data class SecretInvalidationResult(val cleared: Boolean, val invalidated: Boolean)
+
+    private fun clearSecretsWithTombstoneFallback(): SecretInvalidationResult {
         return try {
             secrets.clear()
-            true
+            SecretInvalidationResult(cleared = true, invalidated = true)
         } catch (t: Throwable) {
             log("secret clear failed (${t::class.simpleName ?: "error"})")
             notifySecretStoreFailure("clear", t)
             val tombstoned = runCatching { secrets.writeTombstone() }.getOrDefault(false)
             if (!tombstoned) log("secret tombstone failed")
-            false
+            SecretInvalidationResult(cleared = false, invalidated = tombstoned)
         }
     }
 
@@ -2913,13 +3009,33 @@ class ConnectClient(
     }
 
     private data class PendingSignOutMetadata(
-        val target: PendingSignOutTarget,
+        val targets: Set<PendingSignOutTarget>,
         val manualUnlink: Boolean,
+    )
+
+    private data class PendingMarkerPersistResult(
+        val durable: Boolean,
+        val metadata: PendingSignOutMetadata,
     )
 
     private fun signOutPendingOwnerKey(): String = "$signOutPendingKey.owner"
 
-    private fun isSignOutPendingMarkerPresent(): Boolean = prefs.get(signOutPendingKey) == "1"
+    private fun hasDurablePendingSignOutEvidence(): Boolean =
+        prefs.get(signOutPendingKey) == "1" || prefs.get(signOutPendingOwnerKey()) != null
+
+    private fun hasSignOutPendingEvidence(): Boolean =
+        signOutPending || hasDurablePendingSignOutEvidence()
+
+    private fun hasAuthoritativePersistentSlot(): Boolean =
+        (secrets as? PersistentSecretStoreCapability)?.isPersistent ?: true
+
+    private fun pendingTargetForOwnership(ownership: CredentialOwnership): PendingSignOutTarget =
+        when (ownership) {
+            is CredentialOwnership.Owned ->
+                ownership.active?.let { PendingSignOutTarget.Credential(credentialFingerprint(it)) }
+                    ?: PendingSignOutTarget.Absent
+            CredentialOwnership.Unproven -> PendingSignOutTarget.Unknown
+        }
 
     private fun credentialFingerprint(value: String): String {
         var hash = -0x340D631B7BDDDCDBL // FNV-1a 64-bit offset basis 0xcbf29ce484222325
@@ -2930,49 +3046,142 @@ class ConnectClient(
         return hash.toULong().toString(16).padStart(16, '0')
     }
 
-    private fun encodePendingSignOutOwner(ownership: CredentialOwnership, manualUnlink: Boolean): String? =
-        when (ownership) {
-            is CredentialOwnership.Owned -> {
-                val fingerprint = ownership.active?.let(::credentialFingerprint) ?: "none"
-                "v1:$fingerprint:${if (manualUnlink) "1" else "0"}"
-            }
-            CredentialOwnership.Unproven -> null
+    private fun normalizePendingMetadata(metadata: PendingSignOutMetadata?): PendingSignOutMetadata? {
+        if (metadata == null) return null
+        val targets = linkedSetOf<PendingSignOutTarget>()
+        if (PendingSignOutTarget.Unknown in metadata.targets) targets.add(PendingSignOutTarget.Unknown)
+        val credentials = metadata.targets.filterIsInstance<PendingSignOutTarget.Credential>()
+            .distinctBy { it.fingerprint }
+            .sortedBy { it.fingerprint }
+        targets.addAll(credentials)
+        // Absence is only meaningful when no concrete credential or unknown fail-closed target exists.
+        if (targets.isEmpty() && PendingSignOutTarget.Absent in metadata.targets) {
+            targets.add(PendingSignOutTarget.Absent)
         }
+        if (targets.isEmpty()) return null
+        return PendingSignOutMetadata(targets, metadata.manualUnlink)
+    }
+
+    private fun mergePendingMetadata(
+        first: PendingSignOutMetadata?,
+        second: PendingSignOutMetadata?,
+    ): PendingSignOutMetadata? {
+        if (first == null) return second
+        if (second == null) return first
+        return normalizePendingMetadata(
+            PendingSignOutMetadata(
+                first.targets + second.targets,
+                first.manualUnlink || second.manualUnlink,
+            ),
+        )
+    }
+
+    private fun encodePendingSignOutOwner(metadata: PendingSignOutMetadata): String {
+        val tokens = ArrayList<String>()
+        if (PendingSignOutTarget.Unknown in metadata.targets) tokens.add("unknown")
+        if (PendingSignOutTarget.Absent in metadata.targets) tokens.add("none")
+        metadata.targets.filterIsInstance<PendingSignOutTarget.Credential>()
+            .map { it.fingerprint }
+            .sorted()
+            .forEach { tokens.add(it) }
+        return "v2:${if (metadata.manualUnlink) "1" else "0"}:${tokens.joinToString(",")}"
+    }
 
     private fun parsePendingSignOutMetadata(raw: String?): PendingSignOutMetadata? {
         if (raw == null) return null
         val parts = raw.split(':')
-        if (parts.size != 3 || parts[0] != "v1") return null
-        val target = when (val part = parts[1]) {
-            "none" -> PendingSignOutTarget.Absent
-            else -> {
-                if (part.length != 16 || part.any { it !in '0'..'9' && it !in 'a'..'f' }) return null
-                PendingSignOutTarget.Credential(part)
-            }
-        }
-        val manualUnlink = when (parts[2]) {
+        if (parts.size != 3) return null
+        val manualUnlink = when (parts[2].takeIf { parts[0] == "v1" } ?: parts[1]) {
             "1" -> true
             "0" -> false
             else -> return null
         }
-        return PendingSignOutMetadata(target, manualUnlink)
+        when (parts[0]) {
+            "v1" -> {
+                val target = when (val part = parts[1]) {
+                    "none" -> PendingSignOutTarget.Absent
+                    else -> {
+                        if (part.length != 16 || part.any { it !in '0'..'9' && it !in 'a'..'f' }) return null
+                        PendingSignOutTarget.Credential(part)
+                    }
+                }
+                return PendingSignOutMetadata(setOf(target), manualUnlink)
+            }
+            "v2" -> {
+                val tokenList = parts[2].split(',').filter { it.isNotEmpty() }
+                if (tokenList.isEmpty()) return null
+                val targets = linkedSetOf<PendingSignOutTarget>()
+                for (token in tokenList) {
+                    val target = when (token) {
+                        "unknown" -> PendingSignOutTarget.Unknown
+                        "none" -> PendingSignOutTarget.Absent
+                        else -> {
+                            if (token.length != 16 || token.any { it !in '0'..'9' && it !in 'a'..'f' }) return null
+                            PendingSignOutTarget.Credential(token)
+                        }
+                    }
+                    targets.add(target)
+                }
+                return normalizePendingMetadata(PendingSignOutMetadata(targets, manualUnlink))
+            }
+            else -> return null
+        }
     }
 
-    private fun persistSignOutPendingMarker(
+    /**
+     * Persists crash-recoverable sign-out ownership evidence. The owner metadata and legacy `"1"` marker are separate
+     * durable writes; recovery recognizes either surviving key (including owner-without-marker after an interrupted
+     * write). Existing unresolved targets are preserved/merged so repeated or overlapping operations cannot downgrade
+     * a concrete credential fingerprint to absence/unknown. Returns whether durable recovery evidence covers the
+     * merged targets; false means neither a durable marker/owner nor credential invalidation could be established.
+     */
+    private fun persistSignOutPendingMarkerDetailed(
         ownership: CredentialOwnership = CredentialOwnership.Unproven,
         manualUnlink: Boolean = false,
-    ): Boolean {
+    ): PendingMarkerPersistResult {
         val ownerKey = signOutPendingOwnerKey()
-        val metadata = encodePendingSignOutOwner(ownership, manualUnlink)
-        val ownerOk = if (metadata != null) {
-            runCatching { prefs.putDurable(ownerKey, metadata) }.getOrDefault(false)
-        } else {
-            runCatching { prefs.putDurable(ownerKey, null) }.getOrDefault(false)
+        val existingRaw = runCatching { prefs.get(ownerKey) }.getOrNull()
+        val parsedExisting = parsePendingSignOutMetadata(existingRaw)
+        val existing = when {
+            existingRaw == null -> null
+            parsedExisting != null -> parsedExisting
+            // Malformed/foreign metadata stays fail-closed, never silently treated as absence.
+            else -> PendingSignOutMetadata(setOf(PendingSignOutTarget.Unknown), false)
         }
+        val base = mergePendingMetadata(existing, unresolvedPendingSignOut)
+        val newTarget = pendingTargetForOwnership(ownership)
+        val merged = if (newTarget is PendingSignOutTarget.Unknown && base != null) {
+            // An unproven subsequent operation cannot prove a different target: preserve existing unresolved ownership.
+            base.copy(manualUnlink = base.manualUnlink || manualUnlink)
+        } else {
+            normalizePendingMetadata(
+                mergePendingMetadata(
+                    base,
+                    PendingSignOutMetadata(setOf(newTarget), manualUnlink),
+                ),
+            ) ?: base?.copy(manualUnlink = base.manualUnlink || manualUnlink)
+                ?: PendingSignOutMetadata(setOf(PendingSignOutTarget.Unknown), manualUnlink)
+        }
+        unresolvedPendingSignOut = merged
+        val metadata = encodePendingSignOutOwner(merged)
+        val ownerOk = runCatching { prefs.putDurable(ownerKey, metadata) }.getOrDefault(false)
         if (!ownerOk) log("sign-out owner metadata write failed")
         val markerOk = runCatching { prefs.putDurable(signOutPendingKey, "1") }.getOrDefault(false)
         if (!markerOk) log("sign-out marker write failed")
-        return markerOk && (metadata == null || ownerOk)
+        val markerPresent = markerOk || runCatching { prefs.get(signOutPendingKey) == "1" }.getOrDefault(false)
+        val existingCoversMerged = existingRaw != null && when {
+            parsedExisting == null -> true
+            else -> merged.targets.all { it in parsedExisting.targets } &&
+                (!merged.manualUnlink || parsedExisting.manualUnlink)
+        }
+        // A successful owner write is self-sufficient evidence (init checks owner even without marker). Existing
+        // covering metadata or a marker-only legacy fail-closed state also protects the slot; a failed owner write
+        // with old non-covering metadata does not.
+        val durable = ownerOk || existingCoversMerged ||
+            (existingRaw == null && markerPresent) ||
+            (markerPresent && merged.targets == setOf(PendingSignOutTarget.Unknown))
+        if (!durable) log("sign-out pending recovery evidence was not durably established")
+        return PendingMarkerPersistResult(durable, merged)
     }
 
     private fun clearSignOutPendingMarker(): Boolean {
@@ -2983,11 +3192,12 @@ class ConnectClient(
         }
         val ownerOk = runCatching { prefs.putDurable(signOutPendingOwnerKey(), null) }.getOrDefault(false)
         if (!ownerOk) log("sign-out owner metadata clear failed")
+        if (ownerOk) unresolvedPendingSignOut = null
         return ownerOk
     }
 
     private fun clearSignOutPendingMarkerIfPresent(): Boolean {
-        if (!signOutPending && !isSignOutPendingMarkerPresent() && prefs.get(signOutPendingOwnerKey()) == null) return true
+        if (!hasSignOutPendingEvidence()) return true
         return clearSignOutPendingMarker()
     }
 
@@ -2995,32 +3205,43 @@ class ConnectClient(
         storedActiveCredentialForOwnership() ?: CredentialOwnership.Unproven
 
     /**
-     * Ownership-safe restart recovery for a pending sign-out. Called under [credentialLock] when the marker is
-     * present. Returns a replacement credential to restore when storage now belongs to a different owner; never
-     * deletes a credential that does not match the recorded target.
+     * Ownership-safe restart recovery for a pending sign-out. Called under [credentialLock] when marker or owner
+     * evidence is present. Returns a replacement credential to restore when storage now belongs to a different owner;
+     * never deletes a credential that does not match the recorded target. A RAM-only fallback store is not
+     * authoritative for a durable persistent slot and never resolves/clears recovery evidence.
      */
     private fun recoverPendingSignOutLocked(): String? {
-        val metadata = parsePendingSignOutMetadata(prefs.get(signOutPendingOwnerKey()))
-        val read = runCatching { secrets.readStrict() }.getOrElse { SecretReadResult.Unreadable(it) }
-        fun clearMarkerAndWriteManual(): Boolean {
-            if (metadata?.manualUnlink == true) runCatching { prefs.put(KEY_MANUAL_UNLINK, "1") }
+        val rawOwner = prefs.get(signOutPendingOwnerKey())
+        val metadata = parsePendingSignOutMetadata(rawOwner)
+        val manualUnlink = metadata?.manualUnlink == true
+        fun clearMarkerAndWriteManual(manual: Boolean): Boolean {
+            if (manual) runCatching { prefs.put(KEY_MANUAL_UNLINK, "1") }
             val markerCleared = clearSignOutPendingMarker()
             signOutPending = !markerCleared
+            signOutPendingDurable = if (markerCleared) true else hasDurablePendingSignOutEvidence()
             return markerCleared
         }
+        if (!hasAuthoritativePersistentSlot()) {
+            log("pending sign-out recovery deferred: secret store is not persistent")
+            signOutPending = true
+            signOutPendingDurable = hasDurablePendingSignOutEvidence()
+            return null
+        }
+        val read = runCatching { secrets.readStrict() }.getOrElse { SecretReadResult.Unreadable(it) }
         fun resolveWithoutActive(): String? {
-            val cleared = clearSecretsWithTombstoneFallback()
-            if (cleared) {
-                clearMarkerAndWriteManual()
+            val invalidation = clearSecretsWithTombstoneFallback()
+            if (invalidation.cleared) {
+                clearMarkerAndWriteManual(manualUnlink)
             } else {
-                persistSignOutPendingMarker(CredentialOwnership.Owned(null), metadata?.manualUnlink == true)
+                val persisted = persistSignOutPendingMarkerDetailed(CredentialOwnership.Owned(null), manualUnlink)
                 signOutPending = true
+                signOutPendingDurable = persisted.durable || invalidation.invalidated
             }
             return null
         }
         when (read) {
             SecretReadResult.Missing -> {
-                clearMarkerAndWriteManual()
+                clearMarkerAndWriteManual(manualUnlink)
                 return null
             }
             is SecretReadResult.Unreadable -> {
@@ -3028,6 +3249,7 @@ class ConnectClient(
                 log("pending sign-out read failed (${err::class.simpleName ?: "error"})")
                 notifySecretStoreFailure("read", err)
                 signOutPending = true
+                signOutPendingDurable = hasDurablePendingSignOutEvidence()
                 return null
             }
             is SecretReadResult.Present -> {
@@ -3040,44 +3262,49 @@ class ConnectClient(
                         log("pending sign-out read failed (${err::class.simpleName ?: "error"})")
                         notifySecretStoreFailure("read", err)
                         signOutPending = true
+                        signOutPendingDurable = hasDurablePendingSignOutEvidence()
                         null
                     }
                     is SecretReadResult.Present -> {
                         val activeValue = active.value
                         if (isSecretStoreTombstone(activeValue)) return resolveWithoutActive()
-                        val target = metadata?.target ?: PendingSignOutTarget.Unknown
-                        val matchesTarget = when (target) {
-                            is PendingSignOutTarget.Credential ->
-                                credentialFingerprint(activeValue) == target.fingerprint
-                            PendingSignOutTarget.Absent -> false
-                            PendingSignOutTarget.Unknown -> false
+                        val targets = metadata?.targets ?: setOf(PendingSignOutTarget.Unknown)
+                        val activeFingerprint = credentialFingerprint(activeValue)
+                        val matchesTarget = targets.any {
+                            it is PendingSignOutTarget.Credential && it.fingerprint == activeFingerprint
                         }
+                        val targetUnknown = metadata == null || PendingSignOutTarget.Unknown in targets
                         when {
                             matchesTarget -> {
-                                if (metadata?.manualUnlink == true) runCatching { prefs.put(KEY_MANUAL_UNLINK, "1") }
-                                val cleared = clearSecretsWithTombstoneFallback()
-                                if (cleared) {
-                                    signOutPending = !clearSignOutPendingMarker()
+                                if (manualUnlink) runCatching { prefs.put(KEY_MANUAL_UNLINK, "1") }
+                                val invalidation = clearSecretsWithTombstoneFallback()
+                                if (invalidation.cleared) {
+                                    val markerCleared = clearSignOutPendingMarker()
+                                    signOutPending = !markerCleared
+                                    signOutPendingDurable = true
                                 } else {
-                                    persistSignOutPendingMarker(
+                                    val persisted = persistSignOutPendingMarkerDetailed(
                                         CredentialOwnership.Owned(activeValue),
-                                        metadata?.manualUnlink == true,
+                                        manualUnlink,
                                     )
                                     signOutPending = true
+                                    signOutPendingDurable = persisted.durable || invalidation.invalidated
                                 }
                                 null
                             }
-                            target == PendingSignOutTarget.Unknown -> {
-                                // Legacy marker without ownership metadata: fail closed without deleting an
+                            targetUnknown -> {
+                                // Legacy/unparseable/incomplete ownership metadata: fail closed without deleting an
                                 // unidentifiable credential (it could already be a replacement).
                                 signOutPending = true
+                                signOutPendingDurable = hasDurablePendingSignOutEvidence()
                                 null
                             }
                             else -> {
-                                // A different credential is now stored: preserve it, clear the stale marker and
-                                // restore the replacement login.
+                                // A different credential is now stored: preserve it, clear the stale pending evidence
+                                // and restore the replacement login.
                                 val markerCleared = clearSignOutPendingMarker()
                                 signOutPending = !markerCleared
+                                signOutPendingDurable = true
                                 activeValue
                             }
                         }
@@ -3164,50 +3391,92 @@ class ConnectClient(
             applied = true
             closedSession = session.value
             var pending = false
+            var pendingDurable = signOutPendingDurable
             platformLocked(credentialLock) {
                 val ownership = request.ownership
                 val ownershipOwned = ownership as? CredentialOwnership.Owned
                 val stored = storedActiveCredentialForOwnership()
                 val storedOwned = stored as? CredentialOwnership.Owned
-                val hadPendingSignOutMarker = signOutPending || isSignOutPendingMarkerPresent() ||
-                    prefs.get(signOutPendingOwnerKey()) != null
+                val hadPendingSignOutMarker = hasSignOutPendingEvidence()
+                val localPendingFingerprints = unresolvedPendingSignOut?.targets
+                    ?.filterIsInstance<PendingSignOutTarget.Credential>()
+                    ?.map { it.fingerprint }
+                    ?.toSet()
+                    .orEmpty()
+                val storedMatchesLocalPending = storedOwned?.active?.let { credentialFingerprint(it) in localPendingFingerprints } == true
                 when {
                     stored == null -> {
                         log("credential clear deferred: stored credential unreadable")
-                        persistSignOutPendingMarker(ownership, markManualUnlink)
+                        val persisted = persistSignOutPendingMarkerDetailed(ownership, markManualUnlink)
                         pending = true
+                        if (persisted.durable) {
+                            pendingDurable = true
+                        } else {
+                            // No durable marker/owner could be established: invalidate the shared credential directly
+                            // as the remaining fail-closed fallback, and report honestly if that also fails.
+                            val invalidated = runCatching { secrets.writeTombstone() }.getOrDefault(false)
+                            if (!invalidated) log("credential clear deferred: no durable recovery evidence could be established")
+                            pendingDurable = invalidated
+                        }
                     }
                     ownershipOwned == null || storedOwned == null -> {
                         log("credential clear deferred: credential ownership unprovable")
-                        persistSignOutPendingMarker(ownership, markManualUnlink)
+                        val persisted = persistSignOutPendingMarkerDetailed(ownership, markManualUnlink)
                         pending = true
+                        if (persisted.durable) {
+                            pendingDurable = true
+                        } else {
+                            val invalidated = runCatching { secrets.writeTombstone() }.getOrDefault(false)
+                            if (!invalidated) log("credential clear deferred: no durable recovery evidence could be established")
+                            pendingDurable = invalidated
+                        }
                     }
-                    storedOwned.active != ownershipOwned.active -> {
+                    storedOwned.active != ownershipOwned.active &&
+                        !(ownershipOwned.active == null && storedMatchesLocalPending) -> {
                         log("credential clear skipped: durable credential belongs to a newer owner")
                         // Preserve the newer credential and its shared preferences/sign-out state.
-                        pending = signOutPending || isSignOutPendingMarkerPresent()
+                        pending = hasSignOutPendingEvidence()
+                        pendingDurable = if (pending) {
+                            hasDurablePendingSignOutEvidence() || signOutPendingDurable
+                        } else {
+                            true
+                        }
                     }
                     else -> {
                         // Ownership proven under the shared credential lock.
-                        val cleared = clearSecretsWithTombstoneFallback()
+                        val invalidation = clearSecretsWithTombstoneFallback()
                         val markerCleared = when {
-                            !cleared -> {
-                                persistSignOutPendingMarker(ownership, markManualUnlink)
+                            !invalidation.cleared -> {
+                                val persisted = persistSignOutPendingMarkerDetailed(ownership, markManualUnlink)
+                                pendingDurable = persisted.durable || invalidation.invalidated
                                 false
                             }
-                            hadPendingSignOutMarker -> clearSignOutPendingMarker()
-                            else -> true
+                            hadPendingSignOutMarker -> {
+                                val ok = clearSignOutPendingMarker()
+                                if (!ok) pendingDurable = hasDurablePendingSignOutEvidence() || invalidation.invalidated
+                                ok
+                            }
+                            else -> {
+                                pendingDurable = invalidation.invalidated
+                                true
+                            }
                         }
                         runCatching { prefs.put(KEY_PROFILE_NAME, null) }
                         runCatching { prefs.put(KEY_PROFILE_EMAIL, null) }
                         // An explicit unlink must not auto-link again on the next launch: the Google button stays.
                         // Written only while ownership was just proven, under the same lock as credential deletion.
                         if (markManualUnlink) runCatching { prefs.put(KEY_MANUAL_UNLINK, "1") }
-                        pending = !cleared || !markerCleared
+                        pending = !invalidation.cleared || !markerCleared
+                        if (pending) {
+                            if (hasDurablePendingSignOutEvidence() || invalidation.invalidated) pendingDurable = true
+                        } else {
+                            pendingDurable = true
+                        }
                     }
                 }
             }
             signOutPending = pending
+            signOutPendingDurable = if (pending) pendingDurable else true
             // Do not bump sessionGen mid-session: runSession/teardown own that generation for pending RPC cleanup.
             clearCredentialFieldsLocked()
             _ui.value = snapshotUi()
@@ -3337,6 +3606,7 @@ class ConnectClient(
             pairExpiresTs = pairExpiresTs,
             pendingPairConfirm = pendingPairConfirm,
             signOutPending = signOutPending,
+            signOutPendingDurable = signOutPendingDurable,
         )
     }
 
