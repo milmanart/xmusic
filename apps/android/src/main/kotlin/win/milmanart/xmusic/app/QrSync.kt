@@ -51,7 +51,10 @@ fun parseYtSyncUri(raw: String): YtSyncPayload? = runCatching {
     val sid = params["s"]?.trim()?.takeIf { it.isNotEmpty() } ?: return null
     val keyB64 = params["k"]?.trim()?.takeIf { it.isNotEmpty() } ?: return null
     val key = Base64.getUrlDecoder().decode(keyB64)
-    if (key.size != 32) return null
+    if (key.size != 32) {
+        key.fill(0)
+        return null
+    }
     YtSyncPayload(deviceId = deviceId, sid = sid, key = key)
 }.getOrNull()
 
@@ -67,6 +70,8 @@ fun createYtSyncOffer(deviceId: String): YtSyncOffer {
     return YtSyncOffer(deviceId, sid, key, "xmusic://yt-sync?d=$deviceId&s=$sid&k=${encoder.encodeToString(key)}")
 }
 
+private const val MAX_YT_SYNC_CIPHERTEXT_BYTES = MAX_YOUTUBE_COOKIE_BYTES + 64
+
 /** AES-256-GCM encrypts this phone's YouTube Music cookies for one sender/receiver pair, session ID and challenge. */
 fun sealYtSync(
     key: ByteArray,
@@ -81,7 +86,12 @@ fun sealYtSync(
     val cipher = Cipher.getInstance("AES/GCM/NoPadding")
     cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(128, nonce))
     cipher.updateAAD("$sid:$senderDeviceId:$receiverDeviceId:$challenge".toByteArray(Charsets.UTF_8))
-    val ct = cipher.doFinal(cookieHeader.toByteArray(Charsets.UTF_8))
+    val plainBytes = cookieHeader.toByteArray(Charsets.UTF_8)
+    val ct = try {
+        cipher.doFinal(plainBytes)
+    } finally {
+        plainBytes.fill(0)
+    }
     val enc = Base64.getUrlEncoder().withoutPadding()
     return enc.encodeToString(nonce) to enc.encodeToString(ct)
 }
@@ -95,24 +105,47 @@ fun decryptYtSync(
     challenge: String,
     nonceB64: String,
     ctB64: String,
+): String = decryptYtSyncObserved(key, sid, senderDeviceId, myDeviceId, challenge, nonceB64, ctB64) { }
+
+internal fun decryptYtSyncObserved(
+    key: ByteArray,
+    sid: String,
+    senderDeviceId: String,
+    myDeviceId: String,
+    challenge: String,
+    nonceB64: String,
+    ctB64: String,
+    observePlainBytes: (ByteArray) -> Unit,
 ): String {
     require(key.size == 32) { tr("Неверный ключ шифрования", "Invalid encryption key") }
+    val nonceRaw = nonceB64.trim()
+    val ctRaw = ctB64.trim()
+    val maxEncodedChars = ((MAX_YT_SYNC_CIPHERTEXT_BYTES.toLong() + 2L) / 3L) * 4L
+    require(nonceRaw.length <= 32 && ctRaw.length.toLong() <= maxEncodedChars) {
+        tr("Повреждённые данные сессии", "Corrupted session data")
+    }
     val dec = Base64.getUrlDecoder()
-    val nonce = dec.decode(nonceB64.trim())
-    val ct = dec.decode(ctB64.trim())
-    require(nonce.size == 12 && ct.size >= 16) {
+    val nonce = dec.decode(nonceRaw)
+    val ct = dec.decode(ctRaw)
+    require(nonce.size == 12 && ct.size in 16..MAX_YT_SYNC_CIPHERTEXT_BYTES) {
         tr("Повреждённые данные сессии", "Corrupted session data")
     }
     val cipher = Cipher.getInstance("AES/GCM/NoPadding")
     cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(128, nonce))
     cipher.updateAAD("$sid:$senderDeviceId:$myDeviceId:$challenge".toByteArray(Charsets.UTF_8))
-    val plain = String(cipher.doFinal(ct), Charsets.UTF_8)
-    val sanitized = sanitizeYouTubeCookieHeader(plain)
-        ?: throw IllegalArgumentException(tr("В ответе нет кук YouTube Music", "The response has no YouTube Music cookies"))
-    require(hasYouTubeSessionCookie(sanitized)) {
-        tr("В ответе нет кук YouTube Music", "The response has no YouTube Music cookies")
+    val plainBytes = cipher.doFinal(ct)
+    try {
+        observePlainBytes(plainBytes)
+        val plain = String(plainBytes, Charsets.UTF_8)
+        val sanitized = sanitizeYouTubeCookieHeader(plain)
+            ?: throw IllegalArgumentException(tr("В ответе нет кук YouTube Music", "The response has no YouTube Music cookies"))
+        require(hasYouTubeSessionCookie(sanitized)) {
+            tr("В ответе нет кук YouTube Music", "The response has no YouTube Music cookies")
+        }
+        return sanitized
+    } finally {
+        plainBytes.fill(0)
     }
-    return sanitized
 }
 
 /** Opens Google Play Services' no-permission QR scanner UI and returns the raw scanned string. */

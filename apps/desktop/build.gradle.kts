@@ -10,6 +10,18 @@ plugins {
     alias(libs.plugins.kotlin.serialization)
 }
 
+/** Reads the `MODULES="..."` line from a jlink runtime's `release` file and requires [module] to be present. */
+fun requireRuntimeModule(runtimeDir: File, module: String, context: String) {
+    val releaseFile = File(runtimeDir, "release")
+    check(releaseFile.isFile) { "$context: runtime release file is missing: ${releaseFile.absolutePath}" }
+    val modulesLine = releaseFile.readLines(Charsets.UTF_8).firstOrNull { it.startsWith("MODULES=") }
+        ?: error("$context: runtime release file has no MODULES entry")
+    val modules = modulesLine.removePrefix("MODULES=").trim().trim('"').split(' ').filter { it.isNotEmpty() }.toSet()
+    check(module in modules) {
+        "$context: release runtime is missing required module $module (found ${modules.size} modules)"
+    }
+}
+
 kotlin {
     jvm("desktop")
 
@@ -137,9 +149,11 @@ compose.desktop {
             jvmArgs.add("-Djavax.net.ssl.trustStoreType=Windows-ROOT")
         }
         nativeDistributions {
-            // jpackage trims the runtime; SunMSCAPI (Windows-ROOT trust store configured above) is not detected
-            // automatically and must be part of the image on Windows.
-            if (isWindowsHost) modules("jdk.crypto.mscapi")
+            // jpackage trims the runtime; DesktopGoogleAuth uses com.sun.net.httpserver (jdk.httpserver) and
+            // SunMSCAPI (Windows-ROOT trust store configured above) is not detected automatically on Windows.
+            val runtimeModules = mutableListOf("jdk.httpserver")
+            if (isWindowsHost) runtimeModules += "jdk.crypto.mscapi"
+            modules(*runtimeModules.toTypedArray())
         }
     }
 }
@@ -342,13 +356,14 @@ val stageReleaseAppImage by tasks.registering(Sync::class) {
 val verifyReleaseAppImage by tasks.registering {
     group = "verification"
     description = "Validates the relocatable release app image (relative paths, no build/repo leakage, jars present)."
-    dependsOn(stageReleaseAppImage)
+    dependsOn(stageReleaseAppImage, "stageReleaseRuntime")
     inputs.property("releaseVersion", releaseVersion)
     inputs.property("requireReleaseNative", requireReleaseNative)
     inputs.property("repoRoot", releaseRepoRootPath)
     doLast {
         val appDir = releaseAppDir.get().asFile
         check(appDir.isDirectory) { "verifyReleaseAppImage: app directory is missing: $appDir" }
+        requireRuntimeModule(releaseRuntimeDir.get().asFile, "jdk.httpserver", "verifyReleaseAppImage")
         val argfile = File(appDir, "jvmArgs.txt")
         check(argfile.isFile) { "verifyReleaseAppImage: jvmArgs.txt is missing" }
         val bytes = argfile.readBytes()
@@ -533,6 +548,7 @@ val releaseRuntimeModules: List<String> = buildList {
             "java.xml",
             "jdk.charsets",
             "jdk.crypto.ec",
+            "jdk.httpserver",
             "jdk.localedata",
             "jdk.unsupported",
             "jdk.zipfs",
@@ -574,6 +590,7 @@ val stageReleaseRuntime by tasks.registering {
         if (result.exitValue != 0) {
             error("stageReleaseRuntime: jlink failed with exit code ${result.exitValue}")
         }
+        requireRuntimeModule(outDir, "jdk.httpserver", "stageReleaseRuntime")
         val runtimeBin = File(outDir, "bin")
         val javaExeName = if (isWindowsHost) "java.exe" else "java"
         val javaExe = File(runtimeBin, javaExeName)

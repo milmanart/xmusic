@@ -25,8 +25,9 @@ import java.util.concurrent.atomic.AtomicBoolean
  * Desktop side of the E2EE YouTube Music session transfer (`yt.sync.req` / `yt.sync.res` / `yt.sync.ack`):
  *
  * - **Sender (PC -> Phone):** [show] offers a short-lived QR (`ui`), seals the stored cookies for the one device
- *   that scans it and wipes the one-time key on [cancel]/expiry. Expiry drops the URI and wipes the key while the
- *   sheet shows "Code expired"; late operations from an old offer can never send data to a later recipient.
+ *   that scans it and wipes the one-time key immediately when that request copies it for sealing (and on
+ *   [cancel]/expiry). Expiry drops the URI and wipes the key while the sheet shows "Code expired"; late operations
+ *   from an old offer can never send data to a later recipient.
  * - **Receiver (Phone -> PC):** [receiveFromUri] parses a phone QR, checks the live linked/ready Connect session and
  *   ticket, asks the phone for the sealed session, decrypts it locally and hands the cookie header to
  *   [onCookiesReceived]. Failures are reduced to fixed localized messages and stable ACK categories.
@@ -252,6 +253,8 @@ open class DesktopYtSyncHost(
             // own copy, so a cancel or refresh that wipes the offer's key cannot clear the material mid-seal.
             deviceId = h.deviceId
             key = h.key.copyOf()
+            // Strictly single-use: wipe the offer's key as soon as the one-shot seal job owns its copy.
+            h.key.fill(0)
             token = h
             generation = offerGeneration
             sent = true
@@ -424,6 +427,6 @@ open class DesktopYtSyncHost(
         MessageDigest.isEqual(a.toByteArray(Charsets.UTF_8), b.toByteArray(Charsets.UTF_8))
 
     private companion object {
-        const val TTL_MS = 180_000L
+        const val TTL_MS = 90_000L
     }
 }

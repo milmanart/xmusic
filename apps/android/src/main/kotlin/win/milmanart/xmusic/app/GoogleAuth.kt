@@ -9,19 +9,28 @@ import androidx.credentials.exceptions.NoCredentialException
 import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
 import com.google.android.libraries.identity.googleid.GoogleIdTokenParsingException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import win.milmanart.xmusic.connect.GoogleIdTokenVerifier
 import win.milmanart.xmusic.tr
 import win.milmanart.xmusic.xlog
 
 private const val WEB_CLIENT_ID = "305808898597-vogmsg7b0vagcohsrtk1nk3kbepu4ugj.apps.googleusercontent.com"
+private val googleIdTokenVerifier by lazy { GoogleIdTokenVerifier() }
 
 /**
  * Signs in with Google via Android Credential Manager and returns an OpenID ID token targeting the xMusic Web OAuth
- * client (validated on the Connect broker via RS256). Never logs the token.
+ * client. The token is strictly verified locally (RS256/JWKS, issuer/audience/azp/nonce/exp/iat/subject, duplicate-key
+ * and UTF-8 checks) before returning; the Connect broker remains an independent verifier. Never logs the token.
  */
 suspend fun signInWithGoogle(activity: ComponentActivity, nonce: String? = null): Result<String> {
+    val expectedNonce = nonce?.trim().orEmpty()
+    if (expectedNonce.isEmpty()) {
+        return Result.failure(IllegalStateException(tr("Некорректный запрос входа", "Invalid sign-in request")))
+    }
     val cm = CredentialManager.create(activity)
     val builder = GetSignInWithGoogleOption.Builder(WEB_CLIENT_ID)
-    if (!nonce.isNullOrBlank()) builder.setNonce(nonce)
+    builder.setNonce(expectedNonce)
     val opt = builder.build()
     val req = GetCredentialRequest.Builder().addCredentialOption(opt).build()
     return try {
@@ -31,7 +40,15 @@ suspend fun signInWithGoogle(activity: ComponentActivity, nonce: String? = null)
         if (tok.isEmpty()) {
             Result.failure(IllegalStateException(tr("Пустой токен Google", "Empty Google token")))
         } else {
-            Result.success(tok)
+            val verified = withContext(Dispatchers.IO) {
+                googleIdTokenVerifier.verify(tok, WEB_CLIENT_ID, expectedNonce)
+            }
+            if (verified) {
+                Result.success(tok)
+            } else {
+                xlog("connect: google token verification failed")
+                Result.failure(IllegalStateException(tr("Не удалось проверить токен Google", "Could not verify Google token")))
+            }
         }
     } catch (_: GetCredentialCancellationException) {
         // A sentinel: the UI compares the message to skip the toast, so it is not translated.

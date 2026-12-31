@@ -99,6 +99,21 @@ class QrSyncTest {
         val huge = "SAPISID=s1; __Secure-3PAPISID=s2; pad=" + "x".repeat(MAX_YOUTUBE_COOKIE_BYTES + 1)
         val (hugeNonce, hugeCt) = sealYtSync(offer.key, offer.sid, "d_phone42", "d_phone7", challenge, huge)
         assertFailsWith<Throwable> { decryptYtSync(offer.key, offer.sid, "d_phone42", "d_phone7", challenge, hugeNonce, hugeCt) }
+
+        val (noSessionNonce, noSessionCt) = sealYtSync(offer.key, offer.sid, "d_phone42", "d_phone7", challenge, "PREF=abc")
+        assertFailsWith<Throwable> { decryptYtSync(offer.key, offer.sid, "d_phone42", "d_phone7", challenge, noSessionNonce, noSessionCt) }
+
+        var rawPlain: ByteArray? = null
+        var plainCopy: ByteArray? = null
+        val wiped = decryptYtSyncObserved(offer.key, offer.sid, "d_phone42", "d_phone7", challenge, nonce, ct) { raw ->
+            rawPlain = raw
+            plainCopy = raw.copyOf()
+        }
+        assertEquals(clean, wiped)
+        val rawBytes = assertNotNull(rawPlain)
+        val observedCopy = assertNotNull(plainCopy)
+        assertTrue(rawBytes.all { it == 0.toByte() }, "decrypted plaintext bytes must be zeroed")
+        assertContentEquals(observedCopy, dirty.toByteArray(Charsets.UTF_8))
     }
 
     @Test

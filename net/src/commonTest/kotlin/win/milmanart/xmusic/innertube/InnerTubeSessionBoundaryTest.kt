@@ -322,5 +322,138 @@ class InnerTubeSessionBoundaryTest {
             http.close()
         }
     }
-}
+    @Test
+    fun authenticatedPlayerResponse401NotifiesUnauthorizedOnce() = runBlocking {
+        var playerCalls = 0
+        val engine = MockEngine { request ->
+            val path = request.url.encodedPath
+            when {
+                path == "/iframe_api" -> respond(
+                    "www.youtube.com/s/player/abc123DEF45/tv-player-ias.vflset/tv-player-ias.js",
+                    HttpStatusCode.OK,
+                )
+                path.startsWith("/s/player/") -> respond("signatureTimestamp: 20000;", HttpStatusCode.OK)
+                path.endsWith("/music/get_search_suggestions") -> respond(
+                    """{"responseContext":{"visitorData":"VDtest"}}""",
+                    HttpStatusCode.OK,
+                    jsonHeaders(),
+                )
+                path.endsWith("/player") -> {
+                    playerCalls++
+                    respond("", HttpStatusCode.Unauthorized)
+                }
+                else -> respond("{}", HttpStatusCode.OK, jsonHeaders())
+            }
+        }
+        val http = HttpClient(engine)
+        try {
+            val yt = InnerTube(http, null, FakeSolver())
+            var callbacks = 0
+            yt.onUnauthorized = { callbacks++ }
+            yt.setCookie("SAPISID=sid; __Secure-3PAPISID=psid")
+            assertTrue(runCatching { yt.stream("vid401Auth01", Quality.HIGH, AudioTier.HIGH) }.isFailure)
+            assertTrue(playerCalls >= 1, "authenticated player call must reach /player")
+            assertEquals(1, callbacks, "authenticated player 401 must notify once")
+            assertTrue(runCatching { yt.stream("vid401Auth02", Quality.HIGH, AudioTier.HIGH) }.isFailure)
+            assertEquals(1, callbacks, "401 notifications must stay debounced")
 
+            yt.setCookie(null)
+            assertTrue(runCatching { yt.stream("vid401Guest1", Quality.HIGH, AudioTier.HIGH) }.isFailure)
+            assertEquals(1, callbacks, "guest player 401 must not raise the authenticated unauthorized callback")
+        } finally {
+            http.close()
+        }
+    }
+
+    @Test
+    fun authenticatedRemixRejectsRedirectWithoutFollowingOrLeakingCookie() = runBlocking {
+        data class Seen(val host: String, val path: String, val cookie: String?)
+        val seen = ArrayList<Seen>()
+        val engine = MockEngine { request ->
+            val path = request.url.encodedPath
+            seen += Seen(request.url.host, path, request.headers[HttpHeaders.Cookie])
+            when {
+                path.endsWith("/music/get_search_suggestions") -> respond(
+                    """{"responseContext":{"visitorData":"VDtest"}}""",
+                    HttpStatusCode.OK,
+                    jsonHeaders(),
+                )
+                path.endsWith("/account/account_menu") -> respond(
+                    "",
+                    HttpStatusCode.Found,
+                    headersOf(HttpHeaders.Location, "https://evil.example/steal"),
+                )
+                else -> respond("{}", HttpStatusCode.OK, jsonHeaders())
+            }
+        }
+        val redirecting = HttpClient(engine) { followRedirects = true }
+        val safe = HttpClient(engine) { followRedirects = false }
+        try {
+            val yt = InnerTube(redirecting, httpNoRedirect = safe)
+            yt.setCookie("SAPISID=sid; __Secure-3PAPISID=psid")
+            assertTrue(runCatching { yt.accountInfo() }.isFailure, "302 response must fail closed")
+            val accountRequests = seen.filter { it.path.endsWith("/account/account_menu") }
+            assertEquals(1, accountRequests.size, "redirect must not be followed")
+            assertEquals("music.youtube.com", accountRequests.single().host)
+            assertTrue(accountRequests.single().cookie.orEmpty().contains("SAPISID=sid"))
+            assertTrue(seen.none { it.host == "evil.example" }, "Cookie must never be forwarded cross-host")
+        } finally {
+            redirecting.close()
+            safe.close()
+        }
+    }
+
+    @Test
+    fun authenticatedPlayerRejectsRedirectWithoutFollowingOrLeakingCookie() = runBlocking {
+        data class Seen(val host: String, val path: String, val cookie: String?)
+        val seen = ArrayList<Seen>()
+        val engine = MockEngine { request ->
+            val path = request.url.encodedPath
+            seen += Seen(request.url.host, path, request.headers[HttpHeaders.Cookie])
+            when {
+                path == "/iframe_api" -> respond(
+                    "www.youtube.com/s/player/abc123DEF45/tv-player-ias.vflset/tv-player-ias.js",
+                    HttpStatusCode.OK,
+                )
+                path.startsWith("/s/player/") -> respond("signatureTimestamp: 20000;", HttpStatusCode.OK)
+                path.endsWith("/music/get_search_suggestions") -> respond(
+                    """{"responseContext":{"visitorData":"VDtest"}}""",
+                    HttpStatusCode.OK,
+                    jsonHeaders(),
+                )
+                path.endsWith("/player") -> respond(
+                    "",
+                    HttpStatusCode.Found,
+                    headersOf(HttpHeaders.Location, "https://evil.example/steal"),
+                )
+                else -> respond("{}", HttpStatusCode.OK, jsonHeaders())
+            }
+        }
+        val redirecting = HttpClient(engine) { followRedirects = true }
+        val safe = HttpClient(engine) { followRedirects = false }
+        try {
+            val yt = InnerTube(redirecting, null, FakeSolver(), httpNoRedirect = safe)
+            yt.setCookie("SAPISID=sid; __Secure-3PAPISID=psid")
+            assertTrue(runCatching { yt.stream("vidRedirect1", Quality.HIGH, AudioTier.HIGH) }.isFailure)
+            val playerRequests = seen.filter { it.path.endsWith("/player") }
+            assertTrue(playerRequests.isNotEmpty(), "player endpoint must be called")
+            assertTrue(
+                playerRequests.all { it.host == "www.youtube.com" || it.host == "music.youtube.com" },
+                "player redirect must not be followed: ${playerRequests.map { it.host }}",
+            )
+            assertTrue(
+                playerRequests.any { it.cookie.orEmpty().contains("SAPISID=sid") },
+                "authenticated player request must carry the cookie on the original host",
+            )
+            assertTrue(
+                playerRequests.filter { it.cookie.orEmpty().contains("SAPISID=sid") }
+                    .all { it.host == "www.youtube.com" || it.host == "music.youtube.com" },
+                "cookie must only be sent to the original YouTube hosts",
+            )
+            assertTrue(seen.none { it.host == "evil.example" }, "Cookie must never be forwarded cross-host")
+        } finally {
+            redirecting.close()
+            safe.close()
+        }
+    }
+}

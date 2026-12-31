@@ -53,6 +53,39 @@ import win.milmanart.xmusic.ui.ModelsDevCard
 import win.milmanart.xmusic.ui.PersonalizationSettingsCard
 import win.milmanart.xmusic.xlog
 
+/**
+ * Holds the backup password between the password dialog and the SAF picker result. The pending copy is zeroed
+ * on every exit path (picker cancellation or completion) so a cancelled file pick cannot leave it in memory.
+ */
+internal class PendingBackupPassword {
+    private var value: CharArray? = null
+
+    fun set(password: CharArray) {
+        clear()
+        value = password
+    }
+
+    fun consume(uriPresent: Boolean): CharArray? {
+        val pw = value
+        value = null
+        if (!uriPresent || pw == null) {
+            pw?.fill('\u0000')
+            return null
+        }
+        return pw
+    }
+
+    fun clear() {
+        value?.fill('\u0000')
+        value = null
+    }
+}
+
+/** Telemetry for failed analytics backup operations: class name only, never raw exception messages. */
+internal fun backupFailureTelemetryPayload(err: Throwable) = buildJsonObject {
+    put("errorType", err::class.simpleName)
+}
+
 class MainActivity : ComponentActivity() {
     private var focusPrewarm: Job? = null
     private val notifPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -63,11 +96,10 @@ class MainActivity : ComponentActivity() {
             payload = buildJsonObject { put("granted", granted) },
         )
     }
-    private var pendingBackupPassword: CharArray? = null
+    private val pendingBackupPassword = PendingBackupPassword()
     private val exportBackupLauncher = registerForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
-        val pw = pendingBackupPassword
-        pendingBackupPassword = null
-        if (uri == null || pw == null) return@registerForActivityResult
+        val pw = pendingBackupPassword.consume(uriPresent = uri != null)
+        if (pw == null) return@registerForActivityResult
         val app = application as XMusicApp
         lifecycleScope.launch(Dispatchers.IO) {
             runCatching {
@@ -84,10 +116,7 @@ class MainActivity : ComponentActivity() {
                 })
                 app.player.showToast(tr("Копия истории сохранена", "History backup saved"))
             }.onFailure { err ->
-                Telemetry.log("backup_export", source = "SETTINGS", label = "failed", payload = buildJsonObject {
-                    put("errorType", err::class.simpleName)
-                    put("message", err.message?.take(200))
-                })
+                Telemetry.log("backup_export", source = "SETTINGS", label = "failed", payload = backupFailureTelemetryPayload(err))
                 StructuredLog.record(DiagCode.BACKUP_ERR, DiagSeverity.ERROR, mapOf("stage" to "export", "cls" to (err::class.simpleName ?: "Err")), Platform.monoMs(), Platform.nowMs())
                 app.player.showToast(tr("Ошибка экспорта копии", "Backup export failed"))
             }
@@ -95,9 +124,8 @@ class MainActivity : ComponentActivity() {
         }
     }
     private val importBackupLauncher = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        val pw = pendingBackupPassword
-        pendingBackupPassword = null
-        if (uri == null || pw == null) return@registerForActivityResult
+        val pw = pendingBackupPassword.consume(uriPresent = uri != null)
+        if (pw == null) return@registerForActivityResult
         val app = application as XMusicApp
         lifecycleScope.launch(Dispatchers.IO) {
             runCatching {
@@ -115,10 +143,7 @@ class MainActivity : ComponentActivity() {
                 })
                 app.player.showToast(tr("Импортировано: ${res.added} (дублей: ${res.skippedDuplicates})", "Imported: ${res.added} (skipped: ${res.skippedDuplicates})"))
             }.onFailure { err ->
-                Telemetry.log("backup_import", source = "SETTINGS", label = "failed", payload = buildJsonObject {
-                    put("errorType", err::class.simpleName)
-                    put("message", err.message?.take(200))
-                })
+                Telemetry.log("backup_import", source = "SETTINGS", label = "failed", payload = backupFailureTelemetryPayload(err))
                 StructuredLog.record(DiagCode.BACKUP_ERR, DiagSeverity.ERROR, mapOf("stage" to "import", "cls" to (err::class.simpleName ?: "Err")), Platform.monoMs(), Platform.nowMs())
                 app.player.showToast(tr("Ошибка восстановления копии", "Backup restore failed"))
             }
@@ -160,7 +185,11 @@ class MainActivity : ComponentActivity() {
         // Dev builds only: an intent extra points the app at the local broker (`ws://10.0.2.2:8095/v1/ws`).
         // The cleartext rule for 10.0.2.2 comes from androidApp/debug-net (or dev-ca), not from here.
         if (BuildConfig.DEV_EXTRAS) {
-            intent?.getStringExtra("connect_url")?.takeIf { it.isNotBlank() }?.let { app.prefs.put(XMusicApp.PREF_URL, it) }
+            intent?.getStringExtra("connect_url")?.takeIf { it.isNotBlank() }?.let { raw ->
+                val valid = AndroidConnectConfig.validateUrl(raw)
+                if (valid != null) app.prefs.put(XMusicApp.PREF_URL, valid)
+                else xlog("connect: rejected invalid debug broker URL")
+            }
         }
         // Idempotent: creates the link, attaches the player and starts the connection on first use.
         app.connect.start()
@@ -247,7 +276,7 @@ class MainActivity : ComponentActivity() {
                     isExport = mode == "export",
                     onDismiss = { passwordDialogMode = null },
                     onConfirm = { pwText ->
-                        pendingBackupPassword = pwText.toCharArray()
+                        pendingBackupPassword.set(pwText.toCharArray())
                         passwordDialogMode = null
                         if (mode == "export") exportBackupLauncher.launch("xmusic-analytics.xmbk")
                         else importBackupLauncher.launch(arrayOf("*/*"))

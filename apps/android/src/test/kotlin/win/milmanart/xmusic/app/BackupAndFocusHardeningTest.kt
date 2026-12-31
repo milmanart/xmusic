@@ -5,6 +5,9 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFails
 import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+import kotlinx.serialization.json.jsonPrimitive
 import win.milmanart.xmusic.app.personalization.AnalyticsBackupCrypto
 import win.milmanart.xmusic.innertube.Prefs
 import win.milmanart.xmusic.personalization.ChoiceOrigin
@@ -53,6 +56,45 @@ class BackupAndFocusHardeningTest {
         assertEquals(2, first.added)
         assertEquals(0, second.added)
         assertEquals(2, second.skippedDuplicates)
+    }
+
+    @Test
+    fun backupFailureTelemetryOmitsRawExceptionMessage() {
+        val marker = "SECRET-RAW-MESSAGE-TOKEN=abc123"
+        val payload = backupFailureTelemetryPayload(IllegalStateException(marker))
+        assertFalse("message" in payload, "raw exception message field must not be uploaded")
+        assertFalse(marker in payload.toString(), "telemetry payload leaked raw exception text")
+        assertEquals("IllegalStateException", payload["errorType"]?.jsonPrimitive?.content)
+    }
+
+    @Test
+    fun backupPasswordsAreZeroedOnCancelAndDerivedKeyBytesAreWiped() {
+        val pending = PendingBackupPassword()
+        val cancelled = "cancel-secret".toCharArray()
+        pending.set(cancelled)
+        assertNull(pending.consume(uriPresent = false), "cancelled picker must return no password")
+        assertTrue(cancelled.all { it == '\u0000' }, "cancelled SAF picker must zero the pending password")
+        assertNull(pending.consume(uriPresent = true), "password is single-use")
+
+        val accepted = "accept-secret".toCharArray()
+        pending.set(accepted)
+        val consumed = assertNotNull(pending.consume(uriPresent = true))
+        assertTrue(consumed.contentEquals("accept-secret".toCharArray()))
+        consumed.fill('\u0000')
+
+        var rawRef: ByteArray? = null
+        var rawCopy: ByteArray? = null
+        val key = AnalyticsBackupCrypto.deriveKeyObserved(
+            password = "backup-pass".toCharArray(),
+            salt = ByteArray(16) { it.toByte() },
+            iters = 10_000,
+        ) { raw ->
+            rawRef = raw
+            rawCopy = raw.copyOf()
+        }
+        assertTrue(assertNotNull(rawCopy).isNotEmpty())
+        assertTrue(assertNotNull(rawRef).all { it == 0.toByte() }, "raw PBKDF2 key bytes must be zeroed")
+        assertTrue(assertNotNull(rawCopy).contentEquals(key.encoded), "returned AES key must remain usable")
     }
 
     @Test

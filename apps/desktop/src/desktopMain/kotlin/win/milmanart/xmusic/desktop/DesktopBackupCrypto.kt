@@ -119,11 +119,25 @@ object DesktopBackupCrypto {
         ByteBuffer.allocate(HEADER_BYTES)
             .put(MAGIC).putInt(iters).put(salt).put(iv).array()
 
-    private fun deriveKey(password: CharArray, salt: ByteArray, iters: Int): SecretKeySpec {
+    private fun deriveKey(password: CharArray, salt: ByteArray, iters: Int): SecretKeySpec =
+        deriveKeyObserved(password, salt, iters) { }
+
+    internal fun deriveKeyObserved(
+        password: CharArray,
+        salt: ByteArray,
+        iters: Int,
+        observeRaw: (ByteArray) -> Unit,
+    ): SecretKeySpec {
         val spec = PBEKeySpec(password, salt, iters, KEY_BITS)
         return try {
             val raw = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(spec).encoded
-            SecretKeySpec(raw, "AES")
+            try {
+                observeRaw(raw)
+                // SecretKeySpec copies the key bytes; zero the raw derived array before returning.
+                SecretKeySpec(raw, "AES")
+            } finally {
+                raw.fill(0)
+            }
         } finally {
             spec.clearPassword()
         }

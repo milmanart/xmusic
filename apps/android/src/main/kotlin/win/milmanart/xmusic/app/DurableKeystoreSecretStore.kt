@@ -12,6 +12,7 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 import win.milmanart.xmusic.connect.DurableSecretStore
 import win.milmanart.xmusic.connect.SECRET_STORE_TOMBSTONE
+import win.milmanart.xmusic.connect.isSecretStoreTombstone
 
 /** Minimal synchronous preference boundary used by [DurableKeystoreSecretStore] (also testable on the JVM). */
 internal interface SecurePreferences {
@@ -137,6 +138,48 @@ class DurableKeystoreSecretStore internal constructor(
     private companion object {
         const val TRANSFORMATION = "AES/GCM/NoPadding"
     }
+}
+
+internal const val LEGACY_CONNECT_SECRET_PREF_KEY = "token"
+internal const val CONNECT_SECRET_PREF_KEY_PREFIX = "token_"
+
+/** Opens the Android Connect token store scoped to [endpointId], migrating/clearing the legacy unscoped key. */
+internal fun connectScopedSecretStore(c: Context, endpointId: String): DurableKeystoreSecretStore {
+    require(AndroidConnectConfig.isValidEndpointId(endpointId)) { "invalid Connect endpoint id" }
+    val prefs = AndroidSecurePreferences(
+        c.applicationContext.getSharedPreferences("xmusic.secure", Context.MODE_PRIVATE),
+    )
+    return scopedConnectSecretStore(prefs, endpointId) { androidKeystoreKey() }
+}
+
+/**
+ * Endpoint-scoped Connect token store with one-time legacy migration: a pre-existing `"token"` blob is copied to
+ * `token_<endpointId>` (keeping the legacy blob for retry if that write fails), then `"token"` is removed. A legacy
+ * tombstone is never migrated and is cleared; an existing scoped credential wins over legacy data.
+ */
+internal fun scopedConnectSecretStore(
+    prefs: SecurePreferences,
+    endpointId: String,
+    keyProvider: () -> SecretKey,
+): DurableKeystoreSecretStore {
+    require(AndroidConnectConfig.isValidEndpointId(endpointId)) { "invalid Connect endpoint id" }
+    val scoped = DurableKeystoreSecretStore(prefs, "$CONNECT_SECRET_PREF_KEY_PREFIX$endpointId", keyProvider)
+    val legacy = DurableKeystoreSecretStore(prefs, LEGACY_CONNECT_SECRET_PREF_KEY, keyProvider)
+    val legacyValue = runCatching { legacy.get() }.getOrNull()
+    if (legacyValue != null && isSecretStoreTombstone(legacyValue)) {
+        runCatching { legacy.clear() }
+        return scoped
+    }
+    val existingScoped = runCatching { scoped.get() }.getOrNull()
+    if (existingScoped == null && legacyValue != null) {
+        val migrated = runCatching { scoped.put(legacyValue) }.isSuccess
+        if (!migrated) return scoped // keep legacy for a retry; current scoped key stays fail-closed
+    }
+    val scopedNow = runCatching { scoped.get() }.getOrNull()
+    if (scopedNow != null || legacyValue == null) {
+        runCatching { legacy.clear() }
+    }
+    return scoped
 }
 
 private const val LEGACY_ALIAS = "xmusic.connect"

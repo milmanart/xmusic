@@ -500,7 +500,7 @@ class AdbTester:
             seed_lines["cookie_probe: cleanup "],
             [
                 "requested=true", "completed=true", "flushed=true",
-                "removedAny=true", "ok=true", "remaining=false",
+                "removedAny=true", "webStorageCleared=true", "ok=true", "remaining=false",
             ],
         )
 
@@ -523,7 +523,7 @@ class AdbTester:
             verify_lines["cookie_probe: verify_cleanup "],
             [
                 "requested=true", "completed=true", "flushed=true",
-                "removedAny=false", "ok=true", "remaining=false",
+                "removedAny=false", "webStorageCleared=true", "ok=true", "remaining=false",
             ],
         )
         self.shell("am", "force-stop", PACKAGE, check=False)

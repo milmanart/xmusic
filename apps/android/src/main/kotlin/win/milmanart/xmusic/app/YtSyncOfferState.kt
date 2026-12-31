@@ -6,8 +6,8 @@ import win.milmanart.xmusic.ui.YtSyncOfferUi
 
 /**
  * Pure sender-side state for one QR session offer (Android parity with desktop `DesktopYtSyncHost`):
- * one request per code, exact sender/SID binding for ACKs, key wipe on expiry/cancel/successful ACK (`ok=true`; a
- * failed ACK keeps the key until retry/cancel/expiry), and allowlisted error UI.
+ * one request per code, exact sender/SID binding for ACKs, immediate key wipe when the single request copies the key
+ * for sealing (plus expiry/cancel/successful ACK), and allowlisted error UI.
  */
 internal class YtSyncOfferState(
     private val nowMs: () -> Long = { Platform.nowMs() },
@@ -81,6 +81,8 @@ internal class YtSyncOfferState(
         if (!sameSid(held.sid, sid)) return null
         if (from.isBlank() || from == held.deviceId) return null
         val key = held.key.copyOf()
+        // One request per code: wipe the offer's key immediately; only the one-shot seal job holds the copy.
+        held.key.fill(0)
         sent = true
         expectedRecipient = from
         return HeldRequest(held, key, generation, from)
@@ -127,7 +129,7 @@ internal class YtSyncOfferState(
         MessageDigest.isEqual(a.toByteArray(Charsets.UTF_8), b.toByteArray(Charsets.UTF_8))
 
     companion object {
-        private const val TTL_MS = 180_000L
+        private const val TTL_MS = 90_000L
 
         /** Only fixed protocol categories reach the UI; arbitrary peer text is never echoed. */
         fun normalizeYtSyncAckError(error: String): String {

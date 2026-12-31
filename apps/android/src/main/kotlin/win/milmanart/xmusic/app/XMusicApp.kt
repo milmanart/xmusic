@@ -19,6 +19,7 @@ import android.net.NetworkCapabilities
 import android.os.Build
 import android.webkit.CookieManager
 import win.milmanart.xmusic.Platform
+import win.milmanart.xmusic.noRedirectHttpClient
 import win.milmanart.xmusic.app.audiomood.AndroidAudioMoodAnalyzer
 import win.milmanart.xmusic.app.personalization.AndroidContextProbe
 import win.milmanart.xmusic.app.personalization.FileModelRegistry
@@ -110,8 +111,37 @@ class XMusicApp : Application() {
     /** True when pending-marker finalization failed and the stored YouTube login must stay fail-closed. */
     val ytRecoveryRequired: Boolean get() = ytPersistence.recoveryRequired
     internal val lastCookieCleanupReport: CookieCleanupReport? get() = WebViewCleanup.lastCookieCleanupReport
+    @Volatile private var startupCookieCleanupDone: Boolean = false
+
+    /** Handles authorized YouTube HTTP 401s: clears only the YouTube session and raises the expiry notice. */
+    private val ytExpiryNotifier by lazy {
+        YouTubeSessionExpiryNotifier(
+            clearSession = {
+                yt.setCookie(null)
+                ytSessionEpoch += 1
+                ytPersistence.clear()
+            },
+            postCleanup = { action ->
+                android.os.Handler(android.os.Looper.getMainLooper()).post {
+                    cleanupWebViewCookies()
+                    action()
+                }
+            },
+            showNotice = { message -> player.showToast(message) },
+            log = { message -> xlog(message) },
+        )
+    }
+
     val yt: InnerTube by lazy {
-        InnerTube(Platform.httpClient(), prefs, jsSolver).also { it.setCookie(ytPersistence.restore()) }
+        InnerTube(
+            Platform.httpClient(),
+            prefs,
+            jsSolver,
+            httpNoRedirect = noRedirectHttpClient(),
+        ).also { tube ->
+            tube.setCookie(ytPersistence.restore())
+            tube.onUnauthorized = { ytExpiryNotifier.onUnauthorized() }
+        }
     }
 
     /**
@@ -121,7 +151,10 @@ class XMusicApp : Application() {
     internal fun cleanupWebViewCookies(onComplete: ((CookieCleanupReport) -> Unit)? = null) {
         WebViewCleanup.clearAllCookies(AndroidCookieCleanupTarget { CookieManager.getInstance() }) { report ->
             if (!report.ok) {
-                xlog("yt: WebView cookie cleanup incomplete (requested=${report.requested} completed=${report.completed} flushed=${report.flushed})")
+                xlog(
+                    "yt: WebView cleanup incomplete (requested=${report.requested} completed=${report.completed} " +
+                        "flushed=${report.flushed} webStorageCleared=${report.webStorageCleared})",
+                )
             }
             onComplete?.invoke(report)
         }
@@ -141,23 +174,35 @@ class XMusicApp : Application() {
         val handler = android.os.Handler(android.os.Looper.getMainLooper())
         when (mode) {
             "seed" -> {
-                val seededWrite = runCatching {
-                    val cm = CookieManager.getInstance()
-                    cm.setCookie(url, "$probeCookie; Path=/")
-                    cm.flush()
-                    true
-                }.getOrDefault(false)
-                handler.postDelayed({
-                    val seeded = seededWrite && hasProbeCookie() == true
-                    xlog("cookie_probe: seed seeded=$seeded")
-                    cleanupWebViewCookies { report ->
-                        val remaining = hasProbeCookie()
-                        xlog(
-                            "cookie_probe: cleanup requested=${report.requested} completed=${report.completed} " +
-                                "flushed=${report.flushed} removedAny=${report.removedAny} ok=${report.ok} remaining=$remaining",
-                        )
+                fun seedAfterStartupSweep() {
+                    val seededWrite = runCatching {
+                        val cm = CookieManager.getInstance()
+                        cm.setCookie(url, "$probeCookie; Path=/")
+                        cm.flush()
+                        true
+                    }.getOrDefault(false)
+                    handler.postDelayed({
+                        val seeded = seededWrite && hasProbeCookie() == true
+                        xlog("cookie_probe: seed seeded=$seeded")
+                        cleanupWebViewCookies { report ->
+                            val remaining = hasProbeCookie()
+                            xlog(
+                                "cookie_probe: cleanup requested=${report.requested} completed=${report.completed} " +
+                                    "flushed=${report.flushed} removedAny=${report.removedAny} " +
+                                    "webStorageCleared=${report.webStorageCleared} ok=${report.ok} remaining=$remaining",
+                            )
+                        }
+                    }, 300)
+                }
+                var waitAttempts = 0
+                fun waitForStartupSweep() {
+                    if (startupCookieCleanupDone || waitAttempts++ >= 30) {
+                        seedAfterStartupSweep()
+                    } else {
+                        handler.postDelayed({ waitForStartupSweep() }, 100)
                     }
-                }, 300)
+                }
+                waitForStartupSweep()
             }
             "verify" -> {
                 handler.postDelayed({
@@ -167,7 +212,8 @@ class XMusicApp : Application() {
                         val remaining = hasProbeCookie()
                         xlog(
                             "cookie_probe: verify_cleanup requested=${report.requested} completed=${report.completed} " +
-                                "flushed=${report.flushed} removedAny=${report.removedAny} ok=${report.ok} remaining=$remaining",
+                                "flushed=${report.flushed} removedAny=${report.removedAny} " +
+                                "webStorageCleared=${report.webStorageCleared} ok=${report.ok} remaining=$remaining",
                         )
                     }
                 }, 300)
@@ -210,6 +256,7 @@ class XMusicApp : Application() {
             yt.setCookie(null)
             ytSessionEpoch += 1
             val cleared = ytPersistence.clear()
+            ytExpiryNotifier.onSessionStateChangedExplicitly()
             // WebView cleanup is asynchronous and tracked independently from Keystore/marker deletion.
             cleanupWebViewCookies()
             return cleared
@@ -228,6 +275,7 @@ class XMusicApp : Application() {
         val sanitized = sanitizeYouTubeCookieHeader(cookie) ?: return false
         yt.setCookie(sanitized)
         ytSessionEpoch += 1
+        ytExpiryNotifier.onSessionStateChangedExplicitly()
         return true
     }
 
@@ -362,6 +410,8 @@ class XMusicApp : Application() {
         super.onCreate()
         // First: every later string (notification, InnerTube hl) reads the app language.
         win.milmanart.xmusic.AppLanguage.init(this)
+        // Sweep leftover WebView cookies/WebStorage from a killed or interrupted login before normal startup.
+        cleanupWebViewCookies { startupCookieCleanupDone = true }
         Telemetry.install(
             Telemetry.Config(
                 // Single-owner phase (owner decision, 24.12.2026): full detailed logs for everyone.
@@ -719,14 +769,24 @@ class XMusicApp : Application() {
         }
     }
 
+    private fun validatedConnectUrl(): String? =
+        AndroidConnectConfig.resolveUrl(prefs.get(PREF_URL), DEFAULT_URL).also { valid ->
+            if (valid == null) xlog("connect: ignored invalid broker URL")
+        }
+
+    private val connectSecrets: DurableKeystoreSecretStore by lazy {
+        val endpointUrl = validatedConnectUrl() ?: DEFAULT_URL
+        connectScopedSecretStore(this, AndroidConnectConfig.endpointId(endpointUrl))
+    }
+
     /** The Connect link (docs/ARCHITECTURE.md §6): one per app, created and started with the first access. */
     val connect: ConnectClient by lazy {
         ConnectClient(
             http = connectHttpClient(),
-            secrets = DurableKeystoreSecretStore(this, "token"),
+            secrets = connectSecrets,
             prefs = prefs,
             device = { deviceInfo() },
-            urlProvider = { prefs.get(PREF_URL)?.takeIf { it.isNotBlank() } ?: DEFAULT_URL },
+            urlProvider = { validatedConnectUrl().orEmpty() },
             userAgent = "xMusic/$version (android)",
         ).also {
             it.verifyConfigSignature = { body, sigHex ->

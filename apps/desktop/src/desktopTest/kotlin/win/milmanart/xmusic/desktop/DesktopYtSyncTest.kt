@@ -343,7 +343,7 @@ class DesktopYtSyncTest {
                 val uri = assertNotNull(shown.uri, "expected an offer after show(): $shown")
                 val parsed = assertNotNull(parseYtSyncUri(uri))
                 assertEquals("pc1", parsed.deviceId)
-                assertTrue(shown.remainingSec in 179..180, "TTL should be ~180 s, got ${shown.remainingSec}")
+                assertTrue(shown.remainingSec in 89..90, "TTL should be ~90 s, got ${shown.remainingSec}")
                 assertFalse(shown.sent)
 
                 val challenge = "phone-challenge-1"
@@ -364,6 +364,8 @@ class DesktopYtSyncTest {
                 // The phone decrypts with sender=pc1 and receiver=phone1.
                 assertEquals(cookies, decryptYtSync(parsed.key, parsed.sid, "pc1", "phone1", challenge, nonce, ct))
                 assertTrue(awaitTrue(2_000) { host.ui.value.sent })
+                val spentKey = assertNotNull(host.activeOfferKeyForTest(), "offer material may remain for ACK tracking")
+                assertTrue(spentKey.all { it == 0.toByte() }, "key must be wiped as soon as the single request copies it")
 
                 // One request per offer: the second attempt is answered with error=expired.
                 broker.push(buildJsonObject {
@@ -465,6 +467,37 @@ class DesktopYtSyncTest {
     }
 
     @Test
+    fun decryptSanitizesParityRejectsOversizedCiphertextAndWipesPlainBytes() {
+        val key = ByteArray(32) { (it + 3).toByte() }
+        val sid = "sid-parity"
+        val challenge = "challenge-parity"
+        val dirty = "SAPISID=s1;\n__Secure-3PAPISID=s2\r\nX=1"
+        val (nonce, ct) = sealYtSync(key, sid, "pc", "phone", challenge, dirty)
+        var rawPlain: ByteArray? = null
+        var plainCopy: ByteArray? = null
+        val clean = decryptYtSyncObserved(key, sid, "pc", "phone", challenge, nonce, ct) { raw ->
+            rawPlain = raw
+            plainCopy = raw.copyOf()
+        }
+        assertTrue(rawPlain!!.isNotEmpty())
+        assertTrue(plainCopy!!.isNotEmpty())
+        assertTrue(rawPlain!!.all { it == 0.toByte() }, "decrypted plaintext bytes must be zeroed")
+        assertFalse('\n' in clean || '\r' in clean)
+        assertTrue("SAPISID=s1" in clean && "__Secure-3PAPISID=s2" in clean)
+
+        // A valid ciphertext without a SAPISID session cookie is rejected with desktop/Android parity.
+        val (noSessionNonce, noSessionCt) = sealYtSync(key, sid, "pc", "phone", challenge, "PREF=abc")
+        assertFails { decryptYtSync(key, sid, "pc", "phone", challenge, noSessionNonce, noSessionCt) }
+
+        // Oversized ciphertext is rejected before decryption.
+        val (hugeNonce, hugeCt) = sealYtSync(
+            key, sid, "pc", "phone", challenge,
+            "SAPISID=s1; __Secure-3PAPISID=s2; pad=" + "x".repeat(MAX_YOUTUBE_COOKIE_BYTES + 1),
+        )
+        assertFails { decryptYtSync(key, sid, "pc", "phone", challenge, hugeNonce, hugeCt) }
+    }
+
+    @Test
     fun offerExpiryWipesKeyAndDropsUri() = runBlocking {
         YtSyncTestBroker().use { broker ->
             val (client, http) = connectPc(broker)
@@ -480,10 +513,10 @@ class DesktopYtSyncTest {
                 val uri = assertNotNull(shown.uri)
                 val payload = assertNotNull(parseYtSyncUri(uri))
                 val key = assertNotNull(host.activeOfferKeyForTest())
-                assertTrue(shown.remainingSec in 179..180)
+                assertTrue(shown.remainingSec in 89..90)
                 assertTrue(key.any { it != 0.toByte() })
 
-                now += 180_001L
+                now += 90_001L
                 assertTrue(
                     awaitTrue(3_500) {
                         host.ui.value.uri == null && host.ui.value.remainingSec == 0 &&

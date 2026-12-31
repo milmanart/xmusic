@@ -16,6 +16,8 @@ class YtSyncOfferStateTest {
         state.start(offer)
         val request = assertNotNull(state.beginRequest(from = "d_pc", sid = offer.sid, liveReady = true))
         assertTrue(state.requestStillValid(request, liveReady = true))
+        assertTrue(offer.key.all { it == 0.toByte() }, "offer key must be wiped immediately on beginRequest")
+        assertTrue(request.key.any { it != 0.toByte() }, "one-shot request copy must still hold the key for sealing")
         assertFalse(state.beginRequest(from = "d_other", sid = offer.sid, liveReady = true) != null, "one request per code")
 
         // ACK from an unexpected sender / wrong SID is ignored and does not wipe or complete the offer.
@@ -49,6 +51,18 @@ class YtSyncOfferStateTest {
         assertNull(state.snapshotUi().uri)
         assertTrue(offer.key.all { it == 0.toByte() }, "key must be wiped on expiry")
         assertFalse(state.beginRequest(from = "d_pc", sid = offer.sid, liveReady = true) != null)
+    }
+
+    @Test
+    fun defaultOfferTtlIsShortenedTo90Seconds() {
+        var now = 1_000L
+        val state = YtSyncOfferState(nowMs = { now })
+        state.start(createYtSyncOffer("d_phone"))
+        assertEquals(90, state.snapshotUi().remainingSec)
+        now += 89_999L
+        assertFalse(state.expireIfDue())
+        now += 1L
+        assertTrue(state.expireIfDue())
     }
 
     @Test

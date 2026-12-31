@@ -399,7 +399,7 @@ internal class DesktopAccountRuntime(
                 Result.failure(SignInError(tr("Не удалось войти", "Sign-in failed")))
             }
         }
-        activeOidc.set(job)
+        activeOidc.getAndSet(job)?.cancel()
         try {
             return job.await()
         } catch (ce: CancellationException) {

@@ -52,6 +52,8 @@ open class InnerTube(
     private val http: HttpClient,
     private val prefs: Prefs? = null,
     private val jsSolver: JsChallengeSolver? = null,
+    /** Non-redirecting client for youtubei/v1 calls that carry a Cookie header (prevents cross-host cookie leaks). */
+    private val httpNoRedirect: HttpClient = http,
 ) {
     private data class PlayerBundle(val fetchedMonoMs: Long, val playerUrl: String, val code: String, val sts: String)
     private data class StreamCacheKey(
@@ -1890,7 +1892,7 @@ open class InnerTube(
                 }
             }
         }
-        val resp = http.post("$origin/youtubei/v1/player?prettyPrint=false") {
+        val resp = httpNoRedirect.post("$origin/youtubei/v1/player?prettyPrint=false") {
             contentType(ContentType.Application.Json)
             header("User-Agent", c.userAgent)
             header("X-YouTube-Client-Name", c.id.toString())
@@ -1908,6 +1910,10 @@ open class InnerTube(
                 header("X-Goog-Visitor-Id", visitor)
             }
             setBody(body.toString())
+        }
+        if (resp.status.value == 401) {
+            if (useAuth) notifyUnauthorizedOnce(session.generation)
+            throw InnerTubeException("${c.name}: HTTP 401")
         }
         if (!resp.status.isSuccess()) throw InnerTubeException("${c.name}: HTTP ${resp.status.value}")
         val r = try {
@@ -2578,7 +2584,7 @@ open class InnerTube(
         val ck = snapshot.cookie?.takeIf { it.isNotBlank() }
         val sid = snapshot.sapisid?.takeIf { it.isNotBlank() }
         val authorizedCall = authenticated && ck != null && sid != null
-        val resp = http.post("https://music.youtube.com/youtubei/v1/$endpoint?prettyPrint=false") {
+        val resp = httpNoRedirect.post("https://music.youtube.com/youtubei/v1/$endpoint?prettyPrint=false") {
             if (continuationToken != null) {
                 parameter("ctoken", continuationToken)
                 parameter("continuation", continuationToken)

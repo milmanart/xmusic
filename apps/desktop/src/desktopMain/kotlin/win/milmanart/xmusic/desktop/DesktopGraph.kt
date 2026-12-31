@@ -37,6 +37,7 @@ import kotlinx.serialization.json.jsonObject
 import win.milmanart.xmusic.AppLanguage
 import win.milmanart.xmusic.Lang
 import win.milmanart.xmusic.Platform
+import win.milmanart.xmusic.noRedirectHttpClient
 import win.milmanart.xmusic.acquireHttpClient
 import win.milmanart.xmusic.audio.AudioEngine
 import win.milmanart.xmusic.audio.DecoderCapabilitySnapshot
@@ -1849,9 +1850,7 @@ class DesktopGraph private constructor(
             smoke: Boolean = false,
             solverFactory: () -> DesktopJsSolver = { DesktopJsSolver() },
             youtubeSecretsFactory: (Path) -> DesktopSecretStore = { DesktopSecretStores.youtubeSession(it) },
-            innerTubeFactory: (HttpClient, Prefs, JsChallengeSolver?) -> InnerTube = { http, prefs, solver ->
-                InnerTube(http, prefs, solver)
-            },
+            innerTubeFactory: ((HttpClient, Prefs, JsChallengeSolver?) -> InnerTube)? = null,
             decoderMaskProvider: ((AudioEngine) -> Int)? = null,
             decoderAdapterAvailable: ((AudioEngine) -> Boolean)? = null,
             decoderCapabilityProvider: ((AudioEngine) -> DecoderCapabilitySnapshot)? = null,
@@ -2014,10 +2013,13 @@ class DesktopGraph private constructor(
                 val solverObject = createdSolver
                 // One InnerTube for Player, DesktopDownloads and YouTube auth. Smoke builds the plain guest instance
                 // directly and never touches the injectable solver/secret/InnerTube factories.
+                val httpNoRedirect = if (httpClientFactory != null) http else noRedirectHttpClient()
                 val yt = if (smoke) {
-                    InnerTube(http, prefs, null)
+                    InnerTube(http, prefs, null, httpNoRedirect = httpNoRedirect)
+                } else if (innerTubeFactory != null) {
+                    innerTubeFactory.invoke(http, prefs, observedSolver)
                 } else {
-                    innerTubeFactory(http, prefs, observedSolver)
+                    InnerTube(http, prefs, observedSolver, httpNoRedirect = httpNoRedirect)
                 }
 
                 val engineAttempt = runCatching { audioEngineFactory() }
