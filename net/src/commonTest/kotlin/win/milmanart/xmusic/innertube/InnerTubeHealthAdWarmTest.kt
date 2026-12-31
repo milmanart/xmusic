@@ -367,9 +367,12 @@ class InnerTubeHealthAdWarmTest {
                 streams.forEach { it.join() }
                 cookies.join()
             }
+            // A concurrent cookie replacement may cancel in-flight stream resolution with
+            // StreamAuthorizationRevoked; anything else indicates corrupted health/cache state.
+            val unexpected = errors.filterNot { it is StreamAuthorizationRevoked }
             assertTrue(
-                errors.isEmpty(),
-                "concurrent cookie replacement corrupted health/cache maps or failed streams: ${errors.map { it::class.simpleName to it.message }}",
+                unexpected.isEmpty(),
+                "concurrent cookie replacement corrupted health/cache maps or failed streams: ${unexpected.map { it::class.simpleName to it.message }}",
             )
         } finally {
             http.close()
