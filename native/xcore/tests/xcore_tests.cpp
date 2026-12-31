@@ -14729,6 +14729,153 @@ static void test_neon_native_final() {
         CHECK(t.read_bytes(ctgt_off, ctgt_buf.data(), ctgt_buf.size()) == ctgt_buf.size());
     }
 
+    // Astra final H2: long uncued (>48 MiB, >300 s) stream with a withheld late successor header must
+    // abandon the stale frontier discovery after a discontinuous backward seek and refill/play the
+    // evicted beginning through the production snapshot decode/evict/fetch cycle without fetching the
+    // out-of-window successor.
+    {
+        const int64_t kSec = 48000;
+        const int64_t kFrontierSec = 301;
+        const int64_t kClusterCount = kFrontierSec + 1;  // 0..301 s inclusive
+        auto cluster_body = audio_n(50, false);          // 50 * 20 ms = 1 s per cluster
+        // Place the first cluster beyond ByteStore's 256 KiB page 0 and a large internal Void after it so
+        // frontier eviction drops the beginning's compressed pages long before cluster-for-sample(241 s).
+        auto header_pad = el(eb::kVoid, std::vector<uint8_t>(300 * 1024, 0));
+        auto internal_void = el(eb::kVoid, std::vector<uint8_t>(768 * 1024, 0));
+        auto info = info_el(1000000, 400000.0f);
+        auto tr = tracks_el();
+        std::vector<uint8_t> content;
+        auto append_to = [&](std::vector<uint8_t>& dst, const std::vector<uint8_t>& v) {
+            dst.insert(dst.end(), v.begin(), v.end());
+        };
+        append_to(content, info);
+        append_to(content, tr);
+        append_to(content, header_pad);
+        int64_t cfront_rel = -1;
+        for (int64_t i = 0; i < kClusterCount; ++i) {
+            if (i == 1) append_to(content, internal_void);
+            if (i == kClusterCount - 1) cfront_rel = static_cast<int64_t>(content.size());
+            auto cl = cluster4(static_cast<uint32_t>(i * 1000), cluster_body);
+            append_to(content, cl);
+        }
+        CHECK(cfront_rel > 0);
+        const size_t ebml_sz = el(eb::kEBML, {}).size();
+        const size_t seg_header_sz = 4 + 8;
+        const int64_t segment_data = static_cast<int64_t>(ebml_sz + seg_header_sz);
+        const int64_t pre_void = segment_data + static_cast<int64_t>(content.size());
+        const int64_t c0_off = segment_data + static_cast<int64_t>(info.size() + tr.size() + header_pad.size());
+        const int64_t cfront_off = segment_data + cfront_rel;
+        const int64_t prefix_end = pre_void;  // start of the withheld Void/successor header
+        const int64_t target_total = (48ll << 20) + 4096;
+        const int64_t void_header = 1 + 8;
+        const int64_t gap_body = target_total - pre_void - void_header;
+        CHECK(c0_off > 64 * 1024);
+        CHECK(cfront_off > c0_off && cfront_off < prefix_end);
+        CHECK(prefix_end - cfront_off < 2048);
+        CHECK(gap_body > 0);
+        const uint64_t seg_body_sz = content.size() + static_cast<uint64_t>(void_header + gap_body);
+        std::vector<uint8_t> bytes;
+        bytes.reserve(static_cast<size_t>(ebml_sz + seg_header_sz + seg_body_sz));
+        append_to(bytes, el(eb::kEBML, {}));
+        put_id(bytes, eb::kSegment);
+        put_size8(bytes, seg_body_sz);
+        append_to(bytes, content);
+        put_id(bytes, eb::kVoid);
+        put_size8(bytes, static_cast<uint64_t>(gap_body));
+        bytes.resize(static_cast<size_t>(target_total), 0);
+        CHECK(static_cast<int64_t>(bytes.size()) > (48ll << 20));
+        CHECK(static_cast<int64_t>(bytes.size()) == pre_void + void_header + gap_body);
+        auto sh = std::make_shared<Shared>();
+        Track t(9902, sh, static_cast<int64_t>(bytes.size()), 0, false);
+        t.set_role_position_and_bump(kRoleCurrent, 0);
+        int64_t playhead = 0;
+        bool frontier_pending = false;
+        int forward_iters = 0;
+        for (; forward_iters < 4000; ++forward_iters) {
+            DecodeSnapshot snap = t.op_snapshot();
+            snap.from = playhead;
+            snap.to = playhead + kSec;
+            t.decode_some_snapshot(snap, 25, nullptr);
+            t.evict_if_snapshot(playhead, snap);
+            if (t.test_webm_pending_discovery_active() && playhead == kFrontierSec * kSec) {
+                frontier_pending = true;
+                break;
+            }
+            int64_t lo = 0, hi = 0;
+            if (t.next_fetch(64 * 1024, &lo, &hi)) {
+                CHECK(lo >= 0 && hi > lo && hi <= static_cast<int64_t>(bytes.size()));
+                if (lo < prefix_end) {
+                    const int64_t feed_hi = std::min(hi, prefix_end);
+                    CHECK(t.feed(lo, bytes.data() + lo, static_cast<size_t>(feed_hi - lo)) == XC_OK);
+                }
+            }
+            if (t.orig.ready_run(playhead, kSec) == kSec && playhead < kFrontierSec * kSec) {
+                playhead += kSec;
+                t.set_role_position_and_bump(kRoleCurrent, playhead);
+            }
+        }
+        xc_track_info ti{};
+        t.info(&ti);
+        if (!frontier_pending || ti.error != 0 || playhead != kFrontierSec * kSec) {
+            std::printf("  final H2 frontier=%d err=%d playhead=%lld iters=%d pending=%d scan=%d\n",
+                        frontier_pending ? 1 : 0, (int)ti.error, (long long)playhead, forward_iters,
+                        t.test_webm_pending_discovery_active() ? 1 : 0, t.test_webm_scan_need_active() ? 1 : 0);
+        }
+        CHECK(frontier_pending);
+        CHECK(forward_iters < 4000);
+        CHECK(playhead == kFrontierSec * kSec);
+        CHECK(ti.error == 0 && !t.has_error());
+        CHECK(t.test_webm_pending_discovery_active());
+        CHECK(t.test_webm_scan_need_active());
+        CHECK(t.orig.first_missing(0, 960) < 960);  // beginning PCM was evicted at the 301 s frontier
+        uint8_t cb0 = 0;
+        CHECK(t.read_bytes(c0_off, &cb0, 1) == 0);  // beginning compressed bytes also evicted
+
+        // Discontinuous backward seek to zero: the stale pending frontier discovery and structural scan
+        // must be deferred/cleared, the beginning refetched and decoded, and the frontier successor never
+        // requested from outside the new 300 s fetch window.
+        t.set_role_position_and_bump(kRoleCurrent, 0);
+        bool back_done = false;
+        bool fetched_out_of_window = false;
+        int back_fetches = 0;
+        int back_iters = 0;
+        for (; back_iters < 200; ++back_iters) {
+            DecodeSnapshot snap = t.op_snapshot();
+            snap.from = 0;
+            snap.to = kSec;
+            t.decode_some_snapshot(snap, 25, nullptr);
+            t.evict_if_snapshot(0, snap);
+            if (t.orig.ready_run(0, 4800) == 4800) {
+                back_done = true;
+                break;
+            }
+            int64_t lo = 0, hi = 0;
+            if (t.next_fetch(64 * 1024, &lo, &hi)) {
+                CHECK(lo >= 0 && hi > lo && hi <= static_cast<int64_t>(bytes.size()));
+                ++back_fetches;
+                if (hi > cfront_off) fetched_out_of_window = true;
+                if (lo < prefix_end) {
+                    const int64_t feed_hi = std::min(hi, prefix_end);
+                    CHECK(t.feed(lo, bytes.data() + lo, static_cast<size_t>(feed_hi - lo)) == XC_OK);
+                }
+            }
+        }
+        t.info(&ti);
+        if (!back_done || fetched_out_of_window || back_fetches == 0 || ti.error != 0) {
+            std::printf("  final H2 back done=%d oow=%d fetches=%d iters=%d err=%d ready=%lld\n",
+                        back_done ? 1 : 0, fetched_out_of_window ? 1 : 0, back_fetches, back_iters,
+                        (int)ti.error, (long long)t.orig.ready_run(0, 4800));
+        }
+        CHECK(back_done);
+        CHECK(back_iters < 200);
+        CHECK(back_fetches > 0);
+        CHECK(!fetched_out_of_window);
+        CHECK(ti.error == 0 && !t.has_error());
+        CHECK(t.orig.first_missing(0, 4800) == 4800);
+        CHECK(!t.test_webm_pending_discovery_active());
+        CHECK(!t.test_webm_scan_need_active());
+    }
+
     // Hardening 1: malformed first audible packet with pk.start > 48 must not bypass the leading-gap
     // error when a cold seek lands directly on it with need close to its start.
     {
@@ -14805,10 +14952,16 @@ static void test_queued_seek_assignment_identity() {
     {
         const int64_t cur_frames = 960;
         const int64_t next_frames = 48000 * 8;
+        const int64_t target = 192000;
         std::vector<int16_t> cur_pcm(static_cast<size_t>(cur_frames) * 2, 0);
         fill_tone_pcm(cur_pcm, cur_frames, 300.0, 8000.0, 48000);
         std::vector<int16_t> next_pcm(static_cast<size_t>(next_frames) * 2, 0);
         fill_tone_pcm(next_pcm, next_frames, 500.0, 8000.0, 48000);
+        // M5: make the unplayed head, inherited target and following interval uniquely identifiable so
+        // crossfading from cursor zero cannot masquerade as the requested target interval.
+        fill_tone_pcm(next_pcm, next_frames, 300.0, 8000.0, 48000, 0, 960);
+        fill_tone_pcm(next_pcm, next_frames, 1100.0, 8000.0, 48000, target, target + 960);
+        fill_tone_pcm(next_pcm, next_frames, 1300.0, 8000.0, 48000, target + 960, target + 1920);
         Engine e(48000, 0);
         e.test_set_auto_housekeeping(false);
         e.test_set_fake_device(true);
@@ -14821,7 +14974,6 @@ static void test_queued_seek_assignment_identity() {
         e.test_mixer_after_commands_arm(true);
         std::thread renderer([&] { e.render(out.data(), 1920); });
         CHECK(e.test_wait_mixer_after_commands_entered(3000));
-        const int64_t target = 192000;
         CHECK(e.seek(target) == XC_OK);
         e.test_mixer_after_commands_release();
         renderer.join();
@@ -14862,10 +15014,13 @@ static void test_queued_seek_assignment_identity() {
     {
         const int64_t cur_frames = 960;
         const int64_t next_frames = 48000 * 8;
+        const int64_t target = 192000;
         std::vector<int16_t> cur_pcm(static_cast<size_t>(cur_frames) * 2, 0);
         fill_tone_pcm(cur_pcm, cur_frames, 300.0, 8000.0, 48000);
         std::vector<int16_t> next_pcm(static_cast<size_t>(next_frames) * 2, 0);
         fill_tone_pcm(next_pcm, next_frames, 500.0, 8000.0, 48000);
+        fill_tone_pcm(next_pcm, next_frames, 300.0, 8000.0, 48000, 0, 960);
+        fill_tone_pcm(next_pcm, next_frames, 1100.0, 8000.0, 48000, target, target + 960);
         Engine e(48000, 0);
         e.test_set_auto_housekeeping(false);
         e.test_set_fake_device(true);
@@ -14878,7 +15033,6 @@ static void test_queued_seek_assignment_identity() {
         e.test_mixer_after_commands_arm(true);
         std::thread renderer([&] { e.render(out.data(), 1920); });
         CHECK(e.test_wait_mixer_after_commands_entered(3000));
-        const int64_t target = 192000;
         CHECK(e.seek(target) == XC_OK);
         CHECK(e.set_next(nxt) == XC_OK);  // re-publish B next while seek waits to be consumed
         e.test_mixer_after_commands_release();
@@ -14908,10 +15062,13 @@ static void test_queued_seek_assignment_identity() {
     {
         const int64_t cur_frames = 960;
         const int64_t next_frames = 48000 * 8;
+        const int64_t target = 192000;
         std::vector<int16_t> cur_pcm(static_cast<size_t>(cur_frames) * 2, 0);
         fill_tone_pcm(cur_pcm, cur_frames, 300.0, 8000.0, 48000);
         std::vector<int16_t> next_pcm(static_cast<size_t>(next_frames) * 2, 0);
         fill_tone_pcm(next_pcm, next_frames, 500.0, 8000.0, 48000);
+        fill_tone_pcm(next_pcm, next_frames, 300.0, 8000.0, 48000, 0, 960);
+        fill_tone_pcm(next_pcm, next_frames, 1100.0, 8000.0, 48000, target, target + 960);
         Engine e(48000, 0);
         e.test_set_auto_housekeeping(false);
         e.test_set_fake_device(true);
@@ -14924,7 +15081,6 @@ static void test_queued_seek_assignment_identity() {
         e.test_mixer_after_commands_arm(true);
         std::thread renderer([&] { e.render(out.data(), 1920); });
         CHECK(e.test_wait_mixer_after_commands_entered(3000));
-        const int64_t target = 192000;
         track_ctrl_publish_test_arm(true);
         int seek_rc = XC_ERR_STATE;
         std::thread seeker([&] { seek_rc = e.seek(target); });
@@ -15501,6 +15657,89 @@ static void test_cleanup_final_destructor_handoff() {
 #endif
 }
 
+// Astra final H1: the decoder worker's final local track reference must be moved into the cleanup node
+// before enqueueing. Deterministically pause the next decoder between enqueue and re-lock after it
+// snapshotted an unready track; cleanup must be able to destroy the track while the worker is paused,
+// leaving zero decoder-thread destructions and control mutations responsive.
+static void test_cleanup_worker_handoff_transfer() {
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+    using namespace xc;
+    track_test_reset_decoder_destroy_count();
+    Engine e(48000, 0);
+    auto t = std::make_shared<Track>(e.next_track_id(), e.shared(), 1, 0);
+    t->ready.store(false, std::memory_order_release);
+    std::weak_ptr<Track> wt = t;
+    e.test_worker_gate_arm(true);
+    CHECK(e.set_next(t) == XC_OK);
+    t.reset();  // only held_ and the snapshot retained by the paused next decoder remain
+    const bool worker_entered = e.test_wait_worker_gate_entered(3000);
+    CHECK(worker_entered);
+    e.test_housekeeping_gate_arm(true);
+    CHECK(e.set_next(nullptr) == XC_OK);
+    const bool hk_entered = e.test_housekeeping_gate_wait_entered(5000);
+    CHECK(hk_entered);
+    if (worker_entered && hk_entered) {
+        e.shared()->retirer.collect(&e.shared()->gen);
+        CHECK(e.test_wait_cleanup_idle(3000));
+        e.test_housekeeping_gate_release();
+        bool only_worker = false;
+        for (int i = 0; i < 5000 && !only_worker; ++i) {
+            if (wt.use_count() == 1 && e.test_wait_cleanup_idle(100)) only_worker = true;
+            else std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        CHECK(only_worker);
+        if (only_worker) {
+            CHECK(!wt.expired());
+            CHECK(track_test_decoder_destroy_count() == 0);
+            e.test_handoff_gate_arm(true);
+            e.test_worker_gate_arm(false);  // resume the next decoder into the handoff
+            const bool handoff_entered = e.test_handoff_gate_wait_entered(5000);
+            CHECK(handoff_entered);
+            if (handoff_entered) {
+                CHECK(e.test_wait_cleanup_idle(3000));
+                bool expired = false;
+                for (int i = 0; i < 5000; ++i) {
+                    if (wt.expired()) {
+                        expired = true;
+                        break;
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+                CHECK(expired);
+                CHECK(track_test_decoder_destroy_count() == 0);
+                // The paused decoder must not hold mu_ while cleanup destroys the track: a control mutation
+                // from another thread has to complete without waiting for the gate.
+                auto other = std::make_shared<Track>(e.next_track_id(), e.shared(), 1, 0);
+                other->ready.store(false, std::memory_order_release);
+                std::atomic<bool> control_done{false};
+                std::atomic<int> control_rc{XC_ERR_STATE};
+                std::thread ctl([&] {
+                    control_rc.store(e.set_next(other), std::memory_order_release);
+                    control_done.store(true, std::memory_order_release);
+                });
+                bool responded = false;
+                for (int i = 0; i < 3000 && !responded; ++i) {
+                    responded = control_done.load(std::memory_order_acquire);
+                    if (!responded) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+                CHECK(responded);
+                e.test_handoff_gate_release();
+                ctl.join();
+                CHECK(control_rc.load(std::memory_order_acquire) == XC_OK);
+                e.set_next(nullptr);
+            } else {
+                e.test_handoff_gate_release();
+            }
+            e.test_handoff_gate_arm(false);
+        }
+    }
+    e.test_housekeeping_gate_arm(false);
+    e.test_housekeeping_gate_release();
+    e.test_worker_gate_arm(false);
+    CHECK(track_test_decoder_destroy_count() == 0);
+#endif
+}
+
 #if defined(_WIN32)
 static bool wide_env(const wchar_t* name, std::wstring* out) {
     DWORD n = GetEnvironmentVariableW(name, nullptr, 0);
@@ -15706,6 +15945,7 @@ int main() {
     std::printf("RUN test_engine_create_destroy_repeated\n"); std::fflush(stdout); test_engine_create_destroy_repeated();
     std::printf("RUN test_engine_partial_start_rollback\n"); std::fflush(stdout); test_engine_partial_start_rollback();
     std::printf("RUN test_cleanup_final_destructor_handoff\n"); std::fflush(stdout); test_cleanup_final_destructor_handoff();
+    std::printf("RUN test_cleanup_worker_handoff_transfer\n"); std::fflush(stdout); test_cleanup_worker_handoff_transfer();
     std::printf("RUN test_pcm_reclaim_callback_sync\n"); std::fflush(stdout); test_pcm_reclaim_callback_sync();
     std::printf("RUN test_track_cancel_generation_reorder\n"); std::fflush(stdout); test_track_cancel_generation_reorder();
     std::printf("RUN test_running_seek_render_barrier\n"); std::fflush(stdout); test_running_seek_render_barrier();

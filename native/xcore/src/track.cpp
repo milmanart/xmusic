@@ -2620,11 +2620,22 @@ bool Track::decode_some_locked_impl(int64_t from, int64_t to, int max_packets, D
     to = std::min(to, end);
     from = std::max<int64_t>(0, from);
     if (from >= to) return false;
+    int64_t need = orig.first_missing(from, to);
     // H6: pending uncued successor discovery belongs to the originating cluster, not whichever newest
     // cluster a concurrent loader may have appended. Resolve or clear it before continuing the cursor.
     if (webm_pending_discovery_origin_ != kNoCluster) {
         const size_t origin = webm_pending_discovery_origin_;
-        if (h_.have_cues || origin >= h_.clusters.size()) {
+        const bool sequential_continuation =
+            dec_valid_ && ((webm_seq_active_ && need == webm_seq_need_) ||
+                           (dec_next_ <= need && need - dec_next_ <= 2 * kSampleRate));
+        if (need < to && !sequential_continuation) {
+            // Astra final H2: decoder continuity changed (for example a discontinuous backward seek with
+            // missing PCM). The old frontier discovery and its structural request belong to the previous
+            // decoder path and may point outside the new fetch window; defer them so the active seek
+            // requirement can reset/reposition the decoder and schedule its own metadata.
+            webm_pending_discovery_origin_ = kNoCluster;
+            webm_clear_scan_need_locked();
+        } else if (h_.have_cues || origin >= h_.clusters.size()) {
             webm_pending_discovery_origin_ = kNoCluster;
         } else if (origin + 1 < h_.clusters.size() || webm_no_more_clusters_) {
             webm_pending_discovery_origin_ = kNoCluster;
@@ -2640,7 +2651,6 @@ bool Track::decode_some_locked_impl(int64_t from, int64_t to, int max_packets, D
             }
         }
     }
-    int64_t need = orig.first_missing(from, to);
     if (need >= to) return false;
 
     // H1/H2/H3b/M2: retain the anchored sequential cursor only while the original missing sample remains
@@ -2904,6 +2914,10 @@ bool Track::has_error() const {
 bool Track::test_webm_scan_need_active() const {
     std::lock_guard<std::mutex> lk(mu_);
     return webm_scan_need_to_ > webm_scan_need_from_ || webm_scan_need_owner_ >= 0;
+}
+bool Track::test_webm_pending_discovery_active() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return webm_pending_discovery_origin_ != kNoCluster;
 }
 #endif
 

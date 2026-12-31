@@ -290,6 +290,9 @@ public:
     void test_housekeeping_gate_arm(bool on);
     bool test_housekeeping_gate_wait_entered(int timeout_ms);
     void test_housekeeping_gate_release();
+    void test_handoff_gate_arm(bool on);
+    bool test_handoff_gate_wait_entered(int timeout_ms);
+    void test_handoff_gate_release();
     void test_worker_gate_arm(bool on);
     bool test_wait_worker_gate_entered(int timeout_ms);
     void test_worker_gate_release();
@@ -324,6 +327,9 @@ private:
         Track* xf_track = nullptr;  // old position fading out (seek / track switch)
         int64_t xf_from = 0, xf_left = 0, xf_len = 1;
         float xf_gain = 1.f;
+        // Sequence of an inherited current-slot seek that promotion transferred to the next slot; its
+        // queued Seek command must not crossfade from the promoted track's unplayed head.
+        uint64_t inherited_seek_seq = 0;
     };
 
     bool ensure_context_locked();

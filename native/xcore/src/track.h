@@ -212,6 +212,7 @@ public:
     void mark_worker_error(int code, const char* msg) noexcept;
 #ifdef XCORE_ENABLE_TEST_NO_DEVICE
     bool test_webm_scan_need_active() const;
+    bool test_webm_pending_discovery_active() const;
 #endif
 
     // ---- shared with the audio callback ----

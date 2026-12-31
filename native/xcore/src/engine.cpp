@@ -147,6 +147,9 @@ std::atomic<int> g_test_fail_worker_thread{0};
 std::atomic<bool> g_test_hk_gate_armed{false};
 std::atomic<bool> g_test_hk_gate_entered{false};
 std::atomic<bool> g_test_hk_gate_release{true};
+std::atomic<bool> g_test_handoff_gate_armed{false};
+std::atomic<bool> g_test_handoff_gate_entered{false};
+std::atomic<bool> g_test_handoff_gate_release{true};
 #endif
 }  // namespace
 
@@ -366,6 +369,9 @@ Engine::~Engine() {
         test_mixer_gate_open_ = true;
     }
     test_mixer_gate_cv_.notify_all();
+    g_test_handoff_gate_armed.store(false, std::memory_order_release);
+    g_test_handoff_gate_entered.store(false, std::memory_order_release);
+    g_test_handoff_gate_release.store(true, std::memory_order_release);
 #endif
     if (dec_thread_.joinable()) dec_thread_.join();
     if (next_dec_thread_.joinable()) next_dec_thread_.join();
@@ -841,6 +847,7 @@ bool Engine::apply(const Command& c, bool callback_context) {
             cb_.host_mix = 0.f;
             cb_.primed = false;
             cb_.starving = false;
+            cb_.inherited_seek_seq = 0;
             if (!c.track) {
                 cb_.cursor = std::max<int64_t>(0, c.value);
                 cb_.state = XC_STOPPED;
@@ -898,15 +905,29 @@ bool Engine::apply(const Command& c, bool callback_context) {
             if (c.value <= 0) cb_.fade = 0.f;
             return true;
         case Command::Seek: {
-            if (!cb_.cur) return true;
+            if (!cb_.cur) {
+                cb_.inherited_seek_seq = 0;
+                return true;
+            }
             int64_t target = 0;
             const TrackOpResult sr = cb_.cur->cb_apply_seek(c.seq, c.expected_token,
                                                             std::max<int64_t>(0, c.value), &target);
             if (sr == TrackOpResult::Retry) return false;
+            const bool inherited_seek = (cb_.inherited_seek_seq == c.seq);
+            if (inherited_seek) cb_.inherited_seek_seq = 0;
             if (sr == TrackOpResult::Skipped) return true;  // a newer control request owns the token
             eq_reset_req_.fetch_add(1, std::memory_order_release);
             const int64_t end = cb_.cur->end_samples.load(std::memory_order_acquire);
-            const bool audible = tail_out(cb_.cur);
+            bool audible;
+            if (inherited_seek) {
+                // The promoted track has not rendered its unplayed head; do not crossfade from cursor zero.
+                // Preserve the current playback gain/state while clearing any stale outgoing tail.
+                cb_.xf_left = 0;
+                cb_.xf_track = nullptr;
+                audible = cb_.state == XC_PLAYING && cb_.fade > 0.f && !cb_.waiting;
+            } else {
+                audible = tail_out(cb_.cur);
+            }
             cb_.cursor = target;
             if (cb_.state == XC_ENDED) cb_.state = XC_PAUSED;
             cb_.primed = false;
@@ -1669,6 +1690,7 @@ void Engine::render_mixer(float* out, uint32_t frames) {
                                     cb_.host_on = false;
                                     cb_.host_mix = 0.f;
                                     cb_.primed = false;
+                                    cb_.inherited_seek_seq = has_seek ? pending_seek : 0;
                                     set_buffering(false, nx);
                                     push_event(XC_EV_TRACK_CHANGED, 0, nx->id);
                                     promoted = true;
@@ -2332,25 +2354,45 @@ void Engine::decoder_main_worker(bool next_worker) {
             if (!tracks.empty()) {
                 // Any local reference to a track already retired from held_ is handed to the cleanup worker
                 // so this decoder worker can never drop the final reference and join its prep thread here.
-                // Allocation/retry yield happens outside mu_ so OOM cannot stall control mutations.
+                // Allocate the cleanup node outside mu_ (yielding on failure so OOM cannot stall control
+                // mutations), recheck membership, then move t itself into the node before enqueueing. Once
+                // enqueued this worker retains no final reference while cleanup may destroy the track.
                 std::unique_lock<std::mutex> lk(mu_);
                 for (auto& t : tracks) {
                     if (!t) continue;
                     for (;;) {
                         if (std::find(held_.begin(), held_.end(), t) != held_.end()) break;
-                        std::shared_ptr<Track> moving = t;
                         lk.unlock();
                         CleanupNode* node = new (std::nothrow) CleanupNode();
-                        if (node) {
-                            node->track = std::move(moving);
-                            enqueue_cleanup_node(node);
+                        if (!node) {
+                            std::this_thread::yield();
                             lk.lock();
-                            t.reset();
+                            continue;
+                        }
+                        lk.lock();
+                        if (!t) {
+                            delete node;
                             break;
                         }
-                        std::this_thread::yield();
+                        if (std::find(held_.begin(), held_.end(), t) != held_.end()) {
+                            delete node;
+                            break;
+                        }
+                        node->track = std::move(t);
+                        lk.unlock();
+                        enqueue_cleanup_node(node);
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+                        if (g_test_handoff_gate_armed.exchange(false, std::memory_order_acq_rel)) {
+                            g_test_handoff_gate_entered.store(true, std::memory_order_release);
+                            while (!g_test_handoff_gate_release.load(std::memory_order_acquire) &&
+                                   !quit_.load(std::memory_order_acquire)) {
+                                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                            }
+                            g_test_handoff_gate_entered.store(false, std::memory_order_release);
+                        }
+#endif
                         lk.lock();
-                        if (!t) break;
+                        break;
                     }
                 }
                 tracks.clear();  // remaining refs are still owned by held_
@@ -2437,6 +2479,25 @@ bool Engine::test_housekeeping_gate_wait_entered(int timeout_ms) {
 
 void Engine::test_housekeeping_gate_release() {
     g_test_hk_gate_release.store(true, std::memory_order_release);
+}
+
+void Engine::test_handoff_gate_arm(bool on) {
+    g_test_handoff_gate_entered.store(false, std::memory_order_relaxed);
+    g_test_handoff_gate_release.store(!on, std::memory_order_release);
+    g_test_handoff_gate_armed.store(on, std::memory_order_release);
+}
+
+bool Engine::test_handoff_gate_wait_entered(int timeout_ms) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    while (!g_test_handoff_gate_entered.load(std::memory_order_acquire)) {
+        if (std::chrono::steady_clock::now() >= deadline) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return true;
+}
+
+void Engine::test_handoff_gate_release() {
+    g_test_handoff_gate_release.store(true, std::memory_order_release);
 }
 
 void Engine::test_set_fake_device(bool on) {
