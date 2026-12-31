@@ -130,6 +130,11 @@ internal class DesktopTestBroker : AutoCloseable {
 
     private var nextAccount = "a1"
     private var nextDevice = "me"
+    private var nextToken = "tok-secret"
+    @Volatile private var nextAuthErrorCode: String? = null
+    /** Optional baseline state/queue included in `welcome` (used to test push ordering during clock sync). */
+    @Volatile var welcomeState: JsonObject? = null
+    @Volatile var welcomeQueue: JsonObject? = null
     private val docs = LinkedHashMap<String, PrefsDoc>()
     private val conns = ArrayList<Conn>()
     private val hooks = HashMap<String, ArrayDeque<() -> Unit>>()
@@ -176,10 +181,10 @@ internal class DesktopTestBroker : AutoCloseable {
             try {
                 val socket = server.accept()
                 // Capture the socket identity exactly once at accept time.
-                val (account, device) = synchronized(stateLock) { nextAccount to nextDevice }
+                val (account, device, token) = synchronized(stateLock) { Triple(nextAccount, nextDevice, nextToken) }
                 sockets.add(socket)
                 connections.incrementAndGet()
-                thread(isDaemon = true, name = "desktop-test-broker-conn") { handle(socket, account, device) }
+                thread(isDaemon = true, name = "desktop-test-broker-conn") { handle(socket, account, device, token) }
             } catch (_: Throwable) {
                 if (!running.get()) break
             }
@@ -190,12 +195,24 @@ internal class DesktopTestBroker : AutoCloseable {
 
     // ---- test controls -------------------------------------------------------------------------------------------
 
-    /** Identity (account/device) assigned to sockets connected from now on; default `a1/me`, captured per socket. */
-    fun nextIdentity(account: String, device: String) {
+    /** Identity (account/device/token) assigned to sockets connected from now on; default `a1/me`, captured per socket. */
+    fun nextIdentity(account: String, device: String, token: String = "tok-secret") {
         synchronized(stateLock) {
             nextAccount = account
             nextDevice = device
+            nextToken = token
         }
+    }
+
+    /** Fails the next auth.pair/auth.google/auth.token reply with [code] instead of issuing credentials. */
+    fun failNextAuth(code: String) {
+        synchronized(stateLock) { nextAuthErrorCode = code }
+    }
+
+    /** Sends an uncorrelated raw frame to every handshake-ready client socket. */
+    fun pushRaw(msg: JsonObject) {
+        val ready = synchronized(stateLock) { conns.filter { it.ready }.toList() }
+        for (peer in ready) peer.send(msg)
     }
 
     /** Closes every live client socket; connected clients reconnect and re-authenticate. */
@@ -269,7 +286,7 @@ internal class DesktopTestBroker : AutoCloseable {
 
     // ---- connection handling -------------------------------------------------------------------------------------
 
-    private fun handle(socket: Socket, socketAccount: String, socketDevice: String) {
+    private fun handle(socket: Socket, socketAccount: String, socketDevice: String, socketToken: String) {
         var conn: Conn? = null
         try {
             socket.tcpNoDelay = true
@@ -305,16 +322,36 @@ internal class DesktopTestBroker : AutoCloseable {
                     if (q != null && q.isEmpty()) hooks.remove(t)
                     h
                 }
+                val authError = if (t == "auth.token" || t == "auth.pair" || t == "auth.google") {
+                    synchronized(stateLock) {
+                        val code = nextAuthErrorCode
+                        nextAuthErrorCode = null
+                        code
+                    }
+                } else {
+                    null
+                }
                 val out: Outgoing = when (t) {
-                    "auth.token", "auth.pair", "auth.google" -> Outgoing(
-                        reply = buildJsonObject {
-                            if (id != null) put("re", id)
-                            put("t", t)
-                            put("device_token", "tok-secret")
-                            put("account_id", c.account)
-                            put("device_id", c.device)
-                        },
-                    )
+                    "auth.token", "auth.pair", "auth.google" -> if (authError != null) {
+                        Outgoing(
+                            reply = buildJsonObject {
+                                if (id != null) put("re", id)
+                                put("t", "error")
+                                put("code", authError)
+                                put("message", authError)
+                            },
+                        )
+                    } else {
+                        Outgoing(
+                            reply = buildJsonObject {
+                                if (id != null) put("re", id)
+                                put("t", t)
+                                put("device_token", socketToken)
+                                put("account_id", c.account)
+                                put("device_id", c.device)
+                            },
+                        )
+                    }
                     "hello" -> {
                         val configVer = signed?.ver ?: 0
                         Outgoing(
@@ -325,6 +362,8 @@ internal class DesktopTestBroker : AutoCloseable {
                                 put("device_id", c.device)
                                 put("devices", JsonArray(emptyList()))
                                 put("config_ver", configVer)
+                                welcomeState?.let { put("state", it) }
+                                welcomeQueue?.let { put("queue", it) }
                             },
                         )
                     }

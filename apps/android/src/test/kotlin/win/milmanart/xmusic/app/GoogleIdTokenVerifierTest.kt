@@ -194,6 +194,39 @@ class GoogleIdTokenVerifierTest {
     }
 
     @Test
+    fun hybridTokenAllowsOnlyExplicitlyConfiguredAndroidPresenter() {
+        val fetcher = fetcher()
+        val androidPresenter = "123456-android-presenter.apps.googleusercontent.com"
+        val verifier = GoogleIdTokenVerifier(
+            fetcher,
+            allowedPresenters = setOf(androidPresenter),
+        ) { NOW_MS }
+        val hybrid = signedJwt(claims(azp = androidPresenter).toString())
+        assertTrue(verifier.verify(hybrid, "android-client", "nonce-1"), "allowlisted Android presenter is valid")
+        val multiAudHybrid = signedJwt(
+            claims(
+                aud = buildJsonArray {
+                    add(JsonPrimitive("android-client"))
+                    add(JsonPrimitive("other-client"))
+                },
+                azp = androidPresenter,
+            ).toString(),
+        )
+        assertTrue(verifier.verify(multiAudHybrid, "android-client", "nonce-1"))
+
+        // Any other presenter remains rejected, even with a valid signature/audience/nonce.
+        assertFalse(verifier.verify(signedJwt(claims(azp = "999-unexpected.apps.googleusercontent.com").toString()), "android-client", "nonce-1"))
+        assertFalse(verifier.verify(signedJwt(claims(azp = "   ").toString()), "android-client", "nonce-1"))
+        // Without the explicit allowlist the hybrid presenter is rejected (configuration-dependent, fail closed).
+        val strict = GoogleIdTokenVerifier(fetcher) { NOW_MS }
+        assertFalse(strict.verify(hybrid, "android-client", "nonce-1"))
+        assertTrue(strict.verify(signedJwt(claims(azp = "android-client").toString()), "android-client", "nonce-1"))
+        assertFalse(strict.verify(signedJwt(claims(azp = "other").toString()), "android-client", "nonce-1"))
+        assertEquals(setOf(androidPresenter), googleAllowedPresenters("  $androidPresenter  "))
+        assertTrue(googleAllowedPresenters("bad id").isEmpty())
+    }
+
+    @Test
     fun rejectsDuplicateKeysMalformedUtf8OversizedAndBadJwks() {
         val verifier = GoogleIdTokenVerifier(fetcher()) { NOW_MS }
         val payload = claims().toString()

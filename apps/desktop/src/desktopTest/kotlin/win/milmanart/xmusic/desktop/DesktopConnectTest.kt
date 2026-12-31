@@ -11,6 +11,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
@@ -85,18 +86,23 @@ class DesktopConnectTest {
         @Volatile var blockNextPut = false
         @Volatile var failClear = false
         @Volatile var failTombstone = false
+        @Volatile var failGet = false
         val putEntered = CountDownLatch(1)
         val releasePut = CountDownLatch(1)
         val putCalls = AtomicInteger()
         val clearCalls = AtomicInteger()
         val tombstoneCalls = AtomicInteger()
-        @Synchronized override fun get(): String? = value
+        val putReleaseTimedOut = AtomicBoolean(false)
+        @Synchronized override fun get(): String? {
+            if (failGet) throw java.io.IOException("simulated secret read failure")
+            return value
+        }
         @Synchronized override fun put(json: String) {
             putCalls.incrementAndGet()
             if (blockNextPut) {
                 blockNextPut = false
                 putEntered.countDown()
-                releasePut.await(15, TimeUnit.SECONDS)
+                if (!releasePut.await(15, TimeUnit.SECONDS)) putReleaseTimedOut.set(true)
             }
             value = json
         }
@@ -490,6 +496,7 @@ class DesktopConnectTest {
                 assertFalse(client.ui.value.ready)
                 assertNull(client.ui.value.error)
                 assertNull(prefs.get("connect.signout.pending"))
+                assertFalse(secrets.putReleaseTimedOut.get(), "credential put gate must be released by the test thread")
             } finally {
                 secrets.releasePut.countDown()
                 client.close()
@@ -564,6 +571,7 @@ class DesktopConnectTest {
                 assertFalse(client.ui.value.ready)
                 assertNull(client.ui.value.error)
                 assertNull(prefs.get("connect.signout.pending"))
+                assertFalse(secrets.putReleaseTimedOut.get(), "credential put gate must be released by the test thread")
             } finally {
                 secrets.releasePut.countDown()
                 client.close()
@@ -697,6 +705,7 @@ class DesktopConnectTest {
                 )
                 assertNull(client.ui.value.error)
                 assertFalse(client.ui.value.signOutPending)
+                assertFalse(secrets.putReleaseTimedOut.get(), "credential put gate must be released by the test thread")
             } finally {
                 secrets.releasePut.countDown()
                 client.close()
@@ -740,6 +749,7 @@ class DesktopConnectTest {
                 )
                 assertNull(client.ui.value.error)
                 assertFalse(client.ui.value.signOutPending)
+                assertFalse(secrets.putReleaseTimedOut.get(), "credential put gate must be released by the test thread")
             } finally {
                 secrets.releasePut.countDown()
                 client.close()
@@ -762,6 +772,7 @@ class DesktopConnectTest {
             val prefs = MemoryPrefs()
             val urlEntered = CountDownLatch(1)
             val releaseUrl = CountDownLatch(1)
+            val urlReleaseTimedOut = AtomicBoolean(false)
             val idle = CountDownLatch(1)
             val client = ConnectClient(
                 http = HttpClient { install(WebSockets) },
@@ -770,7 +781,7 @@ class DesktopConnectTest {
                 device = { DeviceInfo("pc", "windows", "model", "1.0") },
                 urlProvider = {
                     urlEntered.countDown()
-                    releaseUrl.await(15, TimeUnit.SECONDS)
+                    if (!releaseUrl.await(15, TimeUnit.SECONDS)) urlReleaseTimedOut.set(true)
                     broker.url()
                 },
                 userAgent = "xMusic/test",
@@ -792,6 +803,7 @@ class DesktopConnectTest {
                 assertFalse(client.ui.value.ready)
                 assertFalse(client.ui.value.signOutPending)
                 assertEquals("1", prefs.get("connect.manual.unlink"))
+                assertFalse(urlReleaseTimedOut.get(), "URL resolution rendezvous must be released")
             } finally {
                 releaseUrl.countDown()
                 client.close()
@@ -820,13 +832,23 @@ class DesktopConnectTest {
                 val pair = async(Dispatchers.Default) { client.pair("123456") }
                 assertTrue(helloGate.awaitEntered(15_000), "pairing must reach gated hello")
                 assertTrue(broker.receivedMessages("auth.pair").isNotEmpty())
-                assertEquals(1, secrets.putCalls.get(), "credentials are staged before hello, not linked yet")
-                assertFalse(client.ui.value.linked, "staged credentials must not link UI before terminal commit")
+                assertEquals(0, secrets.putCalls.get(), "candidate credentials must stay in memory until terminal commit")
+                assertNull(secrets.get(), "gated hello must not overwrite the active credential store")
+                assertFalse(client.ui.value.linked, "uncommitted credentials must not link UI")
                 pair.cancelAndJoin()
+                // Reconstruct immediately while hello is still blocked: a killed cancelled process must stay unlinked.
+                val duringGate = clientFor(broker, secrets, prefs)
+                try {
+                    assertFalse(duringGate.ui.value.linked, "cancelled hello must not become restart-restorable")
+                    assertNull(secrets.get())
+                    assertEquals("1", prefs.get("connect.manual.unlink"))
+                } finally {
+                    duringGate.close()
+                }
                 assertTrue(helloGate.releaseAndAwaitFinished(15_000), "hello gate must finish released")
                 withTimeout(10_000) { teardown.await() }
-                assertEquals(1, secrets.putCalls.get(), "cancelled hello must roll back the staged credential")
-                assertTrue(secrets.clearCalls.get() >= 1, "rollback must delete the staged credential")
+                assertEquals(0, secrets.putCalls.get(), "cancelled hello must never write a credential")
+                assertEquals(0, secrets.clearCalls.get(), "nothing was written, so no destructive rollback is needed")
                 assertNull(secrets.get())
                 assertEquals("1", prefs.get("connect.manual.unlink"))
                 assertNull(client.ui.value.error)
@@ -864,13 +886,22 @@ class DesktopConnectTest {
                 }
                 assertTrue(helloGate.awaitEntered(15_000), "Google auth must reach gated hello")
                 assertTrue(broker.receivedMessages("auth.google").isNotEmpty())
-                assertEquals(1, secrets.putCalls.get(), "Google credentials are staged before hello, not linked yet")
-                assertFalse(client.ui.value.linked, "staged Google credentials must not link UI before terminal commit")
+                assertEquals(0, secrets.putCalls.get(), "Google credentials must stay in memory until terminal commit")
+                assertNull(secrets.get())
+                assertFalse(client.ui.value.linked, "uncommitted Google credentials must not link UI")
                 auth.cancelAndJoin()
+                val duringGate = clientFor(broker, secrets, prefs)
+                try {
+                    assertFalse(duringGate.ui.value.linked, "cancelled Google hello must not become restart-restorable")
+                    assertNull(secrets.get())
+                    assertEquals("1", prefs.get("connect.manual.unlink"))
+                } finally {
+                    duringGate.close()
+                }
                 assertTrue(helloGate.releaseAndAwaitFinished(15_000), "hello gate must finish released")
                 withTimeout(10_000) { teardown.await() }
-                assertEquals(1, secrets.putCalls.get(), "cancelled Google hello must roll back the staged credential")
-                assertTrue(secrets.clearCalls.get() >= 1)
+                assertEquals(0, secrets.putCalls.get(), "cancelled Google hello must never write a credential")
+                assertEquals(0, secrets.clearCalls.get())
                 assertNull(secrets.get())
                 assertEquals("1", prefs.get("connect.manual.unlink"))
                 assertNull(client.ui.value.error)
@@ -894,42 +925,53 @@ class DesktopConnectTest {
     }
 
     @Test
-    fun gatedHelloCancellationRollbackFailureRecordsDurableRecovery() = runBlocking<Unit> {
+    fun gatedHelloCancellationNeverTouchesPreviousCredentialOrCallsDestructiveRollback() = runBlocking<Unit> {
         DesktopTestBroker().use { broker ->
-            val secrets = BlockingSecretStore().apply {
+            val previous = """{"device_token":"tok-prev","account_id":"a1","device_id":"me"}"""
+            val secrets = BlockingSecretStore(previous).apply {
                 failClear = true
                 failTombstone = true
             }
             val prefs = MemoryPrefs(mapOf("connect.manual.unlink" to "1"))
             val client = clientFor(broker, secrets, prefs)
+            assertTrue(client.ui.value.linked)
+            broker.nextIdentity("a2", "me2", "tok-replacement")
             val helloGate = broker.gateNextReply("hello")
             val teardown = CompletableDeferred<Long>()
             client.onSessionTeardown = { gen -> if (teardown.isActive) teardown.complete(gen) }
             try {
-                val pair = async(Dispatchers.Default) { client.pair("123456") }
-                assertTrue(helloGate.awaitEntered(15_000), "pairing must reach gated hello after staging credentials")
-                assertEquals(1, secrets.putCalls.get(), "credential must be staged before gated hello")
-                assertFalse(client.ui.value.linked)
+                val pair = async(Dispatchers.Default) { client.pair("654321") }
+                assertTrue(helloGate.awaitEntered(15_000), "replacement must reach gated hello")
+                assertEquals(0, secrets.putCalls.get(), "replacement candidate must stay in memory before terminal commit")
+                assertEquals(previous, secrets.get(), "active replacement must not overwrite the prior credential")
+                assertNull(client.ui.value.error)
                 pair.cancelAndJoin()
+                val duringGate = clientFor(broker, secrets, prefs)
+                try {
+                    assertTrue(duringGate.ui.value.linked, "prior valid login must remain restart-restorable")
+                    assertEquals(previous, secrets.get())
+                } finally {
+                    duringGate.close()
+                }
                 assertTrue(helloGate.releaseAndAwaitFinished(15_000))
                 withTimeout(10_000) { teardown.await() }
-                assertTrue(secrets.clearCalls.get() >= 1 && secrets.tombstoneCalls.get() >= 1)
-                assertTrue(client.ui.value.signOutPending, "failed rollback must stay fail-closed")
-                assertFalse(client.ui.value.linked)
-                assertFalse(client.ui.value.connected)
-                assertFalse(client.ui.value.ready)
-                assertEquals("1", prefs.get("connect.signout.pending"), "failed rollback must durably record recovery")
+                assertEquals(0, secrets.putCalls.get())
+                assertEquals(0, secrets.clearCalls.get())
+                assertEquals(0, secrets.tombstoneCalls.get())
+                assertEquals(previous, secrets.get())
                 assertEquals("1", prefs.get("connect.manual.unlink"))
+                assertFalse(client.ui.value.signOutPending)
                 assertNull(client.ui.value.error)
             } finally {
                 helloGate.release()
                 client.close()
             }
+            secrets.failClear = false
+            secrets.failTombstone = false
             val fresh = clientFor(broker, secrets, prefs)
             try {
-                assertFalse(fresh.ui.value.linked)
-                assertTrue(fresh.ui.value.signOutPending)
-                assertEquals("1", prefs.get("connect.signout.pending"))
+                assertTrue(fresh.ui.value.linked)
+                assertEquals(previous, secrets.get())
             } finally {
                 fresh.close()
             }
@@ -967,6 +1009,7 @@ class DesktopConnectTest {
                 assertEquals("1", prefs.get("connect.manual.unlink"))
                 assertNull(client.ui.value.error)
                 assertNotNull(secrets.get(), "both clear and tombstone failures leave the store blob for retry")
+                assertFalse(secrets.putReleaseTimedOut.get(), "credential put gate must be released by the test thread")
             } finally {
                 secrets.releasePut.countDown()
                 client.close()
@@ -1002,6 +1045,7 @@ class DesktopConnectTest {
                 assertTrue(awaitTrue(5_000) { client.ui.value.signOutPending && !client.ui.value.linked })
                 assertEquals(SECRET_STORE_TOMBSTONE, secrets.get(), "tombstone fallback must invalidate the replacement")
                 assertEquals("1", prefs.get("connect.signout.pending"))
+                assertFalse(secrets.putReleaseTimedOut.get(), "credential put gate must be released by the test thread")
             } finally {
                 secrets.releasePut.countDown()
                 client.close()
@@ -1029,11 +1073,20 @@ class DesktopConnectTest {
                 assertTrue(client.pair("123456").isSuccess)
                 assertTrue(awaitTrue { client.ui.value.linked && client.ui.value.ready })
                 previous = assertNotNull(secrets.get())
+                broker.nextIdentity("a2", "me2", "tok-replacement-distinct")
                 val helloGate = broker.gateNextReply("hello")
                 try {
                     val replacement = async(Dispatchers.Default) { client.pair("654321") }
                     assertTrue(helloGate.awaitEntered(15_000), "replacement must reach gated hello")
+                    assertEquals(previous, secrets.get(), "distinct replacement must not be written before terminal commit")
                     replacement.cancelAndJoin()
+                    val reconstructDuringGate = clientFor(broker, secrets, prefs)
+                    try {
+                        assertTrue(reconstructDuringGate.ui.value.linked, "prior login reconstructs while replacement is cancelled")
+                        assertEquals(previous, secrets.get())
+                    } finally {
+                        reconstructDuringGate.close()
+                    }
                     assertTrue(helloGate.releaseAndAwaitFinished(15_000))
                     assertTrue(awaitTrue(10_000) { teardowns.get() >= 2 }, "replacement session must finish teardown")
                 } finally {
@@ -1053,6 +1106,383 @@ class DesktopConnectTest {
                 assertEquals("1", prefs.get("connect.manual.unlink"))
             } finally {
                 fresh.close()
+            }
+        }
+    }
+
+    @Test
+    fun failedPreviousSecretReadPreservesPriorLoginWithoutWriteOrClear() = runBlocking<Unit> {
+        DesktopTestBroker().use { broker ->
+            val previous = """{"device_token":"tok-prev-secret","account_id":"a1","device_id":"me"}"""
+            val secrets = BlockingSecretStore(previous)
+            val prefs = MemoryPrefs(mapOf("connect.manual.unlink" to "1"))
+            val client = clientFor(broker, secrets, prefs)
+            assertTrue(client.ui.value.linked, "saved prior login loads before the failing auth")
+            broker.nextIdentity("a2", "me2", "tok-new-secret")
+            secrets.failGet = true
+            try {
+                val result = withTimeout(15_000) { client.pair("654321") }
+                assertTrue(result.isFailure, "auth must fail closed when the prior credential cannot be read")
+                assertEquals("secret_read_failed", (result.exceptionOrNull() as? ConnectException)?.code)
+                assertEquals(0, secrets.putCalls.get(), "failed previous-secret read must not overwrite the store")
+                assertEquals(0, secrets.clearCalls.get(), "failed previous-secret read must not delete the prior login")
+                assertTrue(client.ui.value.linked, "prior in-memory login remains linked")
+            } finally {
+                secrets.failGet = false
+            }
+            try {
+                assertEquals(previous, secrets.get(), "prior stored credential must be untouched")
+                val fresh = clientFor(broker, secrets, prefs)
+                try {
+                    assertTrue(fresh.ui.value.linked, "prior login must remain restart-restorable")
+                    assertEquals(previous, secrets.get())
+                } finally {
+                    fresh.close()
+                }
+            } finally {
+                client.close()
+            }
+        }
+    }
+
+    @Test
+    fun cancelImmediatelyAfterPendingAuthPublicationNeverPersistsOrConnects() = runBlocking<Unit> {
+        DesktopTestBroker().use { broker ->
+            val secrets = BlockingSecretStore()
+            val prefs = MemoryPrefs(mapOf("connect.manual.unlink" to "1"))
+            val published = CountDownLatch(1)
+            val releasePublished = CountDownLatch(1)
+            val releaseUrl = CountDownLatch(1)
+            val publishTimedOut = AtomicBoolean(false)
+            val urlTimedOut = AtomicBoolean(false)
+            val idle = CountDownLatch(1)
+            val client = ConnectClient(
+                http = HttpClient { install(WebSockets) },
+                secrets = secrets,
+                prefs = prefs,
+                device = { DeviceInfo("pc", "windows", "model", "1.0") },
+                urlProvider = {
+                    if (!releaseUrl.await(15, TimeUnit.SECONDS)) urlTimedOut.set(true)
+                    broker.url()
+                },
+                userAgent = "xMusic/test",
+            )
+            client.onLoopWaitingForWork = { idle.countDown() }
+            client.onPendingAuthPublished = {
+                published.countDown()
+                if (!releasePublished.await(15, TimeUnit.SECONDS)) publishTimedOut.set(true)
+            }
+            try {
+                val pair = async(Dispatchers.Default) { client.pair("123456") }
+                assertTrue(published.await(15, TimeUnit.SECONDS), "pending auth must be published before the gate")
+                pair.cancel()
+                releasePublished.countDown()
+                val outcome = withTimeoutOrNull(15_000) { runCatching { pair.await() } }
+                assertNotNull(outcome, "cancelled pair must finish")
+                assertTrue(outcome.isFailure, "cancelled pair must fail")
+                releaseUrl.countDown()
+                assertTrue(idle.await(15, TimeUnit.SECONDS), "loop settles idle without observing the cancelled auth")
+                assertEquals(0, secrets.putCalls.get(), "cancellation right after publication must never write")
+                assertEquals(0, secrets.clearCalls.get())
+                assertNull(secrets.get())
+                assertEquals(0, broker.connections.get(), "cancelled pending auth must not open a socket")
+                assertFalse(client.ui.value.linked)
+                assertFalse(client.ui.value.connected)
+                assertFalse(client.ui.value.ready)
+                assertNull(client.ui.value.error)
+                assertEquals("1", prefs.get("connect.manual.unlink"))
+                assertFalse(publishTimedOut.get(), "publication rendezvous must be released")
+                assertFalse(urlTimedOut.get(), "URL rendezvous must be released")
+            } finally {
+                releasePublished.countDown()
+                releaseUrl.countDown()
+                client.close()
+            }
+        }
+    }
+
+    @Test
+    fun sessionPushesDuringClockSyncAreBufferedAppliedAfterWelcomeAndPreserveNewerRevisions() = runBlocking<Unit> {
+        DesktopTestBroker().use { broker ->
+            fun stateJson(rev: Int, track: String) = buildJsonObject {
+                put("rev", rev)
+                put("active_device_id", "me")
+                put("track_id", track)
+                put("queue_ver", rev)
+            }
+            fun queueJson(ver: Int, context: String) = buildJsonObject {
+                put("ver", ver)
+                put("context", context)
+                put("items", kotlinx.serialization.json.JsonArray(emptyList()))
+            }
+            broker.welcomeState = stateJson(1, "welcome-track")
+            broker.welcomeQueue = queueJson(1, "welcome-queue")
+            val secrets = BlockingSecretStore()
+            val prefs = MemoryPrefs(mapOf("connect.manual.unlink" to "1"))
+            val client = clientFor(broker, secrets, prefs)
+            val prefsPushes = AtomicInteger()
+            val cmds = AtomicInteger()
+            val prefsReadyAtDelivery = AtomicBoolean(false)
+            client.onPrefsState = {
+                prefsPushes.incrementAndGet()
+                prefsReadyAtDelivery.set(client.ui.value.ready)
+            }
+            client.onCmd = { _, _ -> cmds.incrementAndGet(); true }
+            val timeGate = broker.gateNextReply("time")
+            try {
+                val pair = async(Dispatchers.Default) { client.pair("123456") }
+                assertTrue(timeGate.awaitEntered(15_000), "pairing must reach the first clock exchange")
+                broker.pushRaw(buildJsonObject {
+                    put("t", "state")
+                    put("state", stateJson(2, "newer-track"))
+                })
+                broker.pushRaw(buildJsonObject {
+                    put("t", "queue")
+                    put("queue", queueJson(2, "newer-queue"))
+                })
+                broker.pushRaw(buildJsonObject { put("t", "prefs.state"); put("schema_version", 1) })
+                broker.pushRaw(buildJsonObject {
+                    put("t", "cmd")
+                    put("id", "cmd-1")
+                    put("from", "d_phone")
+                    put("action", "play")
+                    put("args", JsonObject(emptyMap()))
+                })
+                assertTrue(timeGate.releaseAndAwaitFinished(15_000), "time gate must finish released")
+                val result = withTimeout(15_000) { pair.await() }
+                assertTrue(result.isSuccess, "pairing should commit: ${result.exceptionOrNull()}")
+                assertTrue(
+                    awaitTrue(5_000) {
+                        client.state.value.rev == 2 && client.state.value.trackId == "newer-track" &&
+                            client.queue.value.ver == 2 && client.queue.value.context == "newer-queue" &&
+                            prefsPushes.get() == 1 && cmds.get() == 1
+                    },
+                    "buffered pushes must replay after welcome and preserve newer revisions: " +
+                        "state=${client.state.value} queue=${client.queue.value} prefs=${prefsPushes.get()} cmds=${cmds.get()}",
+                )
+                assertTrue(prefsReadyAtDelivery.get(), "buffered preference push must execute only after auth commit")
+            } finally {
+                timeGate.release()
+                client.close()
+            }
+        }
+    }
+
+    @Test
+    fun sessionPushesDuringClockSyncAreDiscardedOnCancellationWithZeroSideEffects() = runBlocking<Unit> {
+        DesktopTestBroker().use { broker ->
+            fun stateJson(rev: Int, track: String) = buildJsonObject {
+                put("rev", rev)
+                put("active_device_id", "me")
+                put("track_id", track)
+                put("queue_ver", rev)
+            }
+            fun queueJson(ver: Int, context: String) = buildJsonObject {
+                put("ver", ver)
+                put("context", context)
+                put("items", kotlinx.serialization.json.JsonArray(emptyList()))
+            }
+            broker.welcomeState = stateJson(1, "welcome-track")
+            broker.welcomeQueue = queueJson(1, "welcome-queue")
+            val secrets = BlockingSecretStore()
+            val prefs = MemoryPrefs(mapOf("connect.manual.unlink" to "1"))
+            val client = clientFor(broker, secrets, prefs)
+            val prefsPushes = AtomicInteger()
+            val cmds = AtomicInteger()
+            client.onPrefsState = { prefsPushes.incrementAndGet() }
+            client.onCmd = { _, _ -> cmds.incrementAndGet(); true }
+            val teardown = CompletableDeferred<Long>()
+            client.onSessionTeardown = { gen -> if (teardown.isActive) teardown.complete(gen) }
+            val timeGate = broker.gateNextReply("time")
+            try {
+                val pair = async(Dispatchers.Default) { client.pair("123456") }
+                assertTrue(timeGate.awaitEntered(15_000), "pairing must reach the first clock exchange")
+                broker.pushRaw(buildJsonObject { put("t", "state"); put("state", stateJson(2, "newer-track")) })
+                broker.pushRaw(buildJsonObject { put("t", "queue"); put("queue", queueJson(2, "newer-queue")) })
+                broker.pushRaw(buildJsonObject { put("t", "prefs.state"); put("schema_version", 1) })
+                broker.pushRaw(buildJsonObject {
+                    put("t", "cmd")
+                    put("id", "cmd-1")
+                    put("from", "d_phone")
+                    put("action", "play")
+                    put("args", JsonObject(emptyMap()))
+                })
+                pair.cancelAndJoin()
+                assertTrue(timeGate.releaseAndAwaitFinished(15_000), "time gate must finish released")
+                withTimeout(10_000) { teardown.await() }
+                assertEquals(0, client.state.value.rev, "cancelled attempt must not apply pushed state")
+                assertNull(client.state.value.trackId)
+                assertEquals(0, client.queue.value.ver, "cancelled attempt must not apply pushed queue")
+                assertNull(client.queue.value.context)
+                assertEquals(0, prefsPushes.get(), "cancelled attempt must not execute preference pushes")
+                assertEquals(0, cmds.get(), "cancelled attempt must not execute commands")
+                assertEquals(0, secrets.putCalls.get(), "cancelled attempt must not persist credentials")
+                assertNull(secrets.get())
+                assertEquals("1", prefs.get("connect.manual.unlink"))
+                assertFalse(client.ui.value.linked)
+                assertFalse(client.ui.value.ready)
+            } finally {
+                timeGate.release()
+                client.close()
+            }
+        }
+    }
+
+    @Test
+    fun staleExpectedAuthorizationGenerationRejectsGoogleWithoutRestoringUnlink() = runBlocking<Unit> {
+        DesktopTestBroker().use { broker ->
+            val secrets = BlockingSecretStore()
+            val prefs = MemoryPrefs(mapOf("connect.manual.unlink" to "1"))
+            val client = clientFor(broker, secrets, prefs)
+            try {
+                val capturedGeneration = client.authorizationGeneration()
+                withTimeout(15_000) { client.signOut() }
+                assertEquals("1", prefs.get("connect.manual.unlink"))
+                val result = withTimeout(15_000) {
+                    client.signInGoogle(
+                        syntheticGoogleIdToken("google-sub-stale-generation"),
+                        "challenge-stale",
+                        expectedAuthGeneration = capturedGeneration,
+                    )
+                }
+                assertTrue(result.isFailure, "stale pre-sign-out generation must never authenticate")
+                assertEquals("signed_out", (result.exceptionOrNull() as? ConnectException)?.code)
+                assertEquals(0, secrets.putCalls.get(), "rejected stale generation must not write credentials")
+                assertNull(secrets.get())
+                assertEquals("1", prefs.get("connect.manual.unlink"), "manual unlink must be preserved")
+                assertTrue(broker.receivedMessages("auth.google").isEmpty(), "stale OAuth must not reach the broker")
+                assertFalse(client.ui.value.linked)
+            } finally {
+                client.close()
+            }
+            val fresh = clientFor(broker, secrets, prefs)
+            try {
+                assertFalse(fresh.ui.value.linked)
+                assertNull(secrets.get())
+                assertEquals("1", prefs.get("connect.manual.unlink"))
+            } finally {
+                fresh.close()
+            }
+        }
+    }
+
+    @Test
+    fun googleSignOutWhileHelloBlockedLeavesFreshClientUnlinkedAndManualUnlink() = runBlocking<Unit> {
+        DesktopTestBroker().use { broker ->
+            val secrets = BlockingSecretStore()
+            val prefs = MemoryPrefs(mapOf("connect.manual.unlink" to "1"))
+            val client = clientFor(broker, secrets, prefs)
+            val generation = client.authorizationGeneration()
+            val helloGate = broker.gateNextReply("hello")
+            val teardown = CompletableDeferred<Long>()
+            client.onSessionTeardown = { gen -> if (teardown.isActive) teardown.complete(gen) }
+            try {
+                val auth = async(Dispatchers.Default) {
+                    client.signInGoogle(
+                        syntheticGoogleIdToken("google-sub-signout-hello"),
+                        "challenge-signout-hello",
+                        expectedAuthGeneration = generation,
+                    )
+                }
+                assertTrue(helloGate.awaitEntered(15_000), "Google auth must reach gated hello")
+                assertEquals(0, secrets.putCalls.get(), "gated hello must not persist candidate credentials")
+                assertEquals("1", prefs.get("connect.manual.unlink"))
+                val signOut = async(Dispatchers.Default) { client.signOut() }
+                val authResult = withTimeout(15_000) { auth.await() }
+                assertTrue(authResult.isFailure, "signed-out Google auth must fail")
+                assertTrue(helloGate.releaseAndAwaitFinished(15_000), "hello gate must finish released")
+                withTimeout(15_000) { signOut.await() }
+                withTimeout(10_000) { teardown.await() }
+                assertEquals(0, secrets.putCalls.get())
+                assertNull(secrets.get())
+                assertEquals("1", prefs.get("connect.manual.unlink"), "manual unlink must remain set")
+                assertNull(client.ui.value.error)
+                assertFalse(client.ui.value.linked)
+                assertFalse(client.ui.value.ready)
+            } finally {
+                helloGate.release()
+                client.close()
+            }
+            val fresh = clientFor(broker, secrets, prefs)
+            try {
+                assertFalse(fresh.ui.value.linked)
+                assertNull(secrets.get())
+                assertEquals("1", prefs.get("connect.manual.unlink"))
+            } finally {
+                fresh.close()
+            }
+        }
+    }
+
+    @Test
+    fun rejectedExplicitReplacementBadTokenPreservesPreviousLogin() = runBlocking<Unit> {
+        DesktopTestBroker().use { broker ->
+            val secrets = BlockingSecretStore()
+            val prefs = MemoryPrefs(mapOf("connect.manual.unlink" to "1"))
+            val client = clientFor(broker, secrets, prefs)
+            var previous: String? = null
+            var putsAfterInitial = 0
+            try {
+                assertTrue(client.pair("123456").isSuccess)
+                assertTrue(awaitTrue { client.ui.value.linked && client.ui.value.ready })
+                previous = assertNotNull(secrets.get())
+                putsAfterInitial = secrets.putCalls.get()
+                broker.nextIdentity("a2", "me2", "tok-new-rejected")
+                broker.failNextAuth("bad_token")
+                val replacement = withTimeout(15_000) { client.pair("654321") }
+                assertTrue(replacement.isFailure, "explicit replacement rejection must fail")
+                assertEquals("bad_token", (replacement.exceptionOrNull() as? ConnectException)?.code)
+                assertEquals(putsAfterInitial, secrets.putCalls.get(), "rejected replacement must not write")
+                assertEquals(previous, secrets.get(), "saved login must be preserved on bad_token rejection")
+                assertEquals("1", prefs.get("connect.manual.unlink"))
+                assertTrue(client.ui.value.linked, "prior in-memory login stays linked")
+            } finally {
+                client.close()
+            }
+            val fresh = clientFor(broker, secrets, prefs)
+            try {
+                assertTrue(fresh.ui.value.linked)
+                assertEquals(previous, secrets.get())
+            } finally {
+                fresh.close()
+            }
+        }
+    }
+
+    @Test
+    fun attemptErrorPublicationValidatesEpochInsideMutation() = runBlocking<Unit> {
+        DesktopTestBroker().use { broker ->
+            val secrets = BlockingSecretStore()
+            val prefs = MemoryPrefs(mapOf("connect.manual.unlink" to "1"))
+            val client = clientFor(broker, secrets, prefs)
+            assertTrue(client.pair("123456").isSuccess)
+            assertTrue(awaitTrue { client.ui.value.ready })
+            val gateEntered = CountDownLatch(1)
+            val releaseGate = CountDownLatch(1)
+            val gateTimedOut = AtomicBoolean(false)
+            client.onBeforeErrorPublish = {
+                gateEntered.countDown()
+                if (!releaseGate.await(15, TimeUnit.SECONDS)) gateTimedOut.set(true)
+            }
+            broker.failNextAuth("auth_denied")
+            try {
+                val replacement = async(Dispatchers.Default) { client.pair("654321") }
+                assertTrue(gateEntered.await(15, TimeUnit.SECONDS), "attempt error publication must reach gate")
+                val signOut = async(Dispatchers.Default) { client.signOut() }
+                withTimeout(15_000) { signOut.await() }
+                releaseGate.countDown()
+                val result = withTimeout(15_000) { replacement.await() }
+                assertTrue(result.isFailure)
+                assertEquals(0, secrets.putCalls.get() - 1, "replacement must not persist")
+                assertNull(secrets.get())
+                assertNull(client.ui.value.error, "sign-out must not be repopulated by a stale attempt error")
+                assertFalse(client.ui.value.linked)
+                assertEquals("1", prefs.get("connect.manual.unlink"))
+                assertFalse(gateTimedOut.get(), "error publication gate must be released by the test thread")
+            } finally {
+                releaseGate.countDown()
+                client.onBeforeErrorPublish = null
+                client.close()
             }
         }
     }

@@ -6,6 +6,7 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
@@ -15,17 +16,21 @@ class AndroidConnectSecurityTest {
     private class FakePrefs : SecurePreferences {
         val map = LinkedHashMap<String, String>()
         var failPut = false
+        var failMarkerPut = false
+        var failRemove: (String) -> Boolean = { false }
 
         override fun getString(key: String): String? = map[key]
         override fun commitPut(key: String, value: String): Boolean {
-            if (failPut) return false
+            if (failPut || (failMarkerPut && key == LEGACY_CONNECT_MIGRATED_PREF_KEY)) return false
             map[key] = value
             return true
         }
         override fun commitRemove(key: String): Boolean {
+            if (failRemove(key)) return false
             map.remove(key)
             return true
         }
+        override fun keys(): Set<String> = map.keys.toSet()
     }
 
     private fun aesKey(): SecretKey = KeyGenerator.getInstance("AES").apply { init(256) }.generateKey()
@@ -85,14 +90,14 @@ class AndroidConnectSecurityTest {
 
         // Legacy unbound blob under the old unscoped "token" key.
         prefs.map[LEGACY_CONNECT_SECRET_PREF_KEY] = legacyUnboundBlob(key, payload)
-        val store = scopedConnectSecretStore(prefs, endpointId) { key }
+        val store = scopedConnectSecretStore(prefs, endpointId, allowLegacyMigration = true, ownsLegacyData = true) { key }
         assertEquals(payload, store.get(), "legacy token must migrate into the endpoint-scoped key")
         assertNull(prefs.map[LEGACY_CONNECT_SECRET_PREF_KEY], "old unscoped key must be cleared")
         assertNotNull(prefs.map[scopedKey])
         assertFalse(prefs.map.getValue(scopedKey).contains("LEGACY-TOKEN-MARKER"))
 
         // A fresh scoped store instance restores the migrated token.
-        val reopened = scopedConnectSecretStore(prefs, endpointId) { key }
+        val reopened = scopedConnectSecretStore(prefs, endpointId, allowLegacyMigration = true, ownsLegacyData = true) { key }
         assertEquals(payload, reopened.get())
         // Another endpoint never sees the first endpoint's token.
         val other = scopedConnectSecretStore(prefs, AndroidConnectConfig.endpointId("wss://other.example/v1/ws")) { key }
@@ -109,7 +114,7 @@ class AndroidConnectSecurityTest {
         // Existing scoped token wins over a stale legacy token, which is cleared.
         DurableKeystoreSecretStore(prefs, scopedKey, { key }).put("SCOPED-TOKEN")
         DurableKeystoreSecretStore(prefs, LEGACY_CONNECT_SECRET_PREF_KEY, { key }).put("OLD-TOKEN")
-        val store = scopedConnectSecretStore(prefs, endpointId) { key }
+        val store = scopedConnectSecretStore(prefs, endpointId, allowLegacyMigration = true, ownsLegacyData = true) { key }
         assertEquals("SCOPED-TOKEN", store.get())
         assertNull(prefs.map[LEGACY_CONNECT_SECRET_PREF_KEY])
 
@@ -117,11 +122,11 @@ class AndroidConnectSecurityTest {
         val retryPrefs = FakePrefs()
         retryPrefs.map[LEGACY_CONNECT_SECRET_PREF_KEY] = legacyUnboundBlob(key, "RETRY-TOKEN")
         retryPrefs.failPut = true
-        val failed = scopedConnectSecretStore(retryPrefs, endpointId) { key }
+        val failed = scopedConnectSecretStore(retryPrefs, endpointId, allowLegacyMigration = true, ownsLegacyData = true) { key }
         assertNull(failed.get())
         assertNotNull(retryPrefs.map[LEGACY_CONNECT_SECRET_PREF_KEY], "legacy must be preserved on failed migration")
         retryPrefs.failPut = false
-        val retried = scopedConnectSecretStore(retryPrefs, endpointId) { key }
+        val retried = scopedConnectSecretStore(retryPrefs, endpointId, allowLegacyMigration = true, ownsLegacyData = true) { key }
         assertEquals("RETRY-TOKEN", retried.get())
         assertNull(retryPrefs.map[LEGACY_CONNECT_SECRET_PREF_KEY])
     }
@@ -133,8 +138,121 @@ class AndroidConnectSecurityTest {
         val endpointId = AndroidConnectConfig.endpointId("wss://xmusic.milmanart.win/v1/ws")
         val legacy = DurableKeystoreSecretStore(prefs, LEGACY_CONNECT_SECRET_PREF_KEY, { key })
         assertTrue(legacy.tombstone())
-        val store = scopedConnectSecretStore(prefs, endpointId) { key }
+        val store = scopedConnectSecretStore(prefs, endpointId, allowLegacyMigration = true, ownsLegacyData = true) { key }
         assertNull(store.get(), "a legacy tombstone must never become a valid scoped token")
         assertNull(prefs.map[LEGACY_CONNECT_SECRET_PREF_KEY])
     }
+
+    @Test
+    fun legacyMigrationRequiresTrustedEndpointAndFailedMigrationNeverLeaksOrCrossesEndpoints() {
+        val prefs = FakePrefs()
+        val key = aesKey()
+        val defaultUrl = "wss://xmusic.milmanart.win/v1/ws"
+        val defaultId = AndroidConnectConfig.endpointId(defaultUrl)
+        val otherId = AndroidConnectConfig.endpointId("wss://other.example/v1/ws")
+        val payload = """{"device_token":"LEGACY-TRUST-MARKER","account_id":"a1","device_id":"me"}"""
+        prefs.map[LEGACY_CONNECT_SECRET_PREF_KEY] = legacyUnboundBlob(key, payload)
+
+        // An untrusted/custom endpoint must not copy the unscoped credential.
+        val untrusted = scopedConnectSecretStore(
+            prefs, otherId, allowLegacyMigration = false, ownsLegacyData = false,
+        ) { key }
+        assertNull(untrusted.get())
+        assertNotNull(prefs.map[LEGACY_CONNECT_SECRET_PREF_KEY], "untrusted endpoint must leave legacy untouched")
+        assertNull(prefs.map["$CONNECT_SECRET_PREF_KEY_PREFIX$otherId"])
+
+        // Failed scoped write keeps legacy for retry without a migration marker.
+        prefs.failPut = true
+        val failed = scopedConnectSecretStore(
+            prefs, defaultId, allowLegacyMigration = true, ownsLegacyData = true,
+        ) { key }
+        assertNull(failed.get())
+        assertNotNull(prefs.map[LEGACY_CONNECT_SECRET_PREF_KEY])
+        assertNull(prefs.map[LEGACY_CONNECT_MIGRATED_PREF_KEY])
+
+        // Marker write failure rolls back the scoped copy and keeps legacy for a retry.
+        prefs.failPut = false
+        prefs.failMarkerPut = true
+        val markerFailed = scopedConnectSecretStore(
+            prefs, defaultId, allowLegacyMigration = true, ownsLegacyData = true,
+        ) { key }
+        assertNull(markerFailed.get())
+        assertNull(prefs.map["$CONNECT_SECRET_PREF_KEY_PREFIX$defaultId"])
+        assertNotNull(prefs.map[LEGACY_CONNECT_SECRET_PREF_KEY])
+
+        // Healthy retry migrates, records provenance marker and clears legacy.
+        prefs.failMarkerPut = false
+        val migrated = scopedConnectSecretStore(
+            prefs, defaultId, allowLegacyMigration = true, ownsLegacyData = true,
+        ) { key }
+        assertEquals(payload, migrated.get())
+        assertNull(prefs.map[LEGACY_CONNECT_SECRET_PREF_KEY])
+        assertEquals("1", prefs.map[LEGACY_CONNECT_MIGRATED_PREF_KEY])
+        // Another endpoint still sees nothing from the default endpoint's store.
+        val other = scopedConnectSecretStore(
+            prefs, otherId, allowLegacyMigration = false, ownsLegacyData = false,
+        ) { key }
+        assertNull(other.get())
+    }
+
+    @Test
+    fun survivingLegacyCredentialIsNeverRemigratedAfterSignOutEvenWhenClearFails() {
+        val prefs = FakePrefs()
+        val key = aesKey()
+        val endpointId = AndroidConnectConfig.endpointId("wss://xmusic.milmanart.win/v1/ws")
+        val payload = """{"device_token":"LEGACY-SIGNOUT-MARKER","account_id":"a1","device_id":"me"}"""
+        prefs.map[LEGACY_CONNECT_SECRET_PREF_KEY] = legacyUnboundBlob(key, payload)
+        prefs.failRemove = { it == LEGACY_CONNECT_SECRET_PREF_KEY }
+
+        val store = scopedConnectSecretStore(
+            prefs, endpointId, allowLegacyMigration = true, ownsLegacyData = true,
+        ) { key }
+        assertEquals(payload, store.get(), "migration writes scoped credential even if legacy delete fails")
+        assertNotNull(prefs.map[LEGACY_CONNECT_SECRET_PREF_KEY])
+        assertEquals("1", prefs.map[LEGACY_CONNECT_MIGRATED_PREF_KEY])
+
+        // Sign-out clears scoped data but the surviving legacy delete failure must propagate for durable recovery.
+        assertFailsWith<IllegalStateException> { store.clear() }
+        assertNull(prefs.map["$CONNECT_SECRET_PREF_KEY_PREFIX$endpointId"])
+        assertNotNull(prefs.map[LEGACY_CONNECT_SECRET_PREF_KEY])
+
+        // A fresh store must not migrate the surviving legacy credential again after sign-out.
+        val fresh = scopedConnectSecretStore(
+            prefs, endpointId, allowLegacyMigration = true, ownsLegacyData = true,
+        ) { key }
+        assertNull(fresh.get(), "surviving legacy credential must not resurrect a signed-out login")
+        assertNull(prefs.map["$CONNECT_SECRET_PREF_KEY_PREFIX$endpointId"])
+
+        // Tombstone fallback invalidates both scoped and remaining legacy material.
+        prefs.failRemove = { false }
+        val retryStore = scopedConnectSecretStore(
+            prefs, endpointId, allowLegacyMigration = true, ownsLegacyData = true,
+        ) { key }
+        assertNull(retryStore.get())
+        assertTrue(retryStore.tombstone())
+        assertEquals(SECRET_STORE_TOMBSTONE, prefs.map[LEGACY_CONNECT_SECRET_PREF_KEY]?.let {
+            DurableKeystoreSecretStore(prefs, LEGACY_CONNECT_SECRET_PREF_KEY, { key }).get()
+        })
+    }
+
+    @Test
+    fun legacyGlobalSignOutRecoveryClearsAllEndpointCredentialsOrFailsClosed() {
+        val prefs = FakePrefs()
+        val key = aesKey()
+        val a = AndroidConnectConfig.endpointId("wss://a.example/v1/ws")
+        val b = AndroidConnectConfig.endpointId("wss://b.example/v1/ws")
+        DurableKeystoreSecretStore(prefs, LEGACY_CONNECT_SECRET_PREF_KEY, { key }).put("legacy")
+        DurableKeystoreSecretStore(prefs, "$CONNECT_SECRET_PREF_KEY_PREFIX$a", { key }).put("token-a")
+        DurableKeystoreSecretStore(prefs, "$CONNECT_SECRET_PREF_KEY_PREFIX$b", { key }).put("token-b")
+        prefs.map[LEGACY_CONNECT_MIGRATED_PREF_KEY] = "1"
+
+        prefs.failRemove = { it == "$CONNECT_SECRET_PREF_KEY_PREFIX$b" }
+        assertFalse(recoverLegacyConnectSignOut(prefs), "partial cleanup must report failure")
+        assertTrue(recoverLegacyConnectSignOut(prefs).not(), "failed scope remains recoverable")
+        prefs.failRemove = { false }
+        assertTrue(recoverLegacyConnectSignOut(prefs))
+        assertTrue(prefs.keys().none { it == LEGACY_CONNECT_SECRET_PREF_KEY || it.startsWith(CONNECT_SECRET_PREF_KEY_PREFIX) })
+        assertNull(prefs.map[LEGACY_CONNECT_MIGRATED_PREF_KEY])
+    }
+
 }

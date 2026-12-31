@@ -369,7 +369,9 @@ fun ConnectSettingsCard(
                                 put("linked", ui.linked)
                                 put("ytSignedIn", ytSignedIn)
                             })
-                            if (ui.linked) connect.signOut()
+                            // Explicit sign-out always invalidates pending Connect auth generation and manual unlink,
+                            // even when the Connect UI is not linked yet (e.g. a Google OIDC login is in flight).
+                            connect.signOut()
                             onYouTubeSignOut?.invoke()
                             onToast(tr("Вы вышли", "You're signed out"))
                         } finally {

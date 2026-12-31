@@ -893,6 +893,16 @@ class Player(
 
     // ---- Connect (phase M2) ----
 
+    private var connectCollector: Job? = null
+
+    /** Detaches a specific closed/replaced client so its UI collector and handlers cannot act on the player. */
+    fun detachConnect(c: ConnectClient) {
+        if (connect !== c) return
+        connect = null
+        connectCollector?.cancel()
+        connectCollector = null
+    }
+
     /** Wires the Connect link: remote control in, our own playback out (docs/ARCHITECTURE.md §6). */
     /**
      * False while a local save that wins over the account's place is pending (the queue saved right before an in-app
@@ -902,12 +912,13 @@ class Player(
 
     fun attachConnect(c: ConnectClient) {
         if (closed) return
+        connectCollector?.cancel()
         connect = c
         c.onCmd = { action, args -> handleConnectCmd(action, args) }
         c.onCmdEnvelope = { env -> handleConnectCmdEnvelope(env) }
         c.onYield = { handleConnectYield() }
         c.onTake = { state, queue, play -> handleConnectTake(state, queue, play) }
-        scope.launch {
+        connectCollector = scope.launch {
             var wasReady = false
             c.ui.collect { presence ->
                 syncRemoteMirror()

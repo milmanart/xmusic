@@ -46,6 +46,12 @@ android {
         versionName = providers.gradleProperty("xmusic.versionName").orNull ?: "0.1.73"
         // Dev intent extras (connect_url, focus_host, solver_probe, ...) are only honoured by builds that opt in.
         buildConfigField("boolean", "DEV_EXTRAS", "false")
+        // Optional registered Android OAuth presenter client id for hybrid Google ID tokens (azp != web aud).
+        val googleAndroidClientId = (providers.gradleProperty("xmusic.googleAndroidClientId").orNull ?: "")
+            .trim()
+            .replace("\\", "\\\\")
+            .replace("\"", "\\\"")
+        buildConfigField("String", "GOOGLE_ANDROID_CLIENT_ID", "\"$googleAndroidClientId\"")
         val focusRuntime = listOf(
             "ort" to libs.versions.onnxruntime.get(),
             "qnn-ep" to libs.versions.qnn.ep.get(),

@@ -11,12 +11,24 @@ import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
 import com.google.android.libraries.identity.googleid.GoogleIdTokenParsingException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import win.milmanart.xmusic.BuildConfig
 import win.milmanart.xmusic.connect.GoogleIdTokenVerifier
 import win.milmanart.xmusic.tr
 import win.milmanart.xmusic.xlog
 
-private const val WEB_CLIENT_ID = "305808898597-vogmsg7b0vagcohsrtk1nk3kbepu4ugj.apps.googleusercontent.com"
-private val googleIdTokenVerifier by lazy { GoogleIdTokenVerifier() }
+internal const val GOOGLE_WEB_CLIENT_ID = "305808898597-vogmsg7b0vagcohsrtk1nk3kbepu4ugj.apps.googleusercontent.com"
+private const val WEB_CLIENT_ID = GOOGLE_WEB_CLIENT_ID
+private val GOOGLE_CLIENT_ID_PATTERN = Regex("[A-Za-z0-9_-]+\\.apps\\.googleusercontent\\.com")
+
+/** Registered Android presenter allowlist for hybrid tokens; configured explicitly, never inferred from token data. */
+internal fun googleAllowedPresenters(raw: String = BuildConfig.GOOGLE_ANDROID_CLIENT_ID): Set<String> {
+    val clean = raw.trim()
+    return if (clean.matches(GOOGLE_CLIENT_ID_PATTERN)) setOf(clean) else emptySet()
+}
+
+private val googleIdTokenVerifier by lazy {
+    GoogleIdTokenVerifier(allowedPresenters = googleAllowedPresenters())
+}
 
 /**
  * Signs in with Google via Android Credential Manager and returns an OpenID ID token targeting the xMusic Web OAuth

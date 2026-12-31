@@ -62,6 +62,8 @@ open class DesktopYtSyncHost(
     private var offerTicket: ConnectClient.SyncSession? = null
     @Volatile private var stopped = false
     internal var nowMs: () -> Long = { Platform.nowMs() }
+    /** Deterministic test seam invoked before final `yt.sync.res` delivery. */
+    internal var beforeFinalDeliveryForTest: (suspend () -> Unit)? = null
 
     private val _ui = MutableStateFlow(YtSyncOfferUi())
     val ui: StateFlow<YtSyncOfferUi> = _ui.asStateFlow()
@@ -224,6 +226,7 @@ open class DesktopYtSyncHost(
 
     private fun liveReadyLocked(token: YtSyncOffer, generation: Long): Boolean {
         if (stopped || offer !== token || offerGeneration != generation) return false
+        if (nowMs() >= expiresAtMs) return false
         val state = connect.ui.value
         val deviceId = state.deviceId?.takeIf { it.isNotBlank() } ?: return false
         if (!state.linked || !state.ready || deviceId != token.deviceId) return false
@@ -238,9 +241,11 @@ open class DesktopYtSyncHost(
         val key: ByteArray
         val token: YtSyncOffer
         val generation: Long
+        val pinnedTicket: ConnectClient.SyncSession
         synchronized(lock) {
             val held = offer
-            val valid = held != null && !sent && !done && !stopped &&
+            val ticket = offerTicket
+            val valid = held != null && ticket != null && !sent && !done && !stopped &&
                 nowMs() < expiresAtMs && sameSid(held.sid, sid) &&
                 from.isNotBlank() && from != held.deviceId &&
                 liveReadyLocked(held, offerGeneration)
@@ -248,15 +253,17 @@ open class DesktopYtSyncHost(
                 scope.launch { connect.sendYtSyncRes(from, reqId, sid, error = "expired") }
                 return
             }
-            val h = held
-            // One request per code: the key is spent here even if sealing fails below. The request works on its
-            // own copy, so a cancel or refresh that wipes the offer's key cannot clear the material mid-seal.
+            val h = held!!
+            // One request per code: the key is spent and URI retired here even if sealing fails below. The request
+            // works on its own copy, so a cancel or refresh that wipes the offer's key cannot clear material mid-seal.
             deviceId = h.deviceId
             key = h.key.copyOf()
             // Strictly single-use: wipe the offer's key as soon as the one-shot seal job owns its copy.
             h.key.fill(0)
+            h.retireUri()
             token = h
             generation = offerGeneration
+            pinnedTicket = ticket!!
             sent = true
             expectedRecipient = from
         }
@@ -275,12 +282,30 @@ open class DesktopYtSyncHost(
                     scope.launch { connect.sendYtSyncRes(from, reqId, sid, error = "expired") }
                     return@launch
                 }
-                // A cancel/refresh, logout, 401 or connect change while sealing retires the old operation.
+                // A cancel/refresh, logout, 401, expiry or connect change while sealing retires the old operation.
                 val stillValid = synchronized(lock) {
-                    liveReadyLocked(token, generation) && expectedRecipient == from && !done
+                    liveReadyLocked(token, generation) && expectedRecipient == from && !done && nowMs() < expiresAtMs
                 }
                 if (stillValid) {
-                    scope.launch { connect.sendYtSyncRes(from, reqId, sid, nonce = sealed.first, ct = sealed.second) }
+                    scope.launch {
+                        beforeFinalDeliveryForTest?.invoke()
+                        // Pin delivery to the original live ticket and revalidate through cancel/expiry/reconnect
+                        // immediately before writing; never fall back to a replacement socket.
+                        connect.sendYtSyncRes(
+                            from,
+                            reqId,
+                            sid,
+                            nonce = sealed.first,
+                            ct = sealed.second,
+                            expectedSession = pinnedTicket,
+                            authorize = {
+                                synchronized(lock) {
+                                    liveReadyLocked(token, generation) &&
+                                        expectedRecipient == from && !done && nowMs() < expiresAtMs
+                                }
+                            },
+                        )
+                    }
                 }
             } finally {
                 key.fill(0)

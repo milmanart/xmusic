@@ -4,6 +4,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -143,6 +144,10 @@ internal class DesktopAccountRuntime(
 
     private val activeOidc = AtomicReference<Job?>(null)
     private val activeReceive = AtomicReference<Job?>(null)
+    private val oidcGeneration = AtomicLong(0L)
+    /** Test seams for deterministic overlapping-OIDC ownership checks (never set in production). */
+    internal var beforeOidcRegisterForTest: (suspend () -> Unit)? = null
+    internal var beforeOidcResultCheckForTest: (suspend () -> Unit)? = null
     private val receiveGuard = AtomicBoolean(false)
 
     private val qrOps = Channel<suspend () -> Unit>(Channel.UNLIMITED)
@@ -386,7 +391,8 @@ internal class DesktopAccountRuntime(
         if (closed || !runtimeScope.isActive) {
             return Result.failure(SignInError(tr("Вход отменён", "Sign-in cancelled")))
         }
-        val job = runtimeScope.async {
+        val attemptGeneration = oidcGeneration.incrementAndGet()
+        val job = runtimeScope.async(start = CoroutineStart.LAZY) {
             try {
                 if (runner != null) {
                     runner(challenge) { url -> openBrowser(url) }
@@ -399,9 +405,25 @@ internal class DesktopAccountRuntime(
                 Result.failure(SignInError(tr("Не удалось войти", "Sign-in failed")))
             }
         }
-        activeOidc.getAndSet(job)?.cancel()
+        // Publish ownership (lazy) and invalidate the previous attempt before any work can start.
+        val previous = activeOidc.getAndSet(job)
+        previous?.cancel()
         try {
-            return job.await()
+            beforeOidcRegisterForTest?.invoke()
+            if (closed || !runtimeScope.isActive || oidcGeneration.get() != attemptGeneration ||
+                activeOidc.get() !== job
+            ) {
+                job.cancel()
+                return Result.failure(SignInError(tr("Вход отменён", "Sign-in cancelled")))
+            }
+            job.start()
+            val result = job.await()
+            beforeOidcResultCheckForTest?.invoke()
+            // Consume the result only while this exact attempt still owns the OIDC slot and generation.
+            if (closed || oidcGeneration.get() != attemptGeneration || activeOidc.get() !== job) {
+                return Result.failure(SignInError(tr("Вход отменён", "Sign-in cancelled")))
+            }
+            return result
         } catch (ce: CancellationException) {
             job.cancel()
             if (!currentCoroutineContext().isActive) throw ce
@@ -475,6 +497,7 @@ internal class DesktopAccountRuntime(
     /** Single sign-out owner: stops exchange, then runs one checked YouTube + Connect sign-out. */
     suspend fun signOutAll(): Result<Unit> {
         activeReceive.getAndSet(null)?.cancel()
+        oidcGeneration.incrementAndGet()
         activeOidc.getAndSet(null)?.cancel()
         runCatching { host?.cancel() }
         val result = auth.signOutAllChecked()
@@ -492,6 +515,7 @@ internal class DesktopAccountRuntime(
             closed = true
             qrToken.incrementAndGet()
             qrOps.close()
+            oidcGeneration.incrementAndGet()
             activeOidc.getAndSet(null)?.cancel()
             activeReceive.getAndSet(null)?.cancel()
             runCatching { host?.cancel() }
