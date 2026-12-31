@@ -491,8 +491,9 @@ private:
     CleanupNode* cleanup_tail_ = nullptr;
     bool cleanup_busy_ = false;
     bool cleanup_stop_ = false;
-    // Preallocated emergency storage for decoder snapshot references when cleanup-node allocation fails.
-    // Protected by mu_; cleared on the control thread during Engine destruction.
+    // Preallocated reusable emergency storage for decoder snapshot references when cleanup-node allocation
+    // fails. Protected by cleanup_mu_; the cleanup worker drains and returns slots to the decoder handoff,
+    // and any remaining references are cleared on the control thread during Engine destruction.
     static constexpr size_t kHandoffParkedSlots = 16;
     std::shared_ptr<Track> handoff_parked_[kHandoffParkedSlots];
     std::mutex dec_mu_;
