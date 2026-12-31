@@ -117,10 +117,12 @@ class YouTubeSessionPersistenceTest {
         val secure = FakeSecurePrefs()
         val key = aesKey()
         val persistence = YouTubeSessionPersistence(prefs, stores(secure, key))
+        assertTrue(persistence.save("SAPISID=old; __Secure-3PAPISID=old-psid"))
 
         // Simulate a failed logout that leaves the durable clear marker in place.
-        prefs.failDurableRemove = true
+        secure.failRemove = true
         assertFalse(persistence.clear())
+        secure.failRemove = false
         assertTrue(persistence.recoveryRequired)
         assertEquals("1", prefs.get(PREF_YOUTUBE_CLEAR_PENDING))
 
