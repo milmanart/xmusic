@@ -12,6 +12,7 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import win.milmanart.xmusic.connect.SECRET_STORE_TOMBSTONE
+import win.milmanart.xmusic.connect.readStrict
 import win.milmanart.xmusic.connect.SecretReadResult
 
 class AndroidConnectSecurityTest {
