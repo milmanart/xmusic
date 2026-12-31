@@ -926,8 +926,18 @@ class DesktopRangeTransferTest {
         }
     }
 
+    /**
+     * Ordinary single-exchange handling of a plaintext 421 response, not automatic follow-up coverage: a loopback
+     * HTTP/1.1 exchange is never coalesced, and OkHttp's RetryAndFollowUpInterceptor only follows 421 on a coalesced
+     * HTTP/2 connection shared with another host (`Exchange.isCoalescedConnection`). This test therefore proves only
+     * that the production client exposes the original 421 with one physical exchange. Genuine automatic 421 follow-up
+     * blocking would need a coalesced HTTPS/HTTP/2 loopback server trusted by the production factory, which has no
+     * trust or connection seam for that; automatic follow-up rejection is instead covered by
+     * `productionNoRedirectClientBlocksAutomaticFollowUpOnGated503`, where `Retry-After: 0` really makes OkHttp issue
+     * a follow-up on a non-coalesced exchange and the registered production network interceptor aborts it.
+     */
     @Test
-    fun productionNoRedirectClientDoesNotFollow421WithSecondExchange() = runBlocking<Unit> {
+    fun productionNoRedirectClientReturnsNonCoalescedPlaintext421AfterSingleExchange() = runBlocking<Unit> {
         val physicalRequests = AtomicInteger()
         val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
         server.createContext("/") { exchange ->
