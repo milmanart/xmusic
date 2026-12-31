@@ -125,7 +125,24 @@ public:
         }
         run_callbacks(run);
     }
-    ~Retirer() { collect(~0ull, true); }
+    // Final teardown drain: execute every queued callback regardless of generation/idle without any
+    // allocation (queue storage is swapped into a stack vector, callbacks run outside the lock). Used by
+    // Engine destruction so a failed allocating collectors cannot strand grace nodes/track references.
+    void drain_all() noexcept {
+        std::vector<std::pair<uint64_t, std::function<void()>>> pending;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            pending.swap(q_);
+        }
+        for (auto& ent : pending) {
+            if (!ent.second) continue;
+            try {
+                ent.second();
+            } catch (...) {
+            }
+        }
+    }
+    ~Retirer() { drain_all(); }
 
 private:
     static void run_callbacks(std::vector<std::function<void()>>& run) noexcept {

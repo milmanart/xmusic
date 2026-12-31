@@ -15014,6 +15014,100 @@ static void test_queued_seek_assignment_identity() {
         e.set_track(nullptr, 0);
         e.test_set_fake_device(false);
     }
+    // M8: clearing a promoted, unrendered slot while its inherited seek is still queued must not fade
+    // samples from the promoted track's unplayed head at cursor zero.
+    {
+        const int64_t cur_frames = 960;
+        const int64_t next_frames = 48000 * 8;
+        const int64_t target = 192000;
+        std::vector<int16_t> cur_pcm(static_cast<size_t>(cur_frames) * 2, 0);
+        fill_tone_pcm(cur_pcm, cur_frames, 300.0, 8000.0, 48000);
+        std::vector<int16_t> next_pcm(static_cast<size_t>(next_frames) * 2, 0);
+        fill_tone_pcm(next_pcm, next_frames, 500.0, 8000.0, 48000);
+        fill_tone_pcm(next_pcm, next_frames, 300.0, 8000.0, 48000, 0, 960);
+        fill_tone_pcm(next_pcm, next_frames, 1100.0, 8000.0, 48000, target, target + 960);
+        Engine e(48000, 0);
+        e.test_set_auto_housekeeping(false);
+        e.test_set_fake_device(true);
+        auto cur = make_pcm_track(e, cur_pcm, cur_frames);
+        auto nxt = make_pcm_track(e, next_pcm, next_frames);
+        CHECK(e.set_track(cur, 0) == XC_OK);
+        CHECK(e.set_next(nxt) == XC_OK);
+        CHECK(e.play(0) == XC_OK);
+        std::vector<float> out(2 * 1920, 0.f);
+        e.test_mixer_after_commands_arm(true);
+        std::thread renderer([&] { e.render(out.data(), 1920); });
+        CHECK(e.test_wait_mixer_after_commands_entered(3000));
+        CHECK(e.seek(target) == XC_OK);
+        e.test_mixer_after_commands_release();
+        renderer.join();
+        e.test_mixer_after_commands_arm(false);
+        CHECK(e.set_track(nullptr, 0) == XC_OK);
+        std::vector<float> out2(2 * 960, 0.f);
+        e.render(out2.data(), 960);
+        xc_engine_status st{};
+        e.status(&st);
+        CHECK(st.track_id == 0);
+        CHECK(st.state == XC_STOPPED);
+        float peak = 0.f;
+        for (float v : out2) peak = std::max(peak, std::fabs(v));
+        CHECK(peak < 1e-6f);
+        e.stop();
+        e.set_track(nullptr, 0);
+        e.test_set_fake_device(false);
+    }
+    // M8: replacing a promoted, unrendered slot must start the replacement without fading the old
+    // promoted track's unplayed head; compare unique replacement PCM with its normal fade-in.
+    {
+        const int64_t cur_frames = 960;
+        const int64_t next_frames = 48000 * 8;
+        const int64_t repl_frames = 48000 * 4;
+        const int64_t target = 192000;
+        std::vector<int16_t> cur_pcm(static_cast<size_t>(cur_frames) * 2, 0);
+        fill_tone_pcm(cur_pcm, cur_frames, 300.0, 8000.0, 48000);
+        std::vector<int16_t> next_pcm(static_cast<size_t>(next_frames) * 2, 0);
+        fill_tone_pcm(next_pcm, next_frames, 500.0, 8000.0, 48000);
+        fill_tone_pcm(next_pcm, next_frames, 300.0, 8000.0, 48000, 0, 960);
+        fill_tone_pcm(next_pcm, next_frames, 1100.0, 8000.0, 48000, target, target + 960);
+        std::vector<int16_t> repl_pcm(static_cast<size_t>(repl_frames) * 2, 0);
+        fill_tone_pcm(repl_pcm, repl_frames, 1900.0, 8000.0, 48000);
+        Engine e(48000, 0);
+        e.test_set_auto_housekeeping(false);
+        e.test_set_fake_device(true);
+        auto cur = make_pcm_track(e, cur_pcm, cur_frames);
+        auto nxt = make_pcm_track(e, next_pcm, next_frames);
+        auto repl = make_pcm_track(e, repl_pcm, repl_frames);
+        CHECK(e.set_track(cur, 0) == XC_OK);
+        CHECK(e.set_next(nxt) == XC_OK);
+        CHECK(e.play(0) == XC_OK);
+        std::vector<float> out(2 * 1920, 0.f);
+        e.test_mixer_after_commands_arm(true);
+        std::thread renderer([&] { e.render(out.data(), 1920); });
+        CHECK(e.test_wait_mixer_after_commands_entered(3000));
+        CHECK(e.seek(target) == XC_OK);
+        e.test_mixer_after_commands_release();
+        renderer.join();
+        e.test_mixer_after_commands_arm(false);
+        CHECK(e.set_track(repl, 0) == XC_OK);
+        std::vector<float> out2(2 * 960, 0.f);
+        e.render(out2.data(), 960);
+        xc_engine_status st{};
+        e.status(&st);
+        CHECK(st.track_id == repl->id);
+        CHECK(repl->op_role() == kRoleCurrent);
+        CHECK(nxt->op_role() == kRoleNone);
+        float fade = 0.f;
+        const float fade_step = 1.f / (15.f * 48000.f / 1000.f);
+        for (int i = 0; i < 960; ++i) {
+            fade = std::min(1.f, fade + fade_step);
+            const float want = (repl_pcm[static_cast<size_t>(i) * 2] / 32768.0f) * fade;
+            CHECK(std::fabs(out2[2 * i] - want) < 1e-4f);
+            CHECK(std::fabs(out2[2 * i + 1] - want) < 1e-4f);
+        }
+        e.stop();
+        e.set_track(nullptr, 0);
+        e.test_set_fake_device(false);
+    }
     // H1b: seek(192000) followed by set_next(B) while the A->B promotion render is paused. The pending
     // seek must follow the promoted current slot and render the target once, not be lost/near zero.
     {
@@ -15816,6 +15910,134 @@ static void test_cleanup_worker_collect_alloc_failure() {
 #endif
 }
 
+// Astra third-final M7: Engine destruction must drain pending retirement callbacks allocation-free even
+// when the allocating collector is failing, so no grace node leaks the track/shared retirer.
+static void test_cleanup_destructor_final_drain_alloc_failure() {
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+    using namespace xc;
+    track_test_reset_decoder_destroy_count();
+    retirer_test_fail_batch_alloc(0);
+    std::weak_ptr<Track> wt;
+    Engine* e = new Engine(48000, 0);
+    auto t = std::make_shared<Track>(e->next_track_id(), e->shared(), 1, 0);
+    t->ready.store(false, std::memory_order_release);
+    wt = t;
+    CHECK(e->set_track(t, 0) == XC_OK);
+    t.reset();
+    e->test_housekeeping_gate_arm(true);
+    CHECK(e->set_track(nullptr, 0) == XC_OK);
+    const bool hk_entered = e->test_housekeeping_gate_wait_entered(5000);
+    CHECK(hk_entered);
+    bool only_grace = false;
+    if (hk_entered) {
+        retirer_test_fail_batch_alloc(100000000);
+        e->test_housekeeping_gate_release();
+        e->test_housekeeping_gate_arm(false);
+        for (int i = 0; i < 5000 && !only_grace; ++i) {
+            if (wt.use_count() == 1 && e->test_wait_cleanup_idle(100)) only_grace = true;
+            else std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        CHECK(only_grace);
+        CHECK(!wt.expired());
+        CHECK(retirer_test_fail_batch_alloc_remaining() > 0);
+    } else {
+        e->test_housekeeping_gate_arm(false);
+        e->test_housekeeping_gate_release();
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    delete e;
+    const auto elapsed_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+    retirer_test_fail_batch_alloc(0);
+    CHECK(elapsed_ms < 5000);
+    CHECK(wt.expired());
+    CHECK(track_test_decoder_destroy_count() == 0);
+#endif
+}
+
+// Astra third-final M7: persistent handoff cleanup-node allocation failure must not spin decoder workers
+// during Engine joins; the reference is parked in preallocated fallback storage, shutdown stays bounded
+// and the track expires when the control thread clears it.
+static void test_cleanup_handoff_alloc_failure_shutdown() {
+#ifdef XCORE_ENABLE_TEST_NO_DEVICE
+    using namespace xc;
+    track_test_reset_decoder_destroy_count();
+    retirer_test_fail_batch_alloc(0);
+    engine_test_fail_handoff_node_alloc(0);
+    engine_test_reset_handoff_node_alloc_failures();
+    std::weak_ptr<Track> wt;
+    Engine* e = new Engine(48000, 0);
+    auto t = std::make_shared<Track>(e->next_track_id(), e->shared(), 1, 0);
+    t->ready.store(false, std::memory_order_release);
+    wt = t;
+    e->test_worker_gate_arm(true);
+    CHECK(e->set_next(t) == XC_OK);
+    t.reset();
+    const bool worker_entered = e->test_wait_worker_gate_entered(3000);
+    CHECK(worker_entered);
+    e->test_housekeeping_gate_arm(true);
+    CHECK(e->set_next(nullptr) == XC_OK);
+    const bool hk_entered = e->test_housekeeping_gate_wait_entered(5000);
+    CHECK(hk_entered);
+    if (worker_entered && hk_entered) {
+        e->shared()->retirer.collect(&e->shared()->gen);
+        CHECK(e->test_wait_cleanup_idle(3000));
+        e->test_housekeeping_gate_release();
+        e->test_housekeeping_gate_arm(false);
+        bool only_worker = false;
+        for (int i = 0; i < 5000 && !only_worker; ++i) {
+            if (wt.use_count() == 1 && e->test_wait_cleanup_idle(100)) only_worker = true;
+            else std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        CHECK(only_worker);
+        if (only_worker) {
+            CHECK(!wt.expired());
+            CHECK(track_test_decoder_destroy_count() == 0);
+            engine_test_fail_handoff_node_alloc(1000000);
+            e->test_worker_gate_arm(false);  // resume the next decoder into failing handoff
+            bool failed_seen = false;
+            for (int i = 0; i < 3000 && !failed_seen; ++i) {
+                failed_seen = engine_test_handoff_node_alloc_failures() > 0;
+                if (!failed_seen) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            CHECK(failed_seen);
+            std::atomic<bool> destroyed{false};
+            std::thread destroyer([&] {
+                delete e;
+                destroyed.store(true, std::memory_order_release);
+            });
+            bool done = false;
+            for (int i = 0; i < 3000; ++i) {
+                if (destroyed.load(std::memory_order_acquire)) {
+                    done = true;
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            if (!done) engine_test_fail_handoff_node_alloc(0);  // let a spinning regression finish
+            destroyer.join();
+            engine_test_fail_handoff_node_alloc(0);
+            CHECK(done);
+            CHECK(engine_test_handoff_node_alloc_failures() > 0);
+            CHECK(wt.expired());
+            CHECK(track_test_decoder_destroy_count() == 0);
+            e = nullptr;
+        } else {
+            delete e;
+            e = nullptr;
+        }
+    } else {
+        e->test_housekeeping_gate_arm(false);
+        e->test_housekeeping_gate_release();
+        e->test_worker_gate_arm(false);
+        delete e;
+        e = nullptr;
+    }
+    engine_test_fail_handoff_node_alloc(0);
+    CHECK(track_test_decoder_destroy_count() == 0);
+#endif
+}
+
 #if defined(_WIN32)
 static bool wide_env(const wchar_t* name, std::wstring* out) {
     DWORD n = GetEnvironmentVariableW(name, nullptr, 0);
@@ -16023,6 +16245,8 @@ int main() {
     std::printf("RUN test_cleanup_final_destructor_handoff\n"); std::fflush(stdout); test_cleanup_final_destructor_handoff();
     std::printf("RUN test_cleanup_worker_handoff_transfer\n"); std::fflush(stdout); test_cleanup_worker_handoff_transfer();
     std::printf("RUN test_cleanup_worker_collect_alloc_failure\n"); std::fflush(stdout); test_cleanup_worker_collect_alloc_failure();
+    std::printf("RUN test_cleanup_destructor_final_drain_alloc_failure\n"); std::fflush(stdout); test_cleanup_destructor_final_drain_alloc_failure();
+    std::printf("RUN test_cleanup_handoff_alloc_failure_shutdown\n"); std::fflush(stdout); test_cleanup_handoff_alloc_failure_shutdown();
     std::printf("RUN test_pcm_reclaim_callback_sync\n"); std::fflush(stdout); test_pcm_reclaim_callback_sync();
     std::printf("RUN test_track_cancel_generation_reorder\n"); std::fflush(stdout); test_track_cancel_generation_reorder();
     std::printf("RUN test_running_seek_render_barrier\n"); std::fflush(stdout); test_running_seek_render_barrier();
