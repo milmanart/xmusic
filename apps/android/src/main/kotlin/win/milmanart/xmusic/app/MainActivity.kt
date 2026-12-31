@@ -433,11 +433,20 @@ class MainActivity : ComponentActivity() {
                         lifecycleScope.launch(app.personalizationDispatcher) { app.homeSession.markImpression(pid) }
                     },
                     onMoodChipsVisible = { sid, items ->
+                        // Capture account/broker + generation at UI acceptance, before the dispatcher can queue.
+                        val acceptance = app.capturePersonalizationAcceptance()
                         lifecycleScope.launch(app.personalizationDispatcher) {
                             val now = Platform.nowMs()
                             var added = false
                             for ((key, rank) in items) {
-                                if (app.personalizationStore.recordMoodImpression(sid, key, rank, now)) {
+                                if (app.personalizationStore.recordMoodImpressionIfAccepted(
+                                        sid,
+                                        key,
+                                        rank,
+                                        now,
+                                        acceptance,
+                                    )
+                                ) {
                                     added = true
                                 }
                             }
