@@ -42,10 +42,13 @@ import kotlin.concurrent.thread
  *   replies `prefs.cleared` and pushes uncorrelated `prefs.state` to other ready devices.
  */
 internal class DesktopTestBroker : AutoCloseable {
-    /** Deterministic gate that holds the broker thread just before it sends one auth reply. */
+    /** Deterministic gate that holds the broker thread just before it sends one reply. */
     class AuthReplyGate internal constructor() {
         private val entered = CountDownLatch(1)
         private val release = CountDownLatch(1)
+        private val finished = CountDownLatch(1)
+        @Volatile
+        private var timedOut: Boolean = false
 
         fun awaitEntered(timeoutMs: Long = 15_000): Boolean = entered.await(timeoutMs, TimeUnit.MILLISECONDS)
 
@@ -53,9 +56,22 @@ internal class DesktopTestBroker : AutoCloseable {
             release.countDown()
         }
 
+        fun awaitFinished(timeoutMs: Long = 15_000): Boolean = finished.await(timeoutMs, TimeUnit.MILLISECONDS)
+
+        /** True when the broker-side gate timed out before the test released it. */
+        fun timedOut(): Boolean = timedOut
+
+        /** Releases the gate and waits (bounded) for the broker side to finish; false on timeout. */
+        fun releaseAndAwaitFinished(timeoutMs: Long = 15_000): Boolean {
+            release()
+            return finished.await(timeoutMs, TimeUnit.MILLISECONDS) && !timedOut
+        }
+
         internal fun block() {
             entered.countDown()
-            release.await(30, TimeUnit.SECONDS)
+            val released = release.await(30, TimeUnit.SECONDS)
+            if (!released) timedOut = true
+            finished.countDown()
         }
     }
 
@@ -222,12 +238,15 @@ internal class DesktopTestBroker : AutoCloseable {
      * Holds the next `auth.pair`/`auth.google` reply before it is sent, so tests can deterministically complete
      * sign-out while the broker has not yet replied (and before the client can reach storeCreds()).
      */
-    fun gateNextAuthReply(type: String): AuthReplyGate {
+    fun gateNextReply(type: String): AuthReplyGate {
         val gate = AuthReplyGate()
         replyGates.add(gate)
         beforeReply(type) { gate.block() }
         return gate
     }
+
+    /** Holds the next auth.pair/auth.google reply before it is sent. */
+    fun gateNextAuthReply(type: String): AuthReplyGate = gateNextReply(type)
 
     /** Live broker-side sockets; used to observe auth-session teardown after a gated reply. */
     fun liveConnections(): Int = synchronized(stateLock) { conns.size }

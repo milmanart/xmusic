@@ -263,15 +263,8 @@ class FilePrefs(val file: Path) : Prefs {
             xlog("prefs: failed to save ${file.fileName} (simulated write failure)")
             return false
         }
-        val hook = beforeWriteSnapshotForTest
-        if (hook != null) {
-            try {
-                hook()
-            } catch (t: Throwable) {
-                xlog("prefs: failed to save ${file.fileName} (write hook: ${t::class.simpleName})")
-                return false
-            }
-        }
+        // Test-only hook: never swallow its failures (assertions must fail the test, not look like I/O failure).
+        beforeWriteSnapshotForTest?.invoke()
         if (writeGuard != null && runCatching { writeGuard() }.getOrDefault(false).not()) {
             xlog("prefs: skipped stale superseded write of ${file.fileName}")
             return false

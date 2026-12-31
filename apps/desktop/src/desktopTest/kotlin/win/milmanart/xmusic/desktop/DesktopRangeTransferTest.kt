@@ -42,6 +42,7 @@ class DesktopRangeTransferTest {
     private class RangeHarness(
         playerResponse: (Int) -> String,
         cdn: (HttpExchange, Int, String?) -> Unit,
+        other: ((HttpExchange, String) -> Unit)? = null,
     ) : AutoCloseable {
         val server: HttpServer = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
         val playerCalls = AtomicInteger()
@@ -68,6 +69,8 @@ class DesktopRangeTransferTest {
                         exchange.responseHeaders.add("Content-Type", "application/json")
                         exchange.sendResponseHeaders(200, body.size.toLong())
                         exchange.responseBody.use { it.write(body) }
+                    } else if (other != null) {
+                        other.invoke(exchange, path)
                     } else {
                         exchange.requestBody.use { it.readBytes() }
                         val body = "{}".toByteArray(Charsets.UTF_8)
@@ -346,6 +349,214 @@ class DesktopRangeTransferTest {
             } finally {
                 releaseFirst.countDown()
                 withTimeout(3_000) { job.join() }
+            }
+        }
+    }
+
+    private fun serveJson(exchange: HttpExchange, json: String) {
+        exchange.requestBody.use { it.readBytes() }
+        val body = json.toByteArray(Charsets.UTF_8)
+        exchange.responseHeaders.add("Content-Type", "application/json")
+        exchange.sendResponseHeaders(200, body.size.toLong())
+        exchange.responseBody.use { it.write(body) }
+    }
+
+    @Test
+    fun withdrawalDuringVisitorBootstrapPreventsPlayerAndCdnRequests() = runBlocking<Unit> {
+        val bootstrapStarted = CountDownLatch(1)
+        val releaseBootstrap = CountDownLatch(1)
+        val authorized = AtomicBoolean(true)
+        RangeHarness(
+            playerResponse = { error("player must not be requested after bootstrap withdrawal") },
+            cdn = { _, _, _ -> error("CDN must not be requested after bootstrap withdrawal") },
+            other = { exchange, path ->
+                if (path.endsWith("/music/get_search_suggestions")) {
+                    bootstrapStarted.countDown()
+                    releaseBootstrap.await(10, TimeUnit.SECONDS)
+                }
+                serveJson(exchange, """{"responseContext":{"visitorData":"VDtest"}}""")
+            },
+        ).use { h ->
+            val result = CompletableDeferred<win.milmanart.xmusic.player.DownloadedStream?>()
+            val job = launch(Dispatchers.IO) {
+                result.complete(
+                    downloadTrackAudioDetailed(
+                        h.yt, h.http, "vidVisit001", Quality.HIGH, 16_000L,
+                        writeChunk = { _, _ -> }, authorize = { authorized.get() },
+                    ),
+                )
+            }
+            try {
+                assertTrue(bootstrapStarted.await(10, TimeUnit.SECONDS), "visitor bootstrap should start")
+                authorized.set(false)
+                releaseBootstrap.countDown()
+                withTimeout(5_000) { job.join() }
+                assertNull(withTimeout(2_000) { result.await() })
+                assertEquals(0, h.playerCalls.get(), "withdrawal during bootstrap must prevent player requests")
+                assertEquals(0, h.cdnCalls.get(), "withdrawal during bootstrap must prevent CDN requests")
+                assertTrue(h.requests.none { it.contains("/player") || it.contains("/cdn/") })
+            } finally {
+                releaseBootstrap.countDown()
+                withTimeout(3_000) { job.join() }
+            }
+        }
+    }
+
+    @Test
+    fun withdrawalDuringFirstFailedPlayerResponsePreventsClientRetryAndCdnRequests() = runBlocking<Unit> {
+        val playerStarted = CountDownLatch(1)
+        val releasePlayer = CountDownLatch(1)
+        val authorized = AtomicBoolean(true)
+        RangeHarness(
+            playerResponse = { call ->
+                if (call == 1) {
+                    playerStarted.countDown()
+                    releasePlayer.await(10, TimeUnit.SECONDS)
+                    """{"playabilityStatus":{"status":"ERROR"}}"""
+                } else {
+                    error("second player client must not be requested after withdrawal")
+                }
+            },
+            cdn = { _, _, _ -> error("CDN must not be requested after resolver withdrawal") },
+            other = { exchange, _ ->
+                serveJson(exchange, """{"responseContext":{"visitorData":"VDtest"}}""")
+            },
+        ).use { h ->
+            val result = CompletableDeferred<win.milmanart.xmusic.player.DownloadedStream?>()
+            val job = launch(Dispatchers.IO) {
+                result.complete(
+                    downloadTrackAudioDetailed(
+                        h.yt, h.http, "vidFail001", Quality.HIGH, 16_000L,
+                        writeChunk = { _, _ -> }, authorize = { authorized.get() },
+                    ),
+                )
+            }
+            try {
+                assertTrue(playerStarted.await(10, TimeUnit.SECONDS), "first player client should start")
+                authorized.set(false)
+                releasePlayer.countDown()
+                withTimeout(5_000) { job.join() }
+                assertNull(withTimeout(2_000) { result.await() })
+                assertEquals(1, h.playerCalls.get(), "withdrawal must prevent retry to the next player client")
+                assertEquals(0, h.cdnCalls.get(), "withdrawal must prevent any CDN request")
+                assertTrue(h.requests.count { it.contains("/player") } == 1)
+            } finally {
+                releasePlayer.countDown()
+                withTimeout(3_000) { job.join() }
+            }
+        }
+    }
+
+    @Test
+    fun productionAdapterWithdrawalDuringVisitorBootstrapStopsResolverNetwork() = runBlocking<Unit> {
+        val bootstrapStarted = CountDownLatch(1)
+        val releaseBootstrap = CountDownLatch(1)
+        RangeHarness(
+            playerResponse = { error("player must not be requested after production withdrawal") },
+            cdn = { _, _, _ -> error("CDN must not be requested after production withdrawal") },
+            other = { exchange, path ->
+                if (path.endsWith("/music/get_search_suggestions")) {
+                    bootstrapStarted.countDown()
+                    releaseBootstrap.await(10, TimeUnit.SECONDS)
+                }
+                serveJson(exchange, """{"responseContext":{"visitorData":"VDtest"}}""")
+            },
+        ).use { h ->
+            val profile = Files.createTempDirectory("xmusic-ap-withdraw-")
+            val root = Files.createTempDirectory("xmusic-ap-withdraw-root-")
+            val scanner = DesktopMusicFolderScanner(
+                fs = EmptyFolderFs(root),
+                forbiddenRoots = { emptyList() },
+                freeSpace = { Long.MAX_VALUE },
+            )
+            val store = DesktopDownloads.create(
+                profileDir = profile,
+                yt = h.yt,
+                http = h.http,
+                qualityProvider = { Quality.HIGH },
+                toast = {},
+                maskProvider = { 0 },
+                scanner = scanner,
+                ioDispatcher = Dispatchers.IO.limitedParallelism(1),
+            )
+            try {
+                assertEquals(DownloadsInitState.READY, store.awaitInitialized())
+                store.selectMusicFolder(root)
+                store.awaitIdle()
+                store.setFolderNetworkFallback(true)
+                store.awaitIdle()
+                store.save(listOf(Song("vidVisit001", "Visit")))
+                assertTrue(bootstrapStarted.await(10, TimeUnit.SECONDS), "production adapter should start visitor bootstrap")
+                store.setFolderNetworkFallback(false)
+                releaseBootstrap.countDown()
+                store.awaitIdle()
+                assertTrue(store.state.value.saved.isEmpty())
+                assertEquals(0, h.playerCalls.get(), "withdrawal during bootstrap must stop resolver player requests")
+                assertEquals(0, h.cdnCalls.get(), "withdrawal during bootstrap must stop CDN requests")
+            } finally {
+                releaseBootstrap.countDown()
+                store.closeAndJoin()
+                runCatching { Files.walk(profile).use { s -> s.sorted(Comparator.reverseOrder()).forEach { runCatching { Files.deleteIfExists(it) } } } }
+                runCatching { Files.walk(root).use { s -> s.sorted(Comparator.reverseOrder()).forEach { runCatching { Files.deleteIfExists(it) } } } }
+            }
+        }
+    }
+
+    @Test
+    fun productionAdapterWithdrawalDuringFirstFailedPlayerResponseStopsRetryAndCdnRequests() = runBlocking<Unit> {
+        val playerStarted = CountDownLatch(1)
+        val releasePlayer = CountDownLatch(1)
+        RangeHarness(
+            playerResponse = { call ->
+                if (call == 1) {
+                    playerStarted.countDown()
+                    releasePlayer.await(10, TimeUnit.SECONDS)
+                    """{"playabilityStatus":{"status":"ERROR"}}"""
+                } else {
+                    error("retry player request must not be sent after production withdrawal")
+                }
+            },
+            cdn = { _, _, _ -> error("CDN must not be requested after production withdrawal") },
+            other = { exchange, _ ->
+                serveJson(exchange, """{"responseContext":{"visitorData":"VDtest"}}""")
+            },
+        ).use { h ->
+            val profile = Files.createTempDirectory("xmusic-ap-fail-withdraw-")
+            val root = Files.createTempDirectory("xmusic-ap-fail-withdraw-root-")
+            val scanner = DesktopMusicFolderScanner(
+                fs = EmptyFolderFs(root),
+                forbiddenRoots = { emptyList() },
+                freeSpace = { Long.MAX_VALUE },
+            )
+            val store = DesktopDownloads.create(
+                profileDir = profile,
+                yt = h.yt,
+                http = h.http,
+                qualityProvider = { Quality.HIGH },
+                toast = {},
+                maskProvider = { 0 },
+                scanner = scanner,
+                ioDispatcher = Dispatchers.IO.limitedParallelism(1),
+            )
+            try {
+                assertEquals(DownloadsInitState.READY, store.awaitInitialized())
+                store.selectMusicFolder(root)
+                store.awaitIdle()
+                store.setFolderNetworkFallback(true)
+                store.awaitIdle()
+                store.save(listOf(Song("vidFail002", "Fail")))
+                assertTrue(playerStarted.await(10, TimeUnit.SECONDS), "production adapter should start the first player request")
+                store.setFolderNetworkFallback(false)
+                releasePlayer.countDown()
+                store.awaitIdle()
+                assertTrue(store.state.value.saved.isEmpty())
+                assertEquals(1, h.playerCalls.get(), "withdrawal must prevent retry to another player client")
+                assertEquals(0, h.cdnCalls.get(), "withdrawal must prevent CDN requests")
+            } finally {
+                releasePlayer.countDown()
+                store.closeAndJoin()
+                runCatching { Files.walk(profile).use { s -> s.sorted(Comparator.reverseOrder()).forEach { runCatching { Files.deleteIfExists(it) } } } }
+                runCatching { Files.walk(root).use { s -> s.sorted(Comparator.reverseOrder()).forEach { runCatching { Files.deleteIfExists(it) } } } }
             }
         }
     }

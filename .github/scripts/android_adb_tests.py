@@ -481,43 +481,76 @@ class AdbTester:
         if missing:
             raise RuntimeError(f"Cookie probe line missing {missing}: {line}")
 
-    def verify_webview_cookie_cleanup(self) -> None:
-        self.log("Verifying real WebView CookieManager cleanup and process restart")
-        self.shell("am", "force-stop", PACKAGE, check=False)
+    def stop_package_and_assert(self) -> None:
+        self.shell("am", "force-stop", PACKAGE, timeout=30)
+        deadline = time.time() + 10.0
+        while time.time() < deadline:
+            if not self.pid():
+                return
+            time.sleep(0.25)
+        raise RuntimeError(f"{PACKAGE} is still running after force-stop (pid={self.pid()})")
+
+    def start_cookie_probe(self, mode: str) -> None:
         self.run("logcat", "-c", check=False)
         self.shell(
-            "am", "start", "-n", ACTIVITY, "--es", "cookie_cleanup_probe", "seed",
+            "am", "start", "-n", ACTIVITY, "--es", "cookie_cleanup_probe", mode,
             timeout=90, check=False,
         )
-        seed_lines = self._wait_cookie_probe_lines(
-            ["cookie_probe: seed ", "cookie_probe: cleanup "], timeout_s=30
-        )
+
+    def verify_webview_cookie_cleanup(self) -> None:
+        self.log("Verifying persistent WebView CookieManager deletion across verified process restarts")
+        self.stop_package_and_assert()
+
+        # Phase 1: seed a persistent (expiry-bearing) cookie and prove it exists in this process.
+        self.start_cookie_probe("seed")
+        seed_lines = self._wait_cookie_probe_lines(["cookie_probe: seed "], timeout_s=30)
         seed_logcat = self.run("logcat", "-d", "-v", "threadtime", timeout=60, check=False)
         (self.out_dir / "webview-cookie-probe-seed.txt").write_text(seed_logcat, encoding="utf-8")
         self.assert_process_alive()
-        self._require_probe_tokens(seed_lines["cookie_probe: seed "], ["seeded=true"])
+        seed_pid = self.pid()
+        if not seed_pid or not all(part.isdigit() for part in seed_pid.split()):
+            raise RuntimeError(f"invalid seed process identity: {seed_pid!r}")
         self._require_probe_tokens(
-            seed_lines["cookie_probe: cleanup "],
+            seed_lines["cookie_probe: seed "], ["seeded=true", "present=true", "skip_restarts=2"]
+        )
+        self.stop_package_and_assert()
+
+        # Phase 2: a real process restart must still see the persistent cookie, then cleanup removes it.
+        self.start_cookie_probe("survive")
+        survive_lines = self._wait_cookie_probe_lines(
+            ["cookie_probe: survive ", "cookie_probe: cleanup "], timeout_s=30
+        )
+        survive_logcat = self.run("logcat", "-d", "-v", "threadtime", timeout=60, check=False)
+        (self.out_dir / "webview-cookie-probe-survive.txt").write_text(survive_logcat, encoding="utf-8")
+        self.assert_process_alive()
+        survive_pid = self.pid()
+        if not survive_pid or not all(part.isdigit() for part in survive_pid.split()):
+            raise RuntimeError(f"invalid survive process identity: {survive_pid!r}")
+        if survive_pid == seed_pid:
+            raise RuntimeError(f"process did not restart before persistence check (pid={survive_pid})")
+        self._require_probe_tokens(survive_lines["cookie_probe: survive "], ["present=true"])
+        self._require_probe_tokens(
+            survive_lines["cookie_probe: cleanup "],
             [
                 "requested=true", "completed=true", "flushed=true",
                 "removedAny=true", "webStorageCleared=true", "ok=true", "remaining=false",
             ],
         )
+        self.stop_package_and_assert()
 
-        # Force-stop and restart the process: the probe cookie must stay removed from the persistent jar.
-        self.shell("am", "force-stop", PACKAGE, check=False)
-        time.sleep(1.0)
-        self.run("logcat", "-c", check=False)
-        self.shell(
-            "am", "start", "-n", ACTIVITY, "--es", "cookie_cleanup_probe", "verify",
-            timeout=90, check=False,
-        )
+        # Phase 3: another verified restart must still have zero cookie; empty-jar cleanup stays ok.
+        self.start_cookie_probe("verify")
         verify_lines = self._wait_cookie_probe_lines(
             ["cookie_probe: verify ", "cookie_probe: verify_cleanup "], timeout_s=30
         )
         verify_logcat = self.run("logcat", "-d", "-v", "threadtime", timeout=60, check=False)
         (self.out_dir / "webview-cookie-probe-verify.txt").write_text(verify_logcat, encoding="utf-8")
         self.assert_process_alive()
+        verify_pid = self.pid()
+        if not verify_pid or not all(part.isdigit() for part in verify_pid.split()):
+            raise RuntimeError(f"invalid verify process identity: {verify_pid!r}")
+        if verify_pid in (seed_pid, survive_pid):
+            raise RuntimeError(f"process did not restart before deletion verification (pid={verify_pid})")
         self._require_probe_tokens(verify_lines["cookie_probe: verify "], ["present=false"])
         self._require_probe_tokens(
             verify_lines["cookie_probe: verify_cleanup "],
@@ -526,9 +559,11 @@ class AdbTester:
                 "removedAny=false", "webStorageCleared=true", "ok=true", "remaining=false",
             ],
         )
-        self.shell("am", "force-stop", PACKAGE, check=False)
-        self.log("WebView cookie cleanup verified across process restart "
-                 "(empty-jar callback false treated as completed/ok)")
+        self.stop_package_and_assert()
+        self.log(
+            "Persistent WebView cookie survived restart and stayed removed across another verified restart "
+            f"(pids {seed_pid} -> {survive_pid} -> {verify_pid})"
+        )
 
     def check_logcat(self) -> None:
         logcat = self.run("logcat", "-d", "-v", "threadtime", timeout=90)

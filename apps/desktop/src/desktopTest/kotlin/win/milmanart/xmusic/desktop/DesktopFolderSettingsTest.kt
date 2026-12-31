@@ -1,5 +1,6 @@
 package win.milmanart.xmusic.desktop
 
+import org.junit.Assume
 import win.milmanart.xmusic.tr
 import java.nio.file.Files
 import java.nio.file.Path
@@ -729,7 +730,7 @@ class DesktopFolderSettingsTest {
 
     @Test
     fun realDpapiRoundTripPersistsProtectedCanonicalPath() {
-        if (DesktopOs.current() != DesktopOs.WINDOWS) return
+        Assume.assumeTrue("Windows DPAPI fixture is unsupported on ${DesktopOs.current()}", DesktopOs.current() == DesktopOs.WINDOWS)
         val base = tempDir("xmusic-folder-settings-")
         val folder = tempDir("xmusic-folder-music-")
         try {

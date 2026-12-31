@@ -4,6 +4,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -35,6 +36,7 @@ import java.util.Base64
 import java.util.Collections
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.test.Test
@@ -440,6 +442,8 @@ class DesktopFolderImportTest {
         @Volatile var gateOnListCall: Int? = null
         @Volatile var listEntered: CompletableDeferred<Unit>? = null
         @Volatile var listGate: CountDownLatch? = null
+        @Volatile var listGateTimedOut: Boolean = false
+        @Volatile var copyGateTimedOut: Boolean = false
 
         fun removeRoot(root: Path) {
             roots.keys.removeAll { FolderPathPolicy.samePath(it, root) }
@@ -483,7 +487,8 @@ class DesktopFolderImportTest {
             val call = listCalls.incrementAndGet()
             if (gateOnListCall == call) {
                 listEntered?.complete(Unit)
-                listGate?.await(10, TimeUnit.SECONDS)
+                val gate = listGate
+                if (gate != null && !gate.await(10, TimeUnit.SECONDS)) listGateTimedOut = true
             }
             val (root, files) = locate(directory) ?: return null
             val rel = relative(root, directory)
@@ -553,7 +558,8 @@ class DesktopFolderImportTest {
             // Signal only after the part file exists with its bytes; the test inspects the in-flight part
             // while copy() is blocked on the gate below.
             copyStarted?.complete(Unit)
-            copyGate?.await(10, TimeUnit.SECONDS)
+            val gate = copyGate
+            if (gate != null && !gate.await(10, TimeUnit.SECONDS)) copyGateTimedOut = true
             checkCancelled()
             if (!stillCurrent()) throw FolderException(SaveIssue.INVALID)
             return data.size.toLong()
@@ -682,7 +688,7 @@ class DesktopFolderImportTest {
             assertEquals(FolderStatus.READY, store.state.value.folder.status)
 
             store.save(listOf(Song("song", "Song")))
-            started.await()
+            withTimeout(10_000) { started.await() }
             assertTrue(partCount(profile) >= 1L, "copy has an in-flight part")
             // User changes the folder while the copy is blocked inside H.
             store.selectMusicFolder(rootB)
@@ -693,6 +699,7 @@ class DesktopFolderImportTest {
             assertEquals("LibraryB", store.state.value.folder.name)
             assertEquals(0L, partCount(profile), "canceled copy part is removed")
             assertEquals(0, downloader.calls, "stale copy never falls back to network")
+            assertFalse(fs.copyGateTimedOut, "copy gate must be released by the test thread")
 
             // Fresh save after swap uses root B bytes.
             fs.copyStarted = null
@@ -716,7 +723,7 @@ class DesktopFolderImportTest {
             store.setFolderNetworkFallback(true)
             store.awaitIdle()
             store.save(listOf(Song("other", "Other")))
-            started2.await()
+            withTimeout(10_000) { started2.await() }
             store.clearMusicFolder()
             gate2.countDown()
             store.awaitIdle()
@@ -725,6 +732,7 @@ class DesktopFolderImportTest {
             assertNull(store.state.value.folder.name)
             assertEquals(0, downloader.calls)
             assertEquals(0L, partCount(profile))
+            assertFalse(fs.copyGateTimedOut, "copy gate must be released by the test thread")
         } finally {
             fs.copyGate?.countDown()
             fs.copyGate = null
@@ -960,7 +968,7 @@ class DesktopFolderImportTest {
             fs.listEntered = entered
             fs.listGate = release
             store.save(listOf(Song("missing", "Missing")))
-            entered.await()
+            withTimeout(10_000) { entered.await() }
             assertEquals(secondValidation, fs.listCalls.get(), "gate must hold the second root listing")
             // Withdraw consent while root revalidation is suspended.
             store.setFolderNetworkFallback(false)
@@ -969,6 +977,7 @@ class DesktopFolderImportTest {
             store.awaitIdle()
             assertTrue(store.state.value.saved.isEmpty())
             assertEquals(0, downloader.calls, "withdrawal during validation must prevent the network attempt")
+            assertFalse(fs.listGateTimedOut, "root listing gate must be released by the test thread")
         } finally {
             release.countDown()
             fs.gateOnListCall = null
@@ -984,6 +993,7 @@ class DesktopFolderImportTest {
         val profile = tempDir()
         val firstAttemptEntered = CompletableDeferred<Unit>()
         val releaseFirstAttempt = CountDownLatch(1)
+        val callbackGateTimedOut = AtomicBoolean(false)
         val detailedCalls = AtomicInteger()
         val store = DesktopDownloads(
             profileDir = profile,
@@ -998,7 +1008,7 @@ class DesktopFolderImportTest {
             downloadDetailed = { videoId, _, _, _, _ ->
                 detailedCalls.incrementAndGet()
                 firstAttemptEntered.complete(Unit)
-                releaseFirstAttempt.await(10, TimeUnit.SECONDS)
+                if (!releaseFirstAttempt.await(10, TimeUnit.SECONDS)) callbackGateTimedOut.set(true)
                 throw DownloadRepresentationLost(
                     FileIdentity(videoId, 251, "opus", "webm", "opus", 1000L, 0L, "v1"),
                 )
@@ -1014,7 +1024,7 @@ class DesktopFolderImportTest {
             assertTrue(store.state.value.folder.networkFallback)
 
             store.save(listOf(Song("missing", "Missing")))
-            firstAttemptEntered.await()
+            withTimeout(10_000) { firstAttemptEntered.await() }
             // Withdraw consent while the first network representation attempt is suspended.
             store.setFolderNetworkFallback(false)
             assertFalse(store.state.value.folder.networkFallback)
@@ -1022,6 +1032,7 @@ class DesktopFolderImportTest {
             store.awaitIdle()
             assertEquals(1, detailedCalls.get(), "superseded consent must prevent the representation retry")
             assertTrue(store.state.value.saved.isEmpty())
+            assertFalse(callbackGateTimedOut.get(), "download callback gate must be released by the test thread")
         } finally {
             releaseFirstAttempt.countDown()
             store.closeAndJoin()
@@ -1037,6 +1048,7 @@ class DesktopFolderImportTest {
             val profile = tempDir()
             val firstAttemptEntered = CompletableDeferred<Unit>()
             val releaseFirstAttempt = CountDownLatch(1)
+            val callbackGateTimedOut = AtomicBoolean(false)
             val detailedCalls = AtomicInteger()
             val store = DesktopDownloads(
                 profileDir = profile,
@@ -1051,7 +1063,7 @@ class DesktopFolderImportTest {
                 downloadDetailed = { videoId, _, _, _, _ ->
                     detailedCalls.incrementAndGet()
                     firstAttemptEntered.complete(Unit)
-                    releaseFirstAttempt.await(10, TimeUnit.SECONDS)
+                    if (!releaseFirstAttempt.await(10, TimeUnit.SECONDS)) callbackGateTimedOut.set(true)
                     throw DownloadRepresentationLost(
                         FileIdentity(videoId, 251, "opus", "webm", "opus", 1000L, 0L, "v1"),
                     )
@@ -1067,7 +1079,7 @@ class DesktopFolderImportTest {
                 assertTrue(store.state.value.folder.networkFallback)
 
                 store.save(listOf(Song("missing", "Missing")))
-                firstAttemptEntered.await()
+                withTimeout(10_000) { firstAttemptEntered.await() }
                 when (scenario) {
                     "denied" -> fs.deniedDirectories = setOf("")
                     "unplug" -> fs.removeRoot(root)
@@ -1083,6 +1095,7 @@ class DesktopFolderImportTest {
                 store.awaitIdle()
                 assertEquals(1, detailedCalls.get(), "$scenario: access loss must prevent the representation retry")
                 assertTrue(store.state.value.saved.isEmpty())
+                assertFalse(callbackGateTimedOut.get(), "$scenario: download callback gate must be released by the test thread")
                 assertEquals(FolderStatus.UNAVAILABLE, store.state.value.folder.status)
             } finally {
                 releaseFirstAttempt.countDown()
@@ -1113,11 +1126,12 @@ class DesktopFolderImportTest {
 
                 val entered = CountDownLatch(1)
                 val release = CountDownLatch(1)
-                val blockFirst = java.util.concurrent.atomic.AtomicBoolean(true)
+                val hookTimedOut = AtomicBoolean(false)
+                val blockFirst = AtomicBoolean(true)
                 prefs.beforeWriteSnapshotForTest = {
                     if (blockFirst.compareAndSet(true, false)) {
                         entered.countDown()
-                        release.await(10, TimeUnit.SECONDS)
+                        if (!release.await(10, TimeUnit.SECONDS)) hookTimedOut.set(true)
                     }
                 }
                 val grantJob = assertNotNull(store.setFolderNetworkFallback(true, expectedGeneration = gen))
@@ -1147,6 +1161,7 @@ class DesktopFolderImportTest {
                 assertEquals(root.toRealPath(), restarted.root)
                 assertFalse(restarted.allowNetwork)
                 assertEquals(0, downloader.calls)
+                assertFalse(hookTimedOut.get(), "prefs write hook gate must finish released")
             } finally {
                 runCatching { store.closeAndJoin() }
             }
@@ -1177,11 +1192,12 @@ class DesktopFolderImportTest {
 
                 val entered = CountDownLatch(1)
                 val release = CountDownLatch(1)
-                val blockFirst = java.util.concurrent.atomic.AtomicBoolean(true)
+                val hookTimedOut = AtomicBoolean(false)
+                val blockFirst = AtomicBoolean(true)
                 prefs.beforeWriteSnapshotForTest = {
                     if (blockFirst.compareAndSet(true, false)) {
                         entered.countDown()
-                        release.await(10, TimeUnit.SECONDS)
+                        if (!release.await(10, TimeUnit.SECONDS)) hookTimedOut.set(true)
                     }
                 }
                 val clearJob = assertNotNull(store.clearMusicFolder())
@@ -1198,6 +1214,7 @@ class DesktopFolderImportTest {
                 assertFalse(persisted.allowNetwork)
                 assertEquals("0", FilePrefs(prefsFile).get(DesktopFolderSettings.KEY_NETWORK))
                 assertTrue(store.state.value.folder.name == rootB.toRealPath().fileName.toString())
+                assertFalse(hookTimedOut.get(), "prefs write hook gate must finish released")
             } finally {
                 runCatching { store.closeAndJoin() }
             }
@@ -1273,7 +1290,7 @@ class DesktopFolderImportTest {
         store.selectMusicFolder(root)
         store.awaitIdle()
         store.save(listOf(Song("slow", "Slow")))
-        started.await()
+        withTimeout(10_000) { started.await() }
         assertTrue(partCount(profile) >= 1L)
         val closer = launch {
             val begin = System.nanoTime()
@@ -1284,6 +1301,7 @@ class DesktopFolderImportTest {
         closer.join()
         assertTrue(store.state.value.saved.isEmpty())
         assertEquals(0L, partCount(profile), "closing cancels folder copy and removes owned part")
+        assertFalse(fs.copyGateTimedOut, "copy gate must be released by the test thread")
         deleteRecursively(profile)
     }
 
@@ -1300,11 +1318,12 @@ class DesktopFolderImportTest {
             val fs = FakeMusicFs(mapOf(canonicalRoot to linkedMapOf("slow.wav" to wavBytes("slow"))))
             val listEntered = CompletableDeferred<Unit>()
             val release = CountDownLatch(1)
+            val gateTimedOut = AtomicBoolean(false)
             // Wrap listDirectory so root listing blocks until the test releases it.
             val gateFs = object : MusicFileSystem by fs {
                 override fun listDirectory(directory: Path): List<String>? {
                     listEntered.complete(Unit)
-                    release.await(10, TimeUnit.SECONDS)
+                    if (!release.await(10, TimeUnit.SECONDS)) gateTimedOut.set(true)
                     return fs.listDirectory(directory)
                 }
             }
@@ -1313,12 +1332,13 @@ class DesktopFolderImportTest {
             try {
                 // Cache init reaches READY while the folder tree walk is still blocked.
                 assertEquals(DownloadsInitState.READY, store.awaitInitialized())
-                listEntered.await()
+                withTimeout(10_000) { listEntered.await() }
                 assertEquals(FolderStatus.SCANNING, store.state.value.folder.status)
                 assertEquals(canonicalRoot.fileName.toString(), store.state.value.folder.name)
                 release.countDown()
                 store.awaitIdle()
                 assertEquals(FolderStatus.READY, store.state.value.folder.status)
+                assertFalse(gateTimedOut.get(), "restore listing gate must be released by the test thread")
             } finally {
                 release.countDown()
                 store.closeAndJoin()
