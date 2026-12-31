@@ -390,7 +390,16 @@ fun ConnectSettingsCard(
                             // even when the Connect UI is not linked yet (e.g. a Google OIDC login is in flight).
                             connect.signOut()
                             onYouTubeSignOut?.invoke()
-                            onToast(tr("Вы вышли", "You're signed out"))
+                            if (connect.ui.value.signOutPending) {
+                                onToast(
+                                    tr(
+                                        "Вы вышли, но сохранённые данные не удалось удалить — повторим при следующем запуске",
+                                        "You're signed out, but saved credentials could not be removed — we'll retry on next launch",
+                                    ),
+                                )
+                            } else {
+                                onToast(tr("Вы вышли", "You're signed out"))
+                            }
                         } finally {
                             busy = false
                         }

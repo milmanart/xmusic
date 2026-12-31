@@ -1,5 +1,6 @@
 package win.milmanart.xmusic.desktop
 
+import java.lang.ref.WeakReference
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.CountDownLatch
@@ -15,6 +16,7 @@ import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotEquals
 import kotlin.test.assertNull
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 import win.milmanart.xmusic.connect.SecretReadResult
 import win.milmanart.xmusic.connect.SecretStore
@@ -524,6 +526,87 @@ class DpapiSecretStoreTest {
             assertEquals(0, failures.get())
             assertTrue(store.tombstone())
             assertEquals(DESKTOP_SECRET_TOMBSTONE, store.get())
+        } finally {
+            deleteRecursively(dir)
+        }
+    }
+
+    private fun createDiscardableDpapiWrappers(dir: Path): Pair<WeakReference<DpapiSecretStore>, WeakReference<Any>> {
+        val file = dir.resolve(DpapiSecretStore.SECRETS_DIR_NAME).resolve("reconstructed.v1.dpapi")
+        val store = DpapiSecretStore(file, purpose = "test", protector = FakeProtector())
+        val refs = WeakReference(store) to WeakReference(store.credentialTransactionLock)
+        return refs
+    }
+
+    @Test
+    fun reconstructedWrappersShareTransactionLockByNormalizedCredentialPath() {
+        val dir = tempDir()
+        try {
+            val secretsDir = dir.resolve(DpapiSecretStore.SECRETS_DIR_NAME)
+            val target = secretsDir.resolve("shared.v1.dpapi")
+            val storeA = DpapiSecretStore(
+                file = secretsDir.resolve("nested").resolve("..").resolve("shared.v1.dpapi"),
+                purpose = "test",
+                protector = FakeProtector(),
+            )
+            val storeB = DpapiSecretStore(
+                file = target.toAbsolutePath(),
+                purpose = "test",
+                protector = FakeProtector(),
+            )
+            val lockA = storeA.credentialTransactionLock
+            val lockB = storeB.credentialTransactionLock
+            assertSame(lockA, lockB, "reconstructed wrappers for one normalized credential path must share a lock")
+
+            val entered = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            val secondEntered = CountDownLatch(1)
+            val holderTimedOut = AtomicBoolean(false)
+            val holder = Thread({
+                synchronized(lockA) {
+                    entered.countDown()
+                    if (!release.await(10, TimeUnit.SECONDS)) holderTimedOut.set(true)
+                }
+            }, "dpapi-lock-holder")
+            val waiter = Thread({
+                synchronized(lockB) {
+                    secondEntered.countDown()
+                }
+            }, "dpapi-lock-waiter")
+            try {
+                holder.start()
+                assertTrue(entered.await(10, TimeUnit.SECONDS), "holder must acquire the transaction lock")
+                waiter.start()
+                assertFalse(
+                    secondEntered.await(250, TimeUnit.MILLISECONDS),
+                    "overlapping wrapper must serialize on the shared destination lock",
+                )
+                release.countDown()
+                assertTrue(secondEntered.await(10, TimeUnit.SECONDS), "waiter must proceed after release")
+                assertFalse(holderTimedOut.get())
+            } finally {
+                release.countDown()
+                holder.join(1_000)
+                waiter.join(1_000)
+            }
+        } finally {
+            deleteRecursively(dir)
+        }
+    }
+
+    @Test
+    fun reconstructedCredentialTransactionLocksDoNotRetainDiscardedWrappers() {
+        val dir = tempDir()
+        try {
+            val (storeRef, lockRef) = createDiscardableDpapiWrappers(dir)
+            var attempts = 0
+            while ((storeRef.get() != null || lockRef.get() != null) && attempts < 200) {
+                System.gc()
+                Thread.sleep(10)
+                attempts++
+            }
+            assertNull(storeRef.get(), "discarded DpapiSecretStore wrapper must be collectable after $attempts GC attempts")
+            assertNull(lockRef.get(), "transaction lock must not be strongly retained after $attempts GC attempts")
         } finally {
             deleteRecursively(dir)
         }

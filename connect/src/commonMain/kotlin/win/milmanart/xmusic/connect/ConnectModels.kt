@@ -107,6 +107,11 @@ data class PairConfirmRequest(
     val deviceName: String,
     val platform: String,
     val ip: String,
+    /**
+     * Opaque per-prompt identity. Consecutive prompts with identical payloads still compare unequal in [ConnectUi]
+     * so [kotlinx.coroutines.flow.MutableStateFlow] delivers the new value; the older request instance is stale.
+     */
+    val promptId: Long = 0L,
 )
 
 data class HistoryEntry(

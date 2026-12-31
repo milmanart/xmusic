@@ -63,6 +63,44 @@ private fun desktopCredentialLockFor(store: Any): Any = synchronized(desktopCred
     lock
 }
 
+private class DesktopCredentialPathKey(val normalizedPath: String)
+
+private class DesktopCredentialSlot(val key: DesktopCredentialPathKey, val lock: Any)
+
+private class DesktopCredentialPathLockEntry(
+    val key: WeakReference<DesktopCredentialPathKey>,
+    val lock: WeakReference<Any>,
+)
+
+private val desktopCredentialPathLockEntries = ArrayList<DesktopCredentialPathLockEntry>()
+
+/**
+ * Lifecycle-safe transaction lock keyed by the normalized credential destination. Every [DpapiSecretStore] wrapper
+ * addressing the same file receives the same lock object, even when recreated independently. The registry holds
+ * only weak references; each wrapper keeps its canonical key and lock alive while it exists, and dead entries are
+ * pruned on every lookup.
+ */
+private fun desktopCredentialSlotForPath(normalizedPath: String): DesktopCredentialSlot =
+    synchronized(desktopCredentialLockGuard) {
+        val iterator = desktopCredentialPathLockEntries.iterator()
+        while (iterator.hasNext()) {
+            val entry = iterator.next()
+            val key = entry.key.get()
+            val lock = entry.lock.get()
+            if (key == null || lock == null) {
+                iterator.remove()
+                continue
+            }
+            if (key.normalizedPath == normalizedPath) return DesktopCredentialSlot(key, lock)
+        }
+        val key = DesktopCredentialPathKey(normalizedPath)
+        val lock = Any()
+        desktopCredentialPathLockEntries.add(
+            DesktopCredentialPathLockEntry(WeakReference(key), WeakReference(lock)),
+        )
+        DesktopCredentialSlot(key, lock)
+    }
+
 /**
  * Desktop-side [SecretStore] with explicit lifetime and persistence semantics.
  *
@@ -166,7 +204,10 @@ class DpapiSecretStore(
 ) : DesktopSecretStore, StrictSecretStore {
     private val lock = Any()
     private val target: Path = file.toAbsolutePath().normalize()
+    private val credentialSlot: DesktopCredentialSlot = desktopCredentialSlotForPath(target.toString())
     private val entropy: ByteArray = buildEntropy(purpose)
+
+    override val credentialTransactionLock: Any get() = credentialSlot.lock
 
     /** Test seam used by [clear] to simulate transient Windows sharing violations without real OS races. */
     @Volatile internal var deleteForTest: ((Path) -> Unit)? = null
