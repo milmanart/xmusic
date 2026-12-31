@@ -18,6 +18,7 @@ import kotlinx.serialization.json.contentOrNull
 import win.milmanart.xmusic.connect.DurableSecretStore
 import win.milmanart.xmusic.connect.SECRET_STORE_TOMBSTONE
 import win.milmanart.xmusic.connect.SecretReadResult
+import win.milmanart.xmusic.connect.StrictSecretStore
 import win.milmanart.xmusic.connect.isSecretStoreTombstone
 
 /** Minimal synchronous preference boundary used by [DurableKeystoreSecretStore] (also testable on the JVM). */
@@ -72,7 +73,7 @@ class DurableKeystoreSecretStore internal constructor(
     private val prefs: SecurePreferences,
     private val prefKey: String,
     private val keyProvider: () -> SecretKey,
-) : DurableSecretStore {
+): DurableSecretStore, StrictSecretStore {
     constructor(c: Context, prefKey: String) : this(
         AndroidSecurePreferences(c.applicationContext.getSharedPreferences("xmusic.secure", Context.MODE_PRIVATE)),
         prefKey,
@@ -166,7 +167,7 @@ private const val LEGACY_CONNECT_QUARANTINE_MARKER = "quarantined"
 private const val LEGACY_CONNECT_MIGRATED_MARKER = "1"
 
 /** Fail-closed secret store for a disabled/invalid endpoint configuration: restores nothing, never persists. */
-internal object DisabledConnectSecretStore : DurableSecretStore {
+internal object DisabledConnectSecretStore : DurableSecretStore, StrictSecretStore {
     override fun get(): String? = null
     override fun readStrict(): SecretReadResult = SecretReadResult.Missing
     override fun put(json: String) = throw IllegalStateException("Connect endpoint is disabled")
@@ -237,7 +238,7 @@ private class EndpointConnectSecretStore(
     private val allowLegacyMigration: Boolean,
     private val ownsLegacyData: Boolean,
     keyProvider: () -> SecretKey,
-) : DurableSecretStore {
+): DurableSecretStore, StrictSecretStore {
     private val scoped = DurableKeystoreSecretStore(prefs, "$CONNECT_SECRET_PREF_KEY_PREFIX$endpointId", keyProvider)
     private val legacy = DurableKeystoreSecretStore(prefs, LEGACY_CONNECT_SECRET_PREF_KEY, keyProvider)
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }

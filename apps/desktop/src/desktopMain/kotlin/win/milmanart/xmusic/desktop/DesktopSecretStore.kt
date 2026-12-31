@@ -4,6 +4,7 @@ import com.sun.jna.platform.win32.Crypt32Util
 import win.milmanart.xmusic.connect.DurableSecretStore
 import win.milmanart.xmusic.connect.SECRET_STORE_TOMBSTONE
 import win.milmanart.xmusic.connect.SecretReadResult
+import win.milmanart.xmusic.connect.StrictSecretStore
 import win.milmanart.xmusic.xlog
 import java.io.ByteArrayOutputStream
 import java.io.IOException
@@ -121,7 +122,7 @@ class DpapiSecretStore(
     private val purpose: String,
     private val protector: SecretProtector = DpapiSecretProtector,
     private val description: String = DEFAULT_DESCRIPTION,
-) : DesktopSecretStore {
+) : DesktopSecretStore, StrictSecretStore {
     private val lock = Any()
     private val target: Path = file.toAbsolutePath().normalize()
     private val entropy: ByteArray = buildEntropy(purpose)

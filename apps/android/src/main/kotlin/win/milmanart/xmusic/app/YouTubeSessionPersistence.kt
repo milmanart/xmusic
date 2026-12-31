@@ -3,6 +3,7 @@ package win.milmanart.xmusic.app
 import win.milmanart.xmusic.connect.DurableSecretStore
 import win.milmanart.xmusic.connect.SecretReadResult
 import win.milmanart.xmusic.connect.isSecretStoreTombstone
+import win.milmanart.xmusic.connect.readStrict
 import win.milmanart.xmusic.innertube.Prefs
 
 /**

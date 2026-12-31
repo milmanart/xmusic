@@ -8,21 +8,4 @@ interface SecretStore {
     fun get(): String?
     fun put(json: String)
     fun clear()
-
-    /**
-     * Explicit read outcome so callers can distinguish genuine absence from unreadable/decrypt/I/O failure.
-     * Stores whose [get] returns null for internal failures must override this.
-     */
-    fun readStrict(): SecretReadResult = try {
-        val value = get()
-        if (value == null) SecretReadResult.Missing else SecretReadResult.Present(value)
-    } catch (t: Throwable) {
-        SecretReadResult.Unreadable(t)
-    }
-}
-
-sealed interface SecretReadResult {
-    data class Present(val value: String) : SecretReadResult
-    data object Missing : SecretReadResult
-    class Unreadable(val error: Throwable? = null) : SecretReadResult
 }
