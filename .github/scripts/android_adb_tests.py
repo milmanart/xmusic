@@ -350,10 +350,39 @@ class AdbTester:
         time.sleep(1.5)
         return True
 
+    def recover_system_overlay(self, name: str) -> bool:
+        """Dismiss a GMS sign-in/setup overlay that can steal focus from xMusic on a cold google_apis emulator."""
+        dump = self.shell("dumpsys", "activity", "activities", check=False)
+        resumed = self._resumed_lines(dump)
+        if self._main_activity_resumed(resumed):
+            return False
+        if not any("com.google.android.gms" in line or "com.google.android.gsf" in line for line in resumed):
+            return False
+        self.log(f"System Google overlay over app ({name}); dismissing and restoring xMusic")
+        self.shell("input", "keyevent", "4", check=False)
+        time.sleep(1.0)
+        dump = self.shell("dumpsys", "activity", "activities", check=False)
+        resumed = self._resumed_lines(dump)
+        if self._main_activity_resumed(resumed):
+            return True
+        self.shell("am", "force-stop", "com.google.android.gms", check=False)
+        self.shell("am", "start", "-n", ACTIVITY, timeout=60, check=False)
+        deadline = time.time() + 20
+        while time.time() < deadline:
+            time.sleep(1.0)
+            dump = self.shell("dumpsys", "activity", "activities", check=False)
+            resumed = self._resumed_lines(dump)
+            if self._main_activity_resumed(resumed):
+                return True
+        return True
+
     def wait_for_nav(self, timeout_s: int = 30) -> list[dict]:
         deadline = time.time() + timeout_s
         last_nodes: list[dict] = []
         while time.time() < deadline:
+            if self.recover_system_overlay("nav"):
+                time.sleep(1.0)
+                continue
             nodes = self.dump_ui("ready")
             last_nodes = nodes
             if self.dismiss_system_anr_dialog(nodes):
