@@ -3,6 +3,7 @@ package win.milmanart.xmusic.desktop
 import com.sun.jna.platform.win32.Crypt32Util
 import win.milmanart.xmusic.connect.CredentialTransactionLockProvider
 import win.milmanart.xmusic.connect.DurableSecretStore
+import win.milmanart.xmusic.connect.PersistentSecretStoreCapability
 import win.milmanart.xmusic.connect.SECRET_STORE_TOMBSTONE
 import win.milmanart.xmusic.connect.SecretReadResult
 import win.milmanart.xmusic.connect.StrictSecretStore
@@ -63,7 +64,7 @@ private fun desktopCredentialLockFor(store: Any): Any = synchronized(desktopCred
     lock
 }
 
-private class DesktopCredentialPathKey(val normalizedPath: String)
+private class DesktopCredentialPathKey(val matchKey: String)
 
 private class DesktopCredentialSlot(val key: DesktopCredentialPathKey, val lock: Any)
 
@@ -75,12 +76,24 @@ private class DesktopCredentialPathLockEntry(
 private val desktopCredentialPathLockEntries = ArrayList<DesktopCredentialPathLockEntry>()
 
 /**
+ * Windows default volumes are case-insensitive; differently capitalized profile paths name the same credential file
+ * and must share one transaction lock. Other filesystems keep exact normalized-path equality.
+ */
+private fun desktopCredentialDestinationKey(path: Path): String {
+    val normalized = path.toString()
+    val provider = path.fileSystem.provider()
+    val caseInsensitive = DesktopOs.current() == DesktopOs.WINDOWS &&
+        provider.scheme.equals("file", ignoreCase = true)
+    return if (caseInsensitive) normalized.lowercase() else normalized
+}
+
+/**
  * Lifecycle-safe transaction lock keyed by the normalized credential destination. Every [DpapiSecretStore] wrapper
  * addressing the same file receives the same lock object, even when recreated independently. The registry holds
  * only weak references; each wrapper keeps its canonical key and lock alive while it exists, and dead entries are
  * pruned on every lookup.
  */
-private fun desktopCredentialSlotForPath(normalizedPath: String): DesktopCredentialSlot =
+private fun desktopCredentialSlotForPath(destinationKey: String): DesktopCredentialSlot =
     synchronized(desktopCredentialLockGuard) {
         val iterator = desktopCredentialPathLockEntries.iterator()
         while (iterator.hasNext()) {
@@ -91,9 +104,9 @@ private fun desktopCredentialSlotForPath(normalizedPath: String): DesktopCredent
                 iterator.remove()
                 continue
             }
-            if (key.normalizedPath == normalizedPath) return DesktopCredentialSlot(key, lock)
+            if (key.matchKey == destinationKey) return DesktopCredentialSlot(key, lock)
         }
-        val key = DesktopCredentialPathKey(normalizedPath)
+        val key = DesktopCredentialPathKey(destinationKey)
         val lock = Any()
         desktopCredentialPathLockEntries.add(
             DesktopCredentialPathLockEntry(WeakReference(key), WeakReference(lock)),
@@ -111,8 +124,8 @@ private fun desktopCredentialSlotForPath(normalizedPath: String): DesktopCredent
  * - [credentialTransactionLock] is a lifecycle-safe weak identity lock shared by every ConnectClient addressing
  *   this exact store instance, without a global registry retaining stores or locks.
  */
-interface DesktopSecretStore : DurableSecretStore, AutoCloseable, CredentialTransactionLockProvider {
-    val isPersistent: Boolean
+interface DesktopSecretStore : DurableSecretStore, AutoCloseable, CredentialTransactionLockProvider, PersistentSecretStoreCapability {
+    override val isPersistent: Boolean
     override val credentialTransactionLock: Any get() = desktopCredentialLockFor(this)
     override fun close()
 }
@@ -204,7 +217,8 @@ class DpapiSecretStore(
 ) : DesktopSecretStore, StrictSecretStore {
     private val lock = Any()
     private val target: Path = file.toAbsolutePath().normalize()
-    private val credentialSlot: DesktopCredentialSlot = desktopCredentialSlotForPath(target.toString())
+    private val credentialSlot: DesktopCredentialSlot =
+        desktopCredentialSlotForPath(desktopCredentialDestinationKey(target))
     private val entropy: ByteArray = buildEntropy(purpose)
 
     override val credentialTransactionLock: Any get() = credentialSlot.lock

@@ -144,6 +144,11 @@ data class ConnectUi(
     val pendingPairConfirm: PairConfirmRequest? = null,
     /** A durable sign-out could not delete the saved credential; auto-restore stays suppressed until it succeeds. */
     val signOutPending: Boolean = false,
+    /**
+     * True when [signOutPending] is backed by durable recovery evidence (or the credential itself was invalidated),
+     * so a restart will retry safely. False means cleanup could not be persisted and must be reported honestly.
+     */
+    val signOutPendingDurable: Boolean = true,
 )
 
 /** Caps of a device that neither plays nor offers a Focus host; the platform replaces them through [ConnectClient.capsProvider]. */
