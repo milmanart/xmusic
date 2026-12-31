@@ -839,7 +839,8 @@ class DesktopFolderSettingsTest {
             Files.createDirectories(prefsFile.parent)
             val protector = FakeProtector()
             val independent = MemoryFolderRevocationPersistence()
-            val settings = DesktopFolderSettings(FilePrefs(prefsFile), protector, independent, LocalAccess)
+            val prefs = FilePrefs(prefsFile)
+            val settings = DesktopFolderSettings(prefs, protector, independent, LocalAccess)
             val canonicalA = folderA.toRealPath()
             val canonicalB = folderB.toRealPath()
             assertTrue(settings.save(FolderConfig(canonicalA, allowNetwork = false)))
@@ -852,11 +853,18 @@ class DesktopFolderSettingsTest {
             assertTrue(settings.sessionOnly)
             settings.recordAcceptedWithdrawal(canonicalB)
             assertTrue(settings.withdrawNetworkConsent(canonicalB))
-            assertTrue(FilePrefs(prefsFile).flush())
+            assertFalse(
+                prefs.hasPendingFailClosed(DesktopFolderSettings.KEY_NETWORK),
+                "session-only B withdrawal must not stage profile-wide revocation",
+            )
+            assertEquals("1", prefs.get(DesktopFolderSettings.KEY_NETWORK))
+            assertTrue(prefs.flush(), "original preferences writer must flush without staged revocation")
+            assertFalse(prefs.hasPendingFailClosed(DesktopFolderSettings.KEY_NETWORK))
 
             assertTrue(independent.keys().isEmpty(), "session-only B withdrawal must not revoke independent state")
             assertFalse(Files.exists(marker), "session-only B withdrawal must not write profile-wide marker")
             assertEquals("1", FilePrefs(prefsFile).get(DesktopFolderSettings.KEY_NETWORK))
+            assertEquals("1", prefs.get(DesktopFolderSettings.KEY_NETWORK))
 
             protector.failProtect.set(false)
             val restarted = DesktopFolderSettings(
@@ -867,6 +875,137 @@ class DesktopFolderSettingsTest {
             ).load()
             assertEquals(canonicalA, restarted.root)
             assertTrue(restarted.allowNetwork, "durable A consent must survive Off on session-only B")
+            assertFalse(restarted.blocked)
+        } finally {
+            deleteRecursively(base)
+            deleteRecursively(folderA)
+            deleteRecursively(folderB)
+        }
+    }
+
+    @Test
+    fun repeatedSessionOnlyRootSaveFailureDoesNotStageRevocationOfPersistedFolder() {
+        val base = tempDir("xmusic-folder-m5-repeat-")
+        val folderA = tempDir("xmusic-folder-m5-repeat-a-")
+        val folderB = tempDir("xmusic-folder-m5-repeat-b-")
+        val prefsFile = base.resolve("profile").resolve("prefs.json")
+        val marker = prefsFile.parent.resolve(DesktopFolderSettings.REVOCATION_MARKER_FILE)
+        try {
+            Files.createDirectories(prefsFile.parent)
+            val protector = FakeProtector()
+            val independent = MemoryFolderRevocationPersistence()
+            val prefs = FilePrefs(prefsFile)
+            val settings = DesktopFolderSettings(prefs, protector, independent, LocalAccess)
+            val canonicalA = folderA.toRealPath()
+            val canonicalB = folderB.toRealPath()
+            assertTrue(settings.save(FolderConfig(canonicalA, allowNetwork = false)))
+            assertTrue(settings.save(FolderConfig(canonicalA, allowNetwork = true)))
+            val persistedABlob = prefs.get(DesktopFolderSettings.KEY_FOLDER)
+            assertEquals("1", FilePrefs(prefsFile).get(DesktopFolderSettings.KEY_NETWORK))
+
+            // First selection of B fails protection: B is usable for this session only, durable A is untouched.
+            protector.failProtect.set(true)
+            assertFalse(settings.save(FolderConfig(canonicalB, allowNetwork = false)))
+            assertTrue(settings.sessionOnly)
+            assertEquals(FolderSettingsError.PROTECT_FAILED, settings.lastError)
+            assertEquals(canonicalB, settings.load().root)
+            assertFalse(settings.load().allowNetwork)
+
+            // Repeating the selection of session-only B must remain a session failure, never durable-root failure
+            // against persisted A (which would stage a profile-wide fail-closed "0" against A).
+            assertFalse(settings.save(FolderConfig(canonicalB, allowNetwork = false)))
+            assertTrue(settings.sessionOnly)
+            assertEquals(FolderSettingsError.PROTECT_FAILED, settings.lastError)
+            assertEquals(
+                tr("Папка только для этого сеанса", "Folder for this session only"),
+                settings.notice,
+            )
+            assertFalse(
+                prefs.hasPendingFailClosed(DesktopFolderSettings.KEY_NETWORK),
+                "repeated session-only failure must not stage profile-wide revocation",
+            )
+            assertEquals(persistedABlob, prefs.get(DesktopFolderSettings.KEY_FOLDER))
+            assertEquals("1", prefs.get(DesktopFolderSettings.KEY_NETWORK))
+
+            // Flush the original writer (the one holding any staged state) before restarting.
+            assertTrue(prefs.flush(), "original preferences writer must flush cleanly")
+            assertFalse(prefs.hasPendingFailClosed(DesktopFolderSettings.KEY_NETWORK))
+            assertEquals("1", FilePrefs(prefsFile).get(DesktopFolderSettings.KEY_NETWORK))
+            assertEquals(persistedABlob, FilePrefs(prefsFile).get(DesktopFolderSettings.KEY_FOLDER))
+            assertTrue(independent.keys().isEmpty())
+            assertFalse(Files.exists(marker))
+
+            protector.failProtect.set(false)
+            val restarted = DesktopFolderSettings(
+                FilePrefs(prefsFile),
+                protector,
+                MemoryFolderRevocationPersistence(),
+                LocalAccess,
+            ).load()
+            assertEquals(canonicalA, restarted.root)
+            assertTrue(restarted.allowNetwork, "durable A consent must survive repeated session-only B failures")
+            assertFalse(restarted.blocked)
+        } finally {
+            deleteRecursively(base)
+            deleteRecursively(folderA)
+            deleteRecursively(folderB)
+        }
+    }
+
+    @Test
+    fun sessionOnlyRootWriteFailureDoesNotStageRevocationOfPersistedFolder() {
+        val base = tempDir("xmusic-folder-m5-write-")
+        val folderA = tempDir("xmusic-folder-m5-write-a-")
+        val folderB = tempDir("xmusic-folder-m5-write-b-")
+        val prefsFile = base.resolve("profile").resolve("prefs.json")
+        val marker = prefsFile.parent.resolve(DesktopFolderSettings.REVOCATION_MARKER_FILE)
+        try {
+            Files.createDirectories(prefsFile.parent)
+            val protector = FakeProtector()
+            val independent = MemoryFolderRevocationPersistence()
+            val prefs = FilePrefs(prefsFile)
+            val settings = DesktopFolderSettings(prefs, protector, independent, LocalAccess)
+            val canonicalA = folderA.toRealPath()
+            val canonicalB = folderB.toRealPath()
+            assertTrue(settings.save(FolderConfig(canonicalA, allowNetwork = false)))
+            assertTrue(settings.save(FolderConfig(canonicalA, allowNetwork = true)))
+            val persistedABlob = prefs.get(DesktopFolderSettings.KEY_FOLDER)
+
+            // B becomes session-only after a protection failure.
+            protector.failProtect.set(true)
+            assertFalse(settings.save(FolderConfig(canonicalB, allowNetwork = false)))
+            assertTrue(settings.sessionOnly)
+
+            // Protection now succeeds, but the write for session-only B fails. This must not be treated as a
+            // durable failure for persisted A and must not stage A's network revocation.
+            protector.failProtect.set(false)
+            prefs.writeFailureForTest = { true }
+            assertFalse(settings.save(FolderConfig(canonicalB, allowNetwork = false)))
+            assertTrue(settings.sessionOnly)
+            assertEquals(FolderSettingsError.WRITE_FAILED, settings.lastError)
+            assertFalse(
+                prefs.hasPendingFailClosed(DesktopFolderSettings.KEY_NETWORK),
+                "failed session-only write must not stage profile-wide revocation",
+            )
+            assertEquals(persistedABlob, prefs.get(DesktopFolderSettings.KEY_FOLDER))
+            assertEquals("1", prefs.get(DesktopFolderSettings.KEY_NETWORK))
+
+            prefs.writeFailureForTest = null
+            assertTrue(prefs.flush(), "original preferences writer must flush cleanly")
+            assertFalse(prefs.hasPendingFailClosed(DesktopFolderSettings.KEY_NETWORK))
+            assertEquals("1", FilePrefs(prefsFile).get(DesktopFolderSettings.KEY_NETWORK))
+            assertEquals(persistedABlob, FilePrefs(prefsFile).get(DesktopFolderSettings.KEY_FOLDER))
+            assertTrue(independent.keys().isEmpty())
+            assertFalse(Files.exists(marker))
+
+            val restarted = DesktopFolderSettings(
+                FilePrefs(prefsFile),
+                protector,
+                MemoryFolderRevocationPersistence(),
+                LocalAccess,
+            ).load()
+            assertEquals(canonicalA, restarted.root)
+            assertTrue(restarted.allowNetwork, "durable A consent must survive failed session-only B write")
             assertFalse(restarted.blocked)
         } finally {
             deleteRecursively(base)
