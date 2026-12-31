@@ -780,7 +780,9 @@ class Player(
 
     // Connect (phase M2): the link itself is in ConnectClient; here only the player side of it.
     private val connectJson = Json { encodeDefaults = true; explicitNulls = false }
-    private var connect: ConnectClient? = null
+    @Volatile private var connect: ConnectClient? = null
+    private val connectBindingLock = Any()
+    @Volatile private var connectGeneration = 0L
     private var remoteMirror = false
     /** The play button took the account's place: Focus stays as it is here (inheriting it would download a model). */
     @Volatile private var takeOverKeepsFocus = false
@@ -898,7 +900,12 @@ class Player(
     /** Detaches a specific closed/replaced client so its UI collector and handlers cannot act on the player. */
     fun detachConnect(c: ConnectClient) {
         if (connect !== c) return
-        connect = null
+        platformLocked(connectBindingLock) {
+            if (connect === c) {
+                connect = null
+                connectGeneration += 1
+            }
+        }
         connectCollector?.cancel()
         connectCollector = null
     }
@@ -913,11 +920,21 @@ class Player(
     fun attachConnect(c: ConnectClient) {
         if (closed) return
         connectCollector?.cancel()
-        connect = c
+        val binding = platformLocked(connectBindingLock) {
+            connect = c
+            connectGeneration += 1
+            connectGeneration
+        }
         c.onCmd = { action, args -> handleConnectCmd(action, args) }
+        c.onCmdScoped = { auth, action, args -> handleConnectCmdScoped(c, binding, auth, action, args) }
         c.onCmdEnvelope = { env -> handleConnectCmdEnvelope(env) }
+        c.onCmdEnvelopeScoped = { auth, env -> handleConnectCmdEnvelopeScoped(c, binding, auth, env) }
         c.onYield = { handleConnectYield() }
+        c.onYieldScoped = { auth -> handleConnectYieldScoped(c, binding, auth) }
         c.onTake = { state, queue, play -> handleConnectTake(state, queue, play) }
+        c.onTakeScoped = { auth, state, queue, play ->
+            handleConnectTakeScoped(c, binding, auth, state, queue, play)
+        }
         connectCollector = scope.launch {
             var wasReady = false
             c.ui.collect { presence ->
@@ -3467,8 +3484,34 @@ class Player(
 
     // ---- Connect: handler hooks (the active device executes remote commands) ----
 
-    private suspend fun handleConnectCmdEnvelope(env: ConnectClient.CmdEnvelope): Boolean {
+    private fun isConnectCallbackAuthorized(
+        c: ConnectClient,
+        binding: Long,
+        auth: ConnectClient.CallbackAuthorization?,
+    ): Boolean {
         if (closed) return false
+        if (connect !== c) return false
+        if (connectGeneration != binding) return false
+        if (auth != null && !c.isCallbackAuthorized(auth)) return false
+        return true
+    }
+
+    private suspend fun handleConnectCmdEnvelope(env: ConnectClient.CmdEnvelope): Boolean = withContext(serial) {
+        if (closed) return@withContext false
+        handleConnectCmdEnvelopeLocked(env)
+    }
+
+    private suspend fun handleConnectCmdEnvelopeScoped(
+        c: ConnectClient,
+        binding: Long,
+        auth: ConnectClient.CallbackAuthorization,
+        env: ConnectClient.CmdEnvelope,
+    ): Boolean = withContext(serial) {
+        if (!isConnectCallbackAuthorized(c, binding, auth)) return@withContext false
+        handleConnectCmdEnvelopeLocked(env)
+    }
+
+    private suspend fun handleConnectCmdEnvelopeLocked(env: ConnectClient.CmdEnvelope): Boolean {
         val own = connect?.ui?.value?.deviceId
         val fromOther = !env.from.isNullOrBlank() && env.from != own
         Telemetry.log(
@@ -3494,16 +3537,31 @@ class Player(
                 )
             }
         }
-        return handleConnectCmd(env.action, env.args)
+        return handleConnectCmdLocked(env.action, env.args)
+    }
+
+    private suspend fun handleConnectCmdScoped(
+        c: ConnectClient,
+        binding: Long,
+        auth: ConnectClient.CallbackAuthorization,
+        action: String,
+        args: JsonObject,
+    ): Boolean = withContext(serial) {
+        if (!isConnectCallbackAuthorized(c, binding, auth)) return@withContext false
+        handleConnectCmdLocked(action, args)
     }
 
     private suspend fun handleConnectCmd(action: String, args: JsonObject): Boolean = withContext(serial) {
         if (closed) return@withContext false
-        when (action) {
+        handleConnectCmdLocked(action, args)
+    }
+
+    private suspend fun handleConnectCmdLocked(action: String, args: JsonObject): Boolean {
+        return when (action) {
             "play" -> {
                 if (cur == null) {
                     val u = _ui.value
-                    if (u.index < 0) return@withContext false
+                    if (u.index < 0) return false
                     startAt(u.index, _progress.value.positionMs)
                 } else {
                     playNow()
@@ -3516,7 +3574,7 @@ class Player(
             }
             "seek" -> {
                 val trackId = args.optString("track_id")
-                if (trackId != null && trackId != _ui.value.current?.videoId) return@withContext false
+                if (trackId != null && trackId != _ui.value.current?.videoId) return false
                 seekNow(args.optLong("position_ms") ?: 0)
             }
             "next" -> {
@@ -3529,18 +3587,18 @@ class Player(
             }
             "jump" -> {
                 val qv = args.optInt("queue_ver")
-                if (qv != null && connect != null && qv != connect!!.queue.value.ver) return@withContext false
-                val i = args.optInt("index") ?: return@withContext false
+                if (qv != null && connect != null && qv != connect!!.queue.value.ver) return false
+                val i = args.optInt("index") ?: return false
                 // The sender counted inside the queue window we published, not in this full queue.
                 val full = i + publishedWindowStart
-                if (full !in _ui.value.queue.indices) return@withContext false
+                if (full !in _ui.value.queue.indices) return false
                 jumpNow(full)
                 true
             }
             "set_queue" -> {
                 val qobj = args["queue"] as? JsonObject
                 val items = parseItems(qobj)
-                if (items.isEmpty()) return@withContext false
+                if (items.isEmpty()) return false
                 val idx = (args.optInt("index") ?: 0).coerceIn(0, items.lastIndex)
                 val ctx = normalizeQueueContext(qobj?.optString("context"))
                 radioFor = if (!isPc && ctx == "radio") items.lastOrNull()?.videoId else null
@@ -3558,14 +3616,14 @@ class Player(
             )
             "remove" -> {
                 val qv = args.optInt("queue_ver")
-                if (qv != null && connect != null && qv != connect!!.queue.value.ver) return@withContext false
+                if (qv != null && connect != null && qv != connect!!.queue.value.ver) return false
                 // As with "jump": the index is relative to the published window.
-                val idx = args.optInt("index") ?: return@withContext false
+                val idx = args.optInt("index") ?: return false
                 removeNow(idx + publishedWindowStart)
             }
             "set_volume" -> {
-                val v = args.optDouble("volume") ?: return@withContext false
-                if (!v.isFinite()) return@withContext false
+                val v = args.optDouble("volume") ?: return false
+                if (!v.isFinite()) return false
                 val previous = volume
                 val target = v.toFloat().coerceIn(0f, 1f)
                 val bridge = volumeBridge
@@ -3592,7 +3650,7 @@ class Player(
                     "high" -> Quality.HIGH
                     "low" -> Quality.LOW
                     "auto" -> Quality.AUTO
-                    else -> return@withContext false
+                    else -> return false
                 }
                 setQuality(q, applyNow = cur != null)
                 publishState()
@@ -3600,7 +3658,7 @@ class Player(
             }
             "set_repeat" -> {
                 val mode = args.optString("mode")
-                if (mode !in listOf("off", "all", "one")) return@withContext false
+                if (mode !in listOf("off", "all", "one")) return false
                 repeatMode = mode!!
                 _ui.update { it.copy(repeat = mode) }
                 plannedShuffleNext = null
@@ -3609,7 +3667,7 @@ class Player(
                 true
             }
             "set_shuffle" -> {
-                val on = args.optBool("on") ?: return@withContext false
+                val on = args.optBool("on") ?: return false
                 shuffleOn = on
                 _ui.update { it.copy(shuffle = on) }
                 plannedShuffleNext = null
@@ -3619,9 +3677,9 @@ class Player(
             }
             "set_vocal_off" -> {
                 // A device without any Focus/offload path must not advertise or accept Focus commands.
-                if (offload == null) return@withContext false
+                if (offload == null) return false
                 // Without an explicit "on" the command is refused: Focus is never switched off by a default.
-                val on = args.optBool("on") ?: return@withContext false
+                val on = args.optBool("on") ?: return false
                 setVocalMode(on)
                 true
             }
@@ -3669,8 +3727,25 @@ class Player(
     /** Another device takes over: report exact position + track/queue at once and fade out without blocking yield (§6.6). */
     private suspend fun handleConnectYield(): JsonObject = withContext(serial) {
         if (closed) return@withContext buildJsonObject { }
+        handleConnectYieldLocked(null, 0L, null)
+    }
+
+    private suspend fun handleConnectYieldScoped(
+        c: ConnectClient,
+        binding: Long,
+        auth: ConnectClient.CallbackAuthorization,
+    ): JsonObject = withContext(serial) {
+        if (!isConnectCallbackAuthorized(c, binding, auth)) return@withContext buildJsonObject { }
+        handleConnectYieldLocked(c, binding, auth)
+    }
+
+    private suspend fun handleConnectYieldLocked(
+        c: ConnectClient?,
+        binding: Long,
+        auth: ConnectClient.CallbackAuthorization?,
+    ): JsonObject {
         val u = _ui.value
-        val song = u.current ?: return@withContext buildJsonObject { }
+        val song = u.current ?: return buildJsonObject { }
         val pos = transportPosition(u, engine.status())
         val context = remoteQueueContext()
         val window = connectQueueWindow(u.queue, u.index, publishedWindowStart, context)
@@ -3692,11 +3767,12 @@ class Player(
         scope.launch {
             delay(160)
             withContext(serial) {
-                if (cur == null) engine.setTrack(null, 0)
+                val allowed = if (c == null || auth == null) !closed else isConnectCallbackAuthorized(c, binding, auth)
+                if (cur == null && allowed) engine.setTrack(null, 0)
                 old?.close()
             }
         }
-        buildJsonObject {
+        return buildJsonObject {
             put("position_ms", pos)
             put("is_playing", false)
             put("track_id", song.videoId)
@@ -3714,6 +3790,22 @@ class Player(
     /** We take over: the shared queue, the shared index and the position the broker froze (§6.6, step 6). */
     private suspend fun handleConnectTake(state: RemoteState, queue: RemoteQueue, play: Boolean): Boolean = withContext(serial) {
         if (closed) return@withContext false
+        handleConnectTakeLocked(state, queue, play)
+    }
+
+    private suspend fun handleConnectTakeScoped(
+        c: ConnectClient,
+        binding: Long,
+        auth: ConnectClient.CallbackAuthorization,
+        state: RemoteState,
+        queue: RemoteQueue,
+        play: Boolean,
+    ): Boolean = withContext(serial) {
+        if (!isConnectCallbackAuthorized(c, binding, auth)) return@withContext false
+        handleConnectTakeLocked(state, queue, play)
+    }
+
+    private suspend fun handleConnectTakeLocked(state: RemoteState, queue: RemoteQueue, play: Boolean): Boolean {
         val shared = queue.items
         val queueVer = queue.ver
         val rawQueueContext = queue.context
@@ -3746,7 +3838,7 @@ class Player(
                 // Synthetic rows lack catalog metadata; keep their playback local-only to avoid unwanted networking.
                 context = "downloads"
             }
-            else -> return@withContext false
+            else -> return false
         }
         val elapsed = if (state.isPlaying && !state.isBuffering && state.serverTs > 0) {
             ((connect?.serverNowMs() ?: Platform.nowMs()) - state.serverTs).coerceAtLeast(0)
@@ -3786,7 +3878,7 @@ class Player(
         radioFor = if (!isPc && context == "radio") items.firstOrNull()?.videoId else null
         choiceTracker?.onTransfer(localOrigin())
         startAt(idx, pos, play)
-        true
+        return true
     }
 
     // ---- ticks ----

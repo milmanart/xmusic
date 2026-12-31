@@ -1293,8 +1293,9 @@ fun App(
                         FocusModelDialog(focusModelOffer, onFocusModelAnswer)
                     }
                     if (connectAllowed) connectUi.pendingPairConfirm?.let { req ->
+                        val pairClient = connect
                         PairConfirmDialog(req) { approve ->
-                            connect?.let { c ->
+                            pairClient?.let { c ->
                                 appScope.launch {
                                     c.respondPairConfirm(req.reqId, approve).onFailure { err ->
                                         pushToast(connectErrorText(err, Lang.isRu), ToastKind.ERROR)

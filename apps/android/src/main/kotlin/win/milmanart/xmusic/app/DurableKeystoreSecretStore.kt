@@ -6,6 +6,7 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import java.security.KeyStore
 import java.util.Base64
+import java.util.WeakHashMap
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -15,6 +16,7 @@ import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
+import win.milmanart.xmusic.connect.CredentialTransactionLockProvider
 import win.milmanart.xmusic.connect.DurableSecretStore
 import win.milmanart.xmusic.connect.SECRET_STORE_TOMBSTONE
 import win.milmanart.xmusic.connect.SecretReadResult
@@ -28,9 +30,12 @@ internal interface SecurePreferences {
     fun commitRemove(key: String): Boolean
     /** Keys currently stored; used only for fail-closed legacy sign-out recovery across scoped credentials. */
     fun keys(): Set<String> = emptySet()
+    /** Identity of the backing preference file, shared by wrapper instances created for the same app preferences. */
+    val identity: Any get() = this
 }
 
 private class AndroidSecurePreferences(private val sp: SharedPreferences) : SecurePreferences {
+    override val identity: Any get() = sp
     override fun getString(key: String): String? = sp.getString(key, null)
     override fun commitPut(key: String, value: String): Boolean =
         sp.edit().putString(key, value).commit()
@@ -38,6 +43,16 @@ private class AndroidSecurePreferences(private val sp: SharedPreferences) : Secu
         sp.edit().remove(key).commit()
     override fun keys(): Set<String> = sp.all.keys.toSet()
 }
+
+private val sharedSecretLocksLock = Any()
+private val sharedSecretLocks = WeakHashMap<Any, MutableMap<String, Any>>()
+
+/** One process-wide lock per backing preference identity + credential key, shared across store instances. */
+private fun sharedSecretLock(prefs: SecurePreferences, prefKey: String): Any =
+    synchronized(sharedSecretLocksLock) {
+        val perOwner = sharedSecretLocks.getOrPut(prefs.identity) { HashMap() }
+        perOwner.getOrPut(prefKey) { Any() }
+    }
 
 internal data class KeystoreEnvelope(val version2: Boolean, val ivB64: String, val ctB64: String)
 
@@ -73,14 +88,16 @@ class DurableKeystoreSecretStore internal constructor(
     private val prefs: SecurePreferences,
     private val prefKey: String,
     private val keyProvider: () -> SecretKey,
-): DurableSecretStore, StrictSecretStore {
+): DurableSecretStore, StrictSecretStore, CredentialTransactionLockProvider {
     constructor(c: Context, prefKey: String) : this(
         AndroidSecurePreferences(c.applicationContext.getSharedPreferences("xmusic.secure", Context.MODE_PRIVATE)),
         prefKey,
         { androidKeystoreKey() },
     )
 
-    private val lock = Any()
+    private val lock: Any = sharedSecretLock(prefs, prefKey)
+
+    override val credentialTransactionLock: Any get() = lock
 
     override fun readStrict(): SecretReadResult = synchronized(lock) {
         val packed = try {
@@ -238,13 +255,15 @@ private class EndpointConnectSecretStore(
     private val allowLegacyMigration: Boolean,
     private val ownsLegacyData: Boolean,
     keyProvider: () -> SecretKey,
-): DurableSecretStore, StrictSecretStore {
+): DurableSecretStore, StrictSecretStore, CredentialTransactionLockProvider {
     private val scoped = DurableKeystoreSecretStore(prefs, "$CONNECT_SECRET_PREF_KEY_PREFIX$endpointId", keyProvider)
     private val legacy = DurableKeystoreSecretStore(prefs, LEGACY_CONNECT_SECRET_PREF_KEY, keyProvider)
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
 
+    override val credentialTransactionLock: Any get() = scoped.credentialTransactionLock
+
     init {
-        handleLegacyOnce()
+        synchronized(credentialTransactionLock) { handleLegacyOnce() }
     }
 
     /** Legacy unscoped blobs have no trusted broker evidence, so they are never migrated by destination alone. */

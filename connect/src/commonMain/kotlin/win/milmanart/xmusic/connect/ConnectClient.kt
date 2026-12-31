@@ -62,6 +62,28 @@ import kotlin.random.Random
 /** Pref key prefix remembering a failed durable sign-out (desktop hosts append the endpoint fingerprint). */
 const val CONNECT_SIGNOUT_PENDING_KEY_PREFIX = "connect.signout.pending"
 
+/**
+ * Optional capability for a [SecretStore] to expose a process-wide lock shared by every store instance that
+ * addresses the same durable credential slot. ConnectClient serializes credential read/stage/promote/rollback
+ * transactions across client instances using this lock (falling back to the store instance identity).
+ */
+interface CredentialTransactionLockProvider {
+    val credentialTransactionLock: Any
+}
+
+private val fallbackCredentialLocksGuard = Any()
+private val fallbackCredentialLocks = ArrayList<Pair<SecretStore, Any>>()
+
+/** Dedicated lock per store instance used only when the store does not expose its own shared transaction lock. */
+private fun fallbackCredentialLock(secrets: SecretStore): Any = platformLocked(fallbackCredentialLocksGuard) {
+    for ((store, lock) in fallbackCredentialLocks) {
+        if (store === secrets) return@platformLocked lock
+    }
+    val lock = Any()
+    fallbackCredentialLocks.add(secrets to lock)
+    lock
+}
+
 class ConnectException(
     val code: String,
     message: String = code,
@@ -128,14 +150,36 @@ class ConnectClient(
         internal val socket: DefaultClientWebSocketSession,
     )
 
+    /**
+     * Authorization captured at push dispatch time for one player callback. Carries the exact session ticket,
+     * generation, socket and sign-out epoch; consumers must recheck [ConnectClient.isCallbackAuthorized] at their
+     * execution boundary (e.g. after acquiring the player's serial dispatcher).
+     */
+    class CallbackAuthorization internal constructor(
+        internal val owner: ConnectClient,
+        internal val ticket: SyncSession?,
+        internal val epoch: Long,
+        internal val gen: Long,
+        internal val socket: DefaultClientWebSocketSession,
+    )
+
     /** Set by the player: we are the active device and got a remote control command. */
     var onCmd: (suspend (action: String, args: JsonObject) -> Boolean)? = null
     /** Optional envelope-aware handler; when set, called instead of [onCmd]. */
     var onCmdEnvelope: (suspend (CmdEnvelope) -> Boolean)? = null
+    /** Session-authorized variants used by the production player; see [CallbackAuthorization]. */
+    @Volatile
+    var onCmdScoped: (suspend (CallbackAuthorization, String, JsonObject) -> Boolean)? = null
+    @Volatile
+    var onCmdEnvelopeScoped: (suspend (CallbackAuthorization, CmdEnvelope) -> Boolean)? = null
     /** Set by the player: another device takes over; return the final patch (exact position, not playing). */
     var onYield: (suspend () -> JsonObject)? = null
+    @Volatile
+    var onYieldScoped: (suspend (CallbackAuthorization) -> JsonObject)? = null
     /** Set by the player: we take over playback; return true if playback/queue applied. */
     var onTake: (suspend (RemoteState, RemoteQueue, play: Boolean) -> Boolean)? = null
+    @Volatile
+    var onTakeScoped: (suspend (CallbackAuthorization, RemoteState, RemoteQueue, play: Boolean) -> Boolean)? = null
     /** Platform signature verifier for signed broker config (`"xmusic-config-v1\n" + body`). */
     var verifyConfigSignature: ((body: ByteArray, sigHex: String) -> Boolean)? = null
     /**
@@ -178,8 +222,16 @@ class ConnectClient(
     /** Optional diagnostic/test hook invoked before attempt-error epoch validation/publication. */
     @Volatile
     var onBeforeErrorPublish: (() -> Unit)? = null
+    /** Optional diagnostic/test hook invoked after a staged credential write completed and the shared lock is free. */
+    @Volatile
+    var onStagedCredentialWritten: (() -> Unit)? = null
 
     private val lock = Mutex()
+    /** Serializes credential storage transactions across clients sharing one endpoint/credential slot. */
+    private val credentialLock: Any =
+        (secrets as? CredentialTransactionLockProvider)?.credentialTransactionLock ?: fallbackCredentialLock(secrets)
+    private val credentialClientId: Long = Random.nextLong()
+    private var credentialTxSeq: Long = 0L
     private val rpcLock = Mutex()
     private val publishLock = Mutex()
     private val started = MutableStateFlow(false)
@@ -233,6 +285,7 @@ class ConnectClient(
     private var pairCode: String? = null
     private var pairExpiresTs: Long? = null
     private var pendingPairConfirm: PairConfirmRequest? = null
+    private var pendingPairConfirmSession: SyncSession? = null
     private var signOutPending = false
     private var configVer: Int = prefs.get(KEY_CONFIG_VER)?.toIntOrNull() ?: 0
 
@@ -309,54 +362,43 @@ class ConnectClient(
     init {
         // A previous sign-out could not delete the persisted credential (I/O/OS error): never restore that token.
         // Retry the deletion now; while it keeps failing the pending flag stays and auto-restore stays suppressed.
+        // Destructive recovery is serialized with credential transactions of other clients sharing the endpoint.
+        var handledPendingMarker = false
         if (prefs.get(signOutPendingKey) == "1") {
-            signOutPending = true
-            val cleared = clearSecretsWithTombstoneFallback()
-            if (cleared) {
-                val markerCleared = clearSignOutPendingMarkerIfPresent()
-                signOutPending = !markerCleared
-            }
-        } else {
-            val saved = when (val read = runCatching { secrets.readStrict() }.getOrElse { SecretReadResult.Unreadable(it) }) {
-                SecretReadResult.Missing -> null
-                is SecretReadResult.Unreadable -> {
-                    val t = read.error ?: IllegalStateException("secret read failed")
-                    log("secret read failed (${t::class.simpleName ?: "error"})")
-                    notifySecretStoreFailure("read", t)
-                    null
-                }
-                is SecretReadResult.Present -> when (val active = activeCredentialFromStored(read.value)) {
-                    SecretReadResult.Missing -> null
-                    is SecretReadResult.Unreadable -> {
-                        val t = active.error ?: IllegalStateException("staged credential malformed")
-                        log("secret read failed (${t::class.simpleName ?: "error"})")
-                        notifySecretStoreFailure("read", t)
-                        null
+            platformLocked(credentialLock) {
+                if (prefs.get(signOutPendingKey) == "1") {
+                    handledPendingMarker = true
+                    signOutPending = true
+                    val cleared = clearSecretsWithTombstoneFallback()
+                    if (cleared) {
+                        val markerCleared = clearSignOutPendingMarkerIfPresent()
+                        signOutPending = !markerCleared
                     }
-                    is SecretReadResult.Present -> active.value
                 }
             }
+        }
+        if (!handledPendingMarker) {
+            val saved = readActiveCredentialForInit()
             if (isSecretStoreTombstone(saved)) {
                 // A tombstoned credential is never restored; try to finish deleting it and stay fail-closed.
-                signOutPending = true
-                val cleared = clearSecretsWithTombstoneFallback()
-                if (cleared) {
-                    signOutPending = false
-                    clearSignOutPendingMarker()
-                } else {
-                    persistSignOutPendingMarker()
-                }
-            } else {
-                val obj = saved?.let { runCatching { json.parseToJsonElement(it) as? JsonObject }.getOrNull() }
-                if (obj != null) {
-                    val token = obj.str("device_token")
-                    if (token != null) {
-                        deviceToken = token
-                        accountId = obj.str("account_id")
-                        deviceId = obj.str("device_id")
-                        googleSub = obj.str("google_sub")
+                // Re-read under the shared credential lock so a concurrent successful login is not erased.
+                platformLocked(credentialLock) {
+                    val current = readActiveCredentialForInit()
+                    if (isSecretStoreTombstone(current) || current == null) {
+                        signOutPending = true
+                        val cleared = clearSecretsWithTombstoneFallback()
+                        if (cleared) {
+                            signOutPending = false
+                            clearSignOutPendingMarker()
+                        } else {
+                            persistSignOutPendingMarker()
+                        }
+                    } else {
+                        applyRestoredCredential(current)
                     }
                 }
+            } else {
+                applyRestoredCredential(saved)
             }
         }
         // Account display name/email are personal data: keep them in RAM only for the live session and purge any
@@ -366,6 +408,40 @@ class ConnectClient(
         runCatching { prefs.put(KEY_PROFILE_NAME, null) }
         runCatching { prefs.put(KEY_PROFILE_EMAIL, null) }
         _ui.value = snapshotUi()
+    }
+
+    private fun readActiveCredentialForInit(): String? =
+        when (val read = runCatching { secrets.readStrict() }.getOrElse { SecretReadResult.Unreadable(it) }) {
+            SecretReadResult.Missing -> null
+            is SecretReadResult.Unreadable -> {
+                val t = read.error ?: IllegalStateException("secret read failed")
+                log("secret read failed (${t::class.simpleName ?: "error"})")
+                notifySecretStoreFailure("read", t)
+                null
+            }
+            is SecretReadResult.Present -> when (val active = activeCredentialFromStored(read.value)) {
+                SecretReadResult.Missing -> null
+                is SecretReadResult.Unreadable -> {
+                    val t = active.error ?: IllegalStateException("staged credential malformed")
+                    log("secret read failed (${t::class.simpleName ?: "error"})")
+                    notifySecretStoreFailure("read", t)
+                    null
+                }
+                is SecretReadResult.Present -> active.value
+            }
+        }
+
+    private fun applyRestoredCredential(saved: String?) {
+        val obj = saved?.let { runCatching { json.parseToJsonElement(it) as? JsonObject }.getOrNull() }
+        if (obj != null) {
+            val token = obj.str("device_token")
+            if (token != null) {
+                deviceToken = token
+                accountId = obj.str("account_id")
+                deviceId = obj.str("device_id")
+                googleSub = obj.str("google_sub")
+            }
+        }
     }
 
     // ---- lifecycle -----------------------------------------------------------------------------------------------
@@ -688,13 +764,30 @@ class ConnectClient(
         rpc(buildJsonObject { put("t", "device.update"); put("name", clean) }, RPC_TIMEOUT_MS)
     }
 
-    /** Responds to an incoming 6-digit pairing confirmation prompt (`pair.approve`). */
+    /** Responds to an incoming 6-digit pairing confirmation prompt (`pair.approve`), scoped to its session ticket. */
     suspend fun respondPairConfirm(reqId: String, approve: Boolean): Result<Unit> = runCatching {
-        mutate {
-            if (pendingPairConfirm?.reqId == reqId) pendingPairConfirm = null
+        var matched = false
+        var ticket: SyncSession? = null
+        lock.withLock {
+            val pending = pendingPairConfirm
+            if (pending?.reqId == reqId) {
+                matched = true
+                ticket = pendingPairConfirmSession
+                pendingPairConfirm = null
+                pendingPairConfirmSession = null
+                _ui.value = snapshotUi()
+            }
         }
+        if (!matched) throw ConnectException("stale_pair_confirm", "Pairing confirmation is no longer current")
+        val sessionTicket = ticket
+            ?: throw ConnectException("stale_pair_confirm", "Pairing confirmation is no longer current")
         if (!_ui.value.ready) throw ConnectException("offline", "Not connected")
-        rpc(buildJsonObject { put("t", "pair.approve"); put("req_id", reqId); put("approve", approve) }, RPC_TIMEOUT_MS)
+        if (!isCurrent(sessionTicket)) throw ConnectException("stale_pair_confirm", "Pairing confirmation is no longer current")
+        rpc(
+            buildJsonObject { put("t", "pair.approve"); put("req_id", reqId); put("approve", approve) },
+            RPC_TIMEOUT_MS,
+            expectedSession = sessionTicket,
+        )
     }
 
     /** Fetches up to [limit] playback history entries (`history.get`). */
@@ -1488,7 +1581,13 @@ class ConnectClient(
                 clearSyncSessionFor(gen, s)
                 val owned = session.compareAndSet(s, null)
                 if (owned || closed || !started.value) {
-                    mutate { connected = false; ready = false; devices = emptyList() }
+                    mutate {
+                        connected = false
+                        ready = false
+                        devices = emptyList()
+                        pendingPairConfirm = null
+                        pendingPairConfirmSession = null
+                    }
                 }
                 teardown(gen)
                 // The socket must not stay open when auth or hello threw; nothing has to wait for it, either.
@@ -1593,6 +1692,10 @@ class ConnectClient(
             "pair.confirm" -> {
                 val reqId = msg.str("req_id") ?: return
                 val dev = msg["device"] as? JsonObject
+                val ticket = platformLocked(syncSessionLock) {
+                    val cur = _syncSession.value
+                    if (cur != null && cur.gen == gen && cur.socket === socket) cur else null
+                } ?: return
                 mutateIfSession(pushes) {
                     pendingPairConfirm = PairConfirmRequest(
                         reqId = reqId,
@@ -1600,6 +1703,7 @@ class ConnectClient(
                         platform = dev?.str("platform").orEmpty(),
                         ip = msg.str("ip").orEmpty(),
                     )
+                    pendingPairConfirmSession = ticket
                 }
             }
             "yt.sync.req" -> {
@@ -1804,14 +1908,56 @@ class ConnectClient(
         if (queue != null) _queue.value = queue.copy(ver = maxOf(_queue.value.ver + 1, 1))
     }
 
+    private fun callbackAuthorization(pushes: SessionPushes): CallbackAuthorization {
+        val ticket = platformLocked(syncSessionLock) {
+            val cur = _syncSession.value
+            if (cur != null && cur.gen == pushes.gen && cur.socket === pushes.socket) cur else null
+        }
+        return CallbackAuthorization(this, ticket, pushes.epoch, pushes.gen, pushes.socket)
+    }
+
+    /** True only while [auth] still identifies this exact live session ticket, generation, socket and sign-out epoch. */
+    fun isCallbackAuthorized(auth: CallbackAuthorization): Boolean {
+        if (auth.owner !== this) return false
+        val ticket = auth.ticket ?: return false
+        if (!isCurrent(ticket)) return false
+        if (signOutEpoch != auth.epoch) return false
+        if (sessionGen != auth.gen) return false
+        if (session.value !== auth.socket) return false
+        if (!socketOpen(auth.socket)) return false
+        return platformLocked(syncSessionLock) { _syncSession.value === ticket }
+    }
+
     private suspend fun execCmd(msg: JsonObject, pushes: SessionPushes) {
         if (!pushSessionCurrent(pushes)) return
+        val auth = callbackAuthorization(pushes)
         val action = msg.str("action").orEmpty()
         val args = msg["args"] as? JsonObject ?: JsonObject(emptyMap())
         var ok = false
+        val scopedEnvHandler = onCmdEnvelopeScoped
+        val scopedCmdHandler = onCmdScoped
         val envHandler = onCmdEnvelope
         val handler = onCmd
-        if (envHandler != null) {
+        if (scopedEnvHandler != null) {
+            val env = CmdEnvelope(msg.str("id"), msg.str("from"), action, args)
+            ok = try {
+                scopedEnvHandler(auth, env)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                log("cmd $action failed: ${t::class.simpleName ?: "error"}")
+                false
+            }
+        } else if (scopedCmdHandler != null) {
+            ok = try {
+                scopedCmdHandler(auth, action, args)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                log("cmd $action failed: ${t::class.simpleName ?: "error"}")
+                false
+            }
+        } else if (envHandler != null) {
             val env = CmdEnvelope(msg.str("id"), msg.str("from"), action, args)
             ok = try {
                 envHandler(env)
@@ -1846,9 +1992,19 @@ class ConnectClient(
 
     private suspend fun execYield(msg: JsonObject, pushes: SessionPushes) {
         if (!pushSessionCurrent(pushes)) return
+        val auth = callbackAuthorization(pushes)
         var patch: JsonObject? = null
+        val scopedHandler = onYieldScoped
         val handler = onYield
-        if (handler != null) {
+        if (scopedHandler != null) {
+            patch = try {
+                scopedHandler(auth)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                null
+            }
+        } else if (handler != null) {
             patch = try {
                 handler()
             } catch (e: CancellationException) {
@@ -1876,14 +2032,26 @@ class ConnectClient(
 
     private suspend fun execTake(msg: JsonObject, pushes: SessionPushes) {
         if (!pushSessionCurrent(pushes)) return
+        val auth = callbackAuthorization(pushes)
         val st = (msg["state"] as? JsonObject)?.let { parseState(it) } ?: _state.value
         val q = (msg["queue"] as? JsonObject)?.let { parseQueue(it) } ?: _queue.value
         val play = (msg["play"] as? JsonPrimitive)?.booleanOrNull ?: true
         val xfer = msg.str("xfer")
+        val scopedHandler = onTakeScoped
         val handler = onTake
         var ok = false
         var errMsg: String? = null
-        if (handler != null) {
+        if (scopedHandler != null) {
+            try {
+                ok = scopedHandler(auth, st, q, play)
+                if (!ok) errMsg = "take refused"
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                log("take failed: ${t::class.simpleName ?: "error"}")
+                errMsg = t::class.simpleName ?: "error"
+            }
+        } else if (handler != null) {
             try {
                 ok = handler(st, q, play)
                 if (!ok) errMsg = "take refused"
@@ -2082,146 +2250,206 @@ class ConnectClient(
                 var previousSecret: String? = null
                 var promoteError: Throwable? = null
                 var hadPendingSignOutMarker = false
-                var newSub: String? = null
+                var stagedPayload: String? = null
+                var stagedSub: String? = null
+                var rollbackDone = false
+                var skipRollback = false
+                val txId = "$credentialClientId-${++credentialTxSeq}"
 
                 val pre = terminalFailureLocked(attempt, attemptJob, socket, gen)
                 failure = pre.first
                 stoppedCancellation = pre.second
                 if (failure == null && stoppedCancellation == null) {
-                    hadPendingSignOutMarker = signOutPending || prefs.get(signOutPendingKey) == "1"
-                    val previousResult = try {
-                        secrets.readStrict()
-                    } catch (t: Throwable) {
-                        SecretReadResult.Unreadable(t)
-                    }
-                    val previousActive: SecretReadResult = when (previousResult) {
-                        SecretReadResult.Missing -> SecretReadResult.Missing
-                        is SecretReadResult.Unreadable -> previousResult
-                        is SecretReadResult.Present -> activeCredentialFromStored(previousResult.value)
-                    }
-                    if (previousActive is SecretReadResult.Unreadable) {
-                        val err = previousActive.error ?: IllegalStateException("secret read failed")
-                        log("secret read failed (${err::class.simpleName ?: "error"})")
-                        notifySecretStoreFailure("read", err)
-                        // Never convert a read failure into absence: abort without writing or clearing the prior login.
-                        failure = ConnectException("secret_read_failed", "Stored credential could not be read")
-                    } else {
-                        previousSecret = (previousActive as? SecretReadResult.Present)?.value
-                        val newAccount = account ?: accountId
-                        val newDevice = device ?: deviceId
-                        // A non-Google pair that switches accounts must not carry the previous account's google_sub.
-                        val crossAccountPair = !googleAuth && account != null && account != accountId
-                        newSub = if (crossAccountPair) null else googleSubOverride ?: googleSub
-                        val payload = buildJsonObject {
-                            put("account_id", newAccount)
-                            put("device_id", newDevice)
-                            put("device_token", token)
-                            newSub?.let { put("google_sub", it) }
-                        }.toString()
-                        val stagedEnvelope = stagedCredentialEnvelope(previousSecret, payload)
-                        try {
-                            // Durable but non-restorable: fresh clients restore only the preserved active credential.
-                            secrets.put(stagedEnvelope)
-                            stagedWritten = true
+                    val stageResult = platformLocked(credentialLock) {
+                        hadPendingSignOutMarker = signOutPending || prefs.get(signOutPendingKey) == "1"
+                        val previousResult = try {
+                            secrets.readStrict()
                         } catch (t: Throwable) {
-                            log("secret staging write failed (${t::class.simpleName ?: "error"})")
-                            notifySecretStoreFailure("write", t)
-                            val current = runCatching { secrets.readStrict() }.getOrElse { SecretReadResult.Unreadable(it) }
-                            val currentActive: SecretReadResult = when (current) {
-                                SecretReadResult.Missing -> SecretReadResult.Missing
-                                is SecretReadResult.Unreadable -> current
-                                is SecretReadResult.Present -> activeCredentialFromStored(current.value)
-                            }
-                            if (currentActive !is SecretReadResult.Unreadable && currentActive != previousActive) {
-                                rollbackAuthenticationLocked(
-                                    previousSecret,
-                                    preservePrevious = shouldPreservePreviousLocked(attempt),
-                                )
-                            }
-                            throw t
+                            SecretReadResult.Unreadable(t)
                         }
-
+                        val previousActive: SecretReadResult = when (previousResult) {
+                            SecretReadResult.Missing -> SecretReadResult.Missing
+                            is SecretReadResult.Unreadable -> previousResult
+                            is SecretReadResult.Present -> activeCredentialFromStored(previousResult.value)
+                        }
+                        if (previousActive is SecretReadResult.Unreadable) {
+                            val err = previousActive.error ?: IllegalStateException("secret read failed")
+                            log("secret read failed (${err::class.simpleName ?: "error"})")
+                            notifySecretStoreFailure("read", err)
+                            // Never convert a read failure into absence: abort without writing or clearing the prior login.
+                            StageResult.ReadFailed(ConnectException("secret_read_failed", "Stored credential could not be read"))
+                        } else {
+                            // A pending sign-out means no credential is eligible for restoration/preservation (H1).
+                            previousSecret =
+                                if (hadPendingSignOutMarker) null else (previousActive as? SecretReadResult.Present)?.value
+                            val newAccount = account ?: accountId
+                            val newDevice = device ?: deviceId
+                            // A non-Google pair that switches accounts must not carry the previous account's google_sub.
+                            val crossAccountPair = !googleAuth && account != null && account != accountId
+                            val newSub = if (crossAccountPair) null else googleSubOverride ?: googleSub
+                            val payload = buildJsonObject {
+                                put("account_id", newAccount)
+                                put("device_id", newDevice)
+                                put("device_token", token)
+                                newSub?.let { put("google_sub", it) }
+                            }.toString()
+                            val stagedEnvelope = stagedCredentialEnvelope(previousSecret, payload, txId)
+                            try {
+                                // Durable but non-restorable: fresh clients restore only the preserved active credential.
+                                secrets.put(stagedEnvelope)
+                                stagedWritten = true
+                                stagedPayload = payload
+                                stagedSub = newSub
+                                StageResult.Staged
+                            } catch (t: Throwable) {
+                                log("secret staging write failed (${t::class.simpleName ?: "error"})")
+                                notifySecretStoreFailure("write", t)
+                                val current = runCatching { secrets.readStrict() }.getOrElse { SecretReadResult.Unreadable(it) }
+                                val currentActive: SecretReadResult = when (current) {
+                                    SecretReadResult.Missing -> SecretReadResult.Missing
+                                    is SecretReadResult.Unreadable -> current
+                                    is SecretReadResult.Present -> activeCredentialFromStored(current.value)
+                                }
+                                if (hadPendingSignOutMarker) {
+                                    // Fail closed: never leave the stale pending-sign-out credential restorable.
+                                    rollbackAuthenticationLocked(previousSecret = null, preservePrevious = false)
+                                    rollbackDone = true
+                                } else if (currentActive !is SecretReadResult.Unreadable && currentActive != previousActive) {
+                                    rollbackAuthenticationLocked(
+                                        previousSecret,
+                                        preservePrevious = shouldPreservePreviousLocked(attempt),
+                                    )
+                                    rollbackDone = true
+                                }
+                                StageResult.WriteFailed(t)
+                            }
+                        }
+                    }
+                    when (stageResult) {
+                        is StageResult.ReadFailed -> failure = stageResult.error
+                        is StageResult.WriteFailed -> throw stageResult.error
+                        StageResult.Staged -> Unit
+                    }
+                    if (failure == null && stagedWritten) {
+                        // The staging write is durable and the shared transaction lock is released here so another
+                        // client for the same endpoint can make progress; ownership is revalidated before promotion
+                        // or rollback (H4).
+                        runCatching { onStagedCredentialWritten?.invoke() }
                         // Caller cancellation/sign-out/stop may race the staging write above; the staged envelope
                         // never exposes the candidate if the process dies before this final decision.
                         val post = terminalFailureLocked(attempt, attemptJob, socket, gen)
                         failure = post.first
                         stoppedCancellation = post.second
                         if (failure == null && stoppedCancellation == null) {
-                            platformLocked(authCommitLock) {
-                                val finalCheck = evaluateTerminalLocked(attempt, attemptJob, socket, gen)
-                                if (finalCheck.first != null || finalCheck.second != null) {
-                                    failure = finalCheck.first
-                                    stoppedCancellation = finalCheck.second
-                                } else if (hadPendingSignOutMarker && !clearSignOutPendingMarker()) {
-                                    markerClearFailed = true
-                                    failure = ConnectException("sign_out_pending", "Sign-out marker could not be cleared")
-                                } else {
-                                    try {
-                                        // Promotion to the active slot shares the cancellation decision lock: a
-                                        // cancellation can only win before staging or after this promotion commits.
-                                        secrets.put(payload)
-                                        val finalAccount = welcome.account ?: newAccount
-                                        val finalDevice = welcome.device ?: newDevice
-                                        signOutPending = false
-                                        accountId = finalAccount
-                                        deviceId = finalDevice
-                                        deviceToken = token
-                                        googleSub = newSub
-                                        if (googleAuth) runCatching { prefs.put(KEY_MANUAL_UNLINK, null) }
-                                        bufferingClock.value = welcome.bufferingClock
-                                        playbackMetadata.value = welcome.playbackMetadata
-                                        welcome.state?.let { applyStateLocked(it, force = true) }
-                                        welcome.queue?.let { _queue.value = it }
-                                        welcome.devices?.let { devices = it }
-                                        host = welcome.host
-                                        welcome.profileName?.let { profileName = it }
-                                        welcome.profileEmail?.let { profileEmail = it }
-                                        ready = true
-                                        error = null
-                                        _ui.value = snapshotUi()
-                                        publishSyncSession(socket, gen, finalAccount, finalDevice, attempt.epoch)
-                                        attempt.auth?.let { pending ->
-                                            pending.committed = true
-                                            pending.committedToken = token
-                                            if (!pending.result.isCompleted) pending.result.complete(Result.success(Unit))
+                            val payload = stagedPayload ?: throw IllegalStateException("staged payload missing")
+                            val newSub = stagedSub
+                            platformLocked(credentialLock) {
+                                platformLocked(authCommitLock) {
+                                    val finalCheck = evaluateTerminalLocked(attempt, attemptJob, socket, gen)
+                                    if (finalCheck.first != null || finalCheck.second != null) {
+                                        failure = finalCheck.first
+                                        stoppedCancellation = finalCheck.second
+                                    } else {
+                                        when (stagedTransactionOwnership(txId)) {
+                                            null -> {
+                                                failure = ConnectException("secret_read_failed", "Staged credential could not be read")
+                                                skipRollback = true
+                                            }
+                                            false -> {
+                                                failure = ConnectException("superseded", "Superseded by newer credential transaction")
+                                                skipRollback = true
+                                            }
+                                            true -> {
+                                                if (hadPendingSignOutMarker && !clearSignOutPendingMarker()) {
+                                                    markerClearFailed = true
+                                                    failure = ConnectException("sign_out_pending", "Sign-out marker could not be cleared")
+                                                } else {
+                                                    try {
+                                                        // Promotion to the active slot shares the cancellation decision lock: a
+                                                        // cancellation can only win before staging or after this promotion commits.
+                                                        secrets.put(payload)
+                                                        val finalAccount = welcome.account ?: account ?: accountId
+                                                        val finalDevice = welcome.device ?: device ?: deviceId
+                                                        val ownershipChanged = finalAccount != accountId
+                                                        if (ownershipChanged) clearAccountDependentStateLocked()
+                                                        signOutPending = false
+                                                        accountId = finalAccount
+                                                        deviceId = finalDevice
+                                                        deviceToken = token
+                                                        googleSub = newSub
+                                                        if (googleAuth) runCatching { prefs.put(KEY_MANUAL_UNLINK, null) }
+                                                        bufferingClock.value = welcome.bufferingClock
+                                                        playbackMetadata.value = welcome.playbackMetadata
+                                                        // Any new session invalidates prior pairing confirmations.
+                                                        pendingPairConfirm = null
+                                                        pendingPairConfirmSession = null
+                                                        welcome.state?.let { applyStateLocked(it, force = true) }
+                                                        welcome.queue?.let { _queue.value = it }
+                                                        welcome.devices?.let { devices = it }
+                                                        host = welcome.host
+                                                        welcome.profileName?.let { profileName = it }
+                                                        welcome.profileEmail?.let { profileEmail = it }
+                                                        ready = true
+                                                        error = null
+                                                        _ui.value = snapshotUi()
+                                                        publishSyncSession(socket, gen, finalAccount, finalDevice, attempt.epoch)
+                                                        attempt.auth?.let { pending ->
+                                                            pending.committed = true
+                                                            pending.committedToken = token
+                                                            if (!pending.result.isCompleted) pending.result.complete(Result.success(Unit))
+                                                        }
+                                                    } catch (t: Throwable) {
+                                                        promoteError = t
+                                                    }
+                                                }
+                                            }
                                         }
-                                    } catch (t: Throwable) {
-                                        promoteError = t
                                     }
+                                }
+                                val promotionFailure = promoteError
+                                if (promotionFailure != null) {
+                                    // Fail closed under the same shared lock that guarded ownership/promotion.
+                                    rollbackAuthenticationLocked(
+                                        previousSecret,
+                                        preservePrevious = !hadPendingSignOutMarker && shouldPreservePreviousLocked(attempt),
+                                    )
+                                    rollbackDone = true
+                                } else if (markerClearFailed) {
+                                    // Pending-clear marker still shadows the credential: invalidate the replacement fail-closed.
+                                    val cleared = runCatching { secrets.clear() }.isSuccess
+                                    if (!cleared) runCatching { secrets.writeTombstone() }
+                                    persistSignOutPendingMarker()
+                                    signOutPending = true
+                                    clearCredentialFieldsLocked()
+                                    _ui.value = snapshotUi()
+                                    rollbackDone = true
                                 }
                             }
                         }
                     }
                 }
 
-                val promoteFailure = promoteError
-                if (promoteFailure != null) {
-                    log("secret promotion failed (${promoteFailure::class.simpleName ?: "error"})")
-                    notifySecretStoreFailure("write", promoteFailure)
-                    if (stagedWritten) {
-                        rollbackAuthenticationLocked(
-                            previousSecret,
-                            preservePrevious = shouldPreservePreviousLocked(attempt),
-                        )
-                    }
-                    throw promoteFailure
+                val promotionFailure = promoteError
+                if (promotionFailure != null) {
+                    log("secret promotion failed (${promotionFailure::class.simpleName ?: "error"})")
+                    notifySecretStoreFailure("write", promotionFailure)
+                    throw promotionFailure
                 }
                 val failed = failure
                 val stopped = stoppedCancellation
                 if (failed != null || stopped != null) {
-                    if (markerClearFailed) {
-                        // Pending-clear marker still shadows the credential: invalidate the replacement fail-closed.
-                        val cleared = runCatching { secrets.clear() }.isSuccess
-                        if (!cleared) runCatching { secrets.writeTombstone() }
-                        persistSignOutPendingMarker()
-                        signOutPending = true
-                        clearCredentialFieldsLocked()
-                        _ui.value = snapshotUi()
-                    } else if (stagedWritten) {
-                        rollbackAuthenticationLocked(
-                            previousSecret,
-                            preservePrevious = shouldPreservePreviousLocked(attempt),
-                        )
+                    if (stagedWritten && !rollbackDone && !skipRollback) {
+                        platformLocked(credentialLock) {
+                            val owned = stagedTransactionOwnership(txId)
+                            if (owned == true) {
+                                rollbackAuthenticationLocked(
+                                    previousSecret,
+                                    preservePrevious = !hadPendingSignOutMarker && shouldPreservePreviousLocked(attempt),
+                                )
+                            } else if (owned == false) {
+                                log("secret rollback skipped: staged transaction was superseded")
+                            }
+                        }
                     }
                     if (stopped != null) throw stopped
                     throw failed!!
@@ -2230,8 +2458,15 @@ class ConnectClient(
         }
     }
 
+    private sealed interface StageResult {
+        data object Staged : StageResult
+        data class ReadFailed(val error: ConnectException) : StageResult
+        data class WriteFailed(val error: Throwable) : StageResult
+    }
+
     private fun shouldPreservePreviousLocked(attempt: AttemptSnapshot): Boolean =
-        attempt.auth?.signedOutCancellation != true && signOutEpoch == attempt.epoch
+        attempt.auth?.signedOutCancellation != true && signOutEpoch == attempt.epoch &&
+            !signOutPending && prefs.get(signOutPendingKey) != "1"
 
     private sealed interface StoredCredential {
         data class Active(val value: String?) : StoredCredential
@@ -2258,11 +2493,35 @@ class ConnectClient(
         is StoredCredential.Malformed -> SecretReadResult.Unreadable(parsed.error)
     }
 
-    private fun stagedCredentialEnvelope(active: String?, pending: String): String = buildJsonObject {
+    private fun stagedCredentialEnvelope(active: String?, pending: String, txId: String): String = buildJsonObject {
         put(KEY_CREDENTIAL_STAGE, 1)
         if (active != null) put(KEY_CREDENTIAL_ACTIVE, active) else put(KEY_CREDENTIAL_ACTIVE, JsonNull)
         put(KEY_CREDENTIAL_PENDING, pending)
+        put(KEY_CREDENTIAL_TX, txId)
     }.toString()
+
+    /**
+     * True/false when the stored value is readable and belongs/does not belong to [txId]; null when unreadable.
+     * A rollback/promotion may only mutate storage while this returns true for its own staged transaction.
+     */
+    private fun stagedTransactionOwnership(txId: String): Boolean? {
+        val current = runCatching { secrets.readStrict() }.getOrElse { SecretReadResult.Unreadable(it) }
+        return when (current) {
+            SecretReadResult.Missing -> false
+            is SecretReadResult.Unreadable -> {
+                val err = current.error ?: IllegalStateException("secret read failed")
+                log("secret ownership read failed (${err::class.simpleName ?: "error"})")
+                notifySecretStoreFailure("read", err)
+                null
+            }
+            is SecretReadResult.Present -> {
+                val obj = runCatching { json.parseToJsonElement(current.value) as? JsonObject }.getOrNull()
+                if (obj == null || !obj.containsKey(KEY_CREDENTIAL_STAGE)) return false
+                val storedTx = (obj[KEY_CREDENTIAL_TX] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
+                storedTx == txId
+            }
+        }
+    }
 
     /**
      * Rolls a cancelled/failed replacement back to the prior valid persisted credential when possible, else
@@ -2307,22 +2566,29 @@ class ConnectClient(
         _ui.value = snapshotUi()
     }
 
-    private fun clearCredentialFieldsLocked() {
-        accountId = null
-        deviceId = null
-        deviceToken = null
-        googleSub = null
+    /** Drops every account-scoped value derived from pushes/welcome so a replacement account starts clean. */
+    private fun clearAccountDependentStateLocked() {
         profileName = null
         profileEmail = null
         devices = emptyList()
         host = null
         pairCode = null
         pairExpiresTs = null
+        pendingPairConfirm = null
+        pendingPairConfirmSession = null
+        _state.value = RemoteState()
+        _queue.value = RemoteQueue()
+    }
+
+    private fun clearCredentialFieldsLocked() {
+        accountId = null
+        deviceId = null
+        deviceToken = null
+        googleSub = null
         connected = false
         ready = false
         error = null
-        _state.value = RemoteState()
-        _queue.value = RemoteQueue()
+        clearAccountDependentStateLocked()
     }
 
     private fun cancelPendingAuth(code: String, message: String) {
@@ -2394,28 +2660,30 @@ class ConnectClient(
         invalidateSyncSession()
         var closedSession: DefaultClientWebSocketSession? = null
         lock.withLock {
-            bumpSignOutEpochLocked()
-            val hadPendingSignOutMarker = signOutPending || prefs.get(signOutPendingKey) == "1"
-            // Durable sign-out: if the store cannot delete the persisted token, remember a pending sign-out and
-            // proactively tombstone the blob so a restart can never restore the old credential.
-            val cleared = clearSecretsWithTombstoneFallback()
-            val markerCleared = when {
-                !cleared -> {
-                    persistSignOutPendingMarker()
-                    false
+            platformLocked(credentialLock) {
+                bumpSignOutEpochLocked()
+                val hadPendingSignOutMarker = signOutPending || prefs.get(signOutPendingKey) == "1"
+                // Durable sign-out: if the store cannot delete the persisted token, remember a pending sign-out and
+                // proactively tombstone the blob so a restart can never restore the old credential.
+                val cleared = clearSecretsWithTombstoneFallback()
+                val markerCleared = when {
+                    !cleared -> {
+                        persistSignOutPendingMarker()
+                        false
+                    }
+                    hadPendingSignOutMarker -> clearSignOutPendingMarker()
+                    else -> true
                 }
-                hadPendingSignOutMarker -> clearSignOutPendingMarker()
-                else -> true
+                runCatching { prefs.put(KEY_PROFILE_NAME, null) }
+                runCatching { prefs.put(KEY_PROFILE_EMAIL, null) }
+                // Do not bump sessionGen mid-session: runSession/teardown own that generation for pending RPC cleanup.
+                signOutPending = !cleared || !markerCleared
+                clearCredentialFieldsLocked()
+                // Invalidate under the state lock so an in-flight welcome commit cannot publish a ticket after sign-out.
+                invalidateSyncSession()
+                _ui.value = snapshotUi()
+                closedSession = session.value
             }
-            runCatching { prefs.put(KEY_PROFILE_NAME, null) }
-            runCatching { prefs.put(KEY_PROFILE_EMAIL, null) }
-            // Do not bump sessionGen mid-session: runSession/teardown own that generation for pending RPC cleanup.
-            signOutPending = !cleared || !markerCleared
-            clearCredentialFieldsLocked()
-            // Invalidate under the state lock so an in-flight welcome commit cannot publish a ticket after sign-out.
-            invalidateSyncSession()
-            _ui.value = snapshotUi()
-            closedSession = session.value
         }
         takeoverPending.welcomeApplied()
         runCatching { closedSession?.close(CloseReason(CloseReason.Codes.NORMAL, "signed out")) }
@@ -2612,6 +2880,7 @@ class ConnectClient(
         const val KEY_CREDENTIAL_STAGE = "xmusic_connect_staged_v1"
         const val KEY_CREDENTIAL_ACTIVE = "active"
         const val KEY_CREDENTIAL_PENDING = "pending"
+        const val KEY_CREDENTIAL_TX = "tx"
         const val PROTO = 2
         const val AUTH_TIMEOUT_MS = 15_000L
         const val AUTH_WAIT_MS = 25_000L
