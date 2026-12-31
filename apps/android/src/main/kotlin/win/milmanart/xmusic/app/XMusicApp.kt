@@ -194,14 +194,28 @@ class SharedPrefs(c: Context) : Prefs {
 internal const val ANALYTICS_UPLOAD_CURSOR_KEY = "telemetry.upload.cursor"
 
 /**
+ * Stable broker ownership identity bound to durable analytics/preferences history. Includes the concrete binding
+ * identity plus both endpoint identifiers so equal account IDs on different brokers/bindings never share history.
+ */
+internal fun encodeBrokerOwnerId(endpointId: String?, endpointUrl: String?, bindingId: Long): String {
+    val enc = java.util.Base64.getUrlEncoder().withoutPadding()
+    fun part(value: String?): String = enc.encodeToString(value.orEmpty().toByteArray(Charsets.UTF_8))
+    return "v1.$bindingId.${part(endpointId)}.${part(endpointUrl)}"
+}
+
+/**
  * Exact authenticated session captured when a preference/analytics operation is accepted. Every RPC on this
  * channel targets that ticket's client/socket; [isCurrent] drives ownership checks before durable mutations.
  */
 internal interface PrefsSyncSession {
     val accountId: String
     val deviceId: String
+    /** Broker binding/endpoint owner identity paired with [accountId] for durable preference/analytics ownership. */
+    val brokerOwnerId: String get() = ""
     val isReady: Boolean
     fun isCurrent(): Boolean
+    /** Runs [block] while binding replacement and ticket/sign-out invalidation are excluded. */
+    fun <T> withOwnership(block: () -> T): T = block()
     suspend fun getPrefs(): JsonObject
     suspend fun putPrefs(bucket: JsonObject): JsonObject
     suspend fun clearPrefs(eraseEpoch: Long): JsonObject
@@ -216,20 +230,90 @@ interface PrefsSyncStore {
     fun eventsAfter(ts: Long, eventId: String, limit: Int): List<AnalyticsEvent>
     fun pendingClearEpoch(): Long
     fun prefsEraseEpoch(): Long
-    fun setAccountIdForSession(accountId: String, guard: () -> Boolean): Boolean
+
+    fun historyOwnerCurrentForSession(accountId: String, brokerOwnerId: String, guard: () -> Boolean): Boolean =
+        guard()
+
+    fun eventsAfterForSession(
+        accountId: String,
+        brokerOwnerId: String,
+        ts: Long,
+        eventId: String,
+        limit: Int,
+        guard: () -> Boolean,
+    ): List<AnalyticsEvent> =
+        if (historyOwnerCurrentForSession(accountId, brokerOwnerId, guard)) {
+            eventsAfter(ts, eventId, limit)
+        } else {
+            emptyList()
+        }
+
+    fun commitAnalyticsCursorForSession(
+        accountId: String,
+        brokerOwnerId: String,
+        cursor: String,
+        guard: () -> Boolean,
+        write: () -> Unit,
+    ): Boolean {
+        if (!historyOwnerCurrentForSession(accountId, brokerOwnerId, guard)) return false
+        write()
+        return true
+    }
+
+    fun setAccountIdForSession(accountId: String, guard: () -> Boolean): Boolean =
+        setAccountIdForSession(accountId, "", guard) { it() }
+
+    fun setAccountIdForSession(
+        accountId: String,
+        brokerOwnerId: String,
+        guard: () -> Boolean,
+        withOwnership: (() -> Boolean) -> Boolean = { it() },
+    ): Boolean = withOwnership { setAccountIdForSession(accountId, guard) }
+
     fun confirmPrefsClearForSession(
         accountId: String,
         serverEpoch: Long,
         serverRev: Long,
         guard: () -> Boolean,
-    ): Boolean
+    ): Boolean = confirmPrefsClearForSession(accountId, null, serverEpoch, serverRev, guard) { it() }
+
+    fun confirmPrefsClearForSession(
+        accountId: String,
+        brokerOwnerId: String?,
+        serverEpoch: Long,
+        serverRev: Long,
+        guard: () -> Boolean,
+        withOwnership: (() -> Boolean) -> Boolean = { it() },
+    ): Boolean = withOwnership { confirmPrefsClearForSession(accountId, serverEpoch, serverRev, guard) }
+
     fun buildLocalPreferenceBucketForSession(
         nowUtcMs: Long,
         deviceId: String,
         accountId: String,
         guard: () -> Boolean,
-    ): DevicePreferenceBucket?
-    fun applyRemotePreferenceStateForSession(state: AccountPreferenceState, accountId: String, guard: () -> Boolean): Boolean
+    ): DevicePreferenceBucket? = buildLocalPreferenceBucketForSession(nowUtcMs, deviceId, accountId, null, guard)
+
+    fun buildLocalPreferenceBucketForSession(
+        nowUtcMs: Long,
+        deviceId: String,
+        accountId: String,
+        brokerOwnerId: String?,
+        guard: () -> Boolean,
+    ): DevicePreferenceBucket? = buildLocalPreferenceBucketForSession(nowUtcMs, deviceId, accountId, guard)
+
+    fun applyRemotePreferenceStateForSession(
+        state: AccountPreferenceState,
+        accountId: String,
+        guard: () -> Boolean,
+    ): Boolean = applyRemotePreferenceStateForSession(state, accountId, null, guard) { it() }
+
+    fun applyRemotePreferenceStateForSession(
+        state: AccountPreferenceState,
+        accountId: String,
+        brokerOwnerId: String?,
+        guard: () -> Boolean,
+        withOwnership: (() -> Boolean) -> Boolean = { it() },
+    ): Boolean = withOwnership { applyRemotePreferenceStateForSession(state, accountId, guard) }
 }
 
 /**
@@ -263,9 +347,21 @@ internal class PrefsSyncCoordinator(
     ): Boolean {
         if (!guard()) return false
         val state = decodeRemotePrefs(msg) ?: return false
-        val wiped = store.applyRemotePreferenceStateForSession(state, session.accountId, guard)
+        val wiped = store.applyRemotePreferenceStateForSession(
+            state = state,
+            accountId = session.accountId,
+            brokerOwnerId = session.brokerOwnerId,
+            guard = guard,
+            withOwnership = { block -> session.withOwnership(block) },
+        )
         if (wiped) onMetricsChanged()
         return wiped
+    }
+
+    private fun resetAnalyticsCursorForSession(session: PrefsSyncSession, guard: () -> Boolean) {
+        session.withOwnership {
+            if (guard()) prefs.put(ANALYTICS_UPLOAD_CURSOR_KEY, null)
+        }
     }
 
     private suspend fun clearPendingIfNeeded(
@@ -284,7 +380,14 @@ internal class PrefsSyncCoordinator(
         }
         if (clr != null && guard()) {
             val (sEpoch, sRev) = parseClearReply(clr, pending)
-            store.confirmPrefsClearForSession(session.accountId, sEpoch, sRev, guard)
+            store.confirmPrefsClearForSession(
+                accountId = session.accountId,
+                brokerOwnerId = session.brokerOwnerId,
+                serverEpoch = sEpoch,
+                serverRev = sRev,
+                guard = guard,
+                withOwnership = { block -> session.withOwnership(block) },
+            )
         }
         return true
     }
@@ -293,7 +396,14 @@ internal class PrefsSyncCoordinator(
         if (!session.isCurrent() || !session.isReady || !store.historyEnabled()) return
         val guard = { session.isCurrent() && session.isReady }
         if (!guard()) return
-        if (store.setAccountIdForSession(session.accountId, guard)) {
+        if (store.setAccountIdForSession(
+                accountId = session.accountId,
+                brokerOwnerId = session.brokerOwnerId,
+                guard = guard,
+                withOwnership = { block -> session.withOwnership(block) },
+            )
+        ) {
+            resetAnalyticsCursorForSession(session, guard)
             onMetricsChanged()
         }
         if (!guard()) return
@@ -312,7 +422,15 @@ internal class PrefsSyncCoordinator(
         if (!guard()) return
         if (remote != null) applyRemoteForSession(session, remote, guard)
         if (!guard()) return
-        val bucket = store.buildLocalPreferenceBucketForSession(nowMs(), did, session.accountId, guard) ?: return
+        val bucket = session.withOwnership {
+            store.buildLocalPreferenceBucketForSession(
+                nowMs(),
+                did,
+                session.accountId,
+                session.brokerOwnerId,
+                guard,
+            )
+        } ?: return
         if (bucket.global.isNotEmpty() || bucket.impressions.isNotEmpty()) {
             val remoteDevices = remote?.get("devices") as? JsonObject
             val remoteSeq = (remoteDevices?.get(did) as? JsonObject)
@@ -338,7 +456,14 @@ internal class PrefsSyncCoordinator(
         if (!session.isCurrent() || !session.isReady || !store.historyEnabled()) return
         val guard = { session.isCurrent() && session.isReady }
         if (!guard()) return
-        if (store.setAccountIdForSession(session.accountId, guard)) {
+        if (store.setAccountIdForSession(
+                accountId = session.accountId,
+                brokerOwnerId = session.brokerOwnerId,
+                guard = guard,
+                withOwnership = { block -> session.withOwnership(block) },
+            )
+        ) {
+            resetAnalyticsCursorForSession(session, guard)
             onMetricsChanged()
         }
         if (!guard()) return
@@ -347,7 +472,15 @@ internal class PrefsSyncCoordinator(
         val did = session.deviceId
         if (did.isBlank()) return
         if (!guard()) return
-        val bucket = store.buildLocalPreferenceBucketForSession(nowMs(), did, session.accountId, guard) ?: return
+        val bucket = session.withOwnership {
+            store.buildLocalPreferenceBucketForSession(
+                nowMs(),
+                did,
+                session.accountId,
+                session.brokerOwnerId,
+                guard,
+            )
+        } ?: return
         if (bucket.global.isNotEmpty() || bucket.impressions.isNotEmpty()) {
             if (!guard()) return
             val obj = json.encodeToJsonElement(DevicePreferenceBucket.serializer(), bucket).jsonObject
@@ -386,29 +519,54 @@ internal class PrefsSyncCoordinator(
         }
         if (res != null && guard()) {
             val (sEpoch, sRev) = parseClearReply(res, epoch)
-            store.confirmPrefsClearForSession(session.accountId, sEpoch, sRev, guard)
+            store.confirmPrefsClearForSession(
+                accountId = session.accountId,
+                brokerOwnerId = session.brokerOwnerId,
+                serverEpoch = sEpoch,
+                serverRev = sRev,
+                guard = guard,
+                withOwnership = { block -> session.withOwnership(block) },
+            )
         }
     }
 
     suspend fun uploadAnalyticsOnce(session: PrefsSyncSession, flushTelemetry: (Long) -> Unit) {
         if (!session.isCurrent() || !session.isReady) return
         if (!store.historyEnabled()) return
-        flushTelemetry(2_000L)
         val guard = { session.isCurrent() && session.isReady }
-        if (!guard() || !store.historyEnabled()) return
-        val generation = store.dataGeneration()
         val accountId = session.accountId
+        val brokerOwnerId = session.brokerOwnerId
+        if (!session.withOwnership {
+                store.historyOwnerCurrentForSession(accountId, brokerOwnerId, guard)
+            }
+        ) {
+            return
+        }
+        flushTelemetry(2_000L)
+        if (!guard() || !store.historyEnabled()) return
+        if (!session.withOwnership {
+                store.historyOwnerCurrentForSession(accountId, brokerOwnerId, guard)
+            }
+        ) {
+            return
+        }
+        val generation = store.dataGeneration()
         val cursor = prefs.get(ANALYTICS_UPLOAD_CURSOR_KEY)
         val sep = cursor?.indexOf('|') ?: -1
         val cursorTs = if (sep > 0) cursor!!.substring(0, sep).toLongOrNull() ?: Long.MIN_VALUE else Long.MIN_VALUE
         val cursorId = if (sep > 0) cursor!!.substring(sep + 1) else ""
-        val pending = store.eventsAfter(cursorTs, cursorId, limit = 960)
+        val pending = session.withOwnership {
+            store.eventsAfterForSession(accountId, brokerOwnerId, cursorTs, cursorId, limit = 960, guard = guard)
+        }
         if (pending.isEmpty()) return
         var index = 0
         var batches = 0
         var lastUploaded = 0
-        fun sameHistory(): Boolean = guard() && session.accountId == accountId &&
-            store.historyEnabled() && store.dataGeneration() == generation
+        fun sameHistory(): Boolean = session.withOwnership {
+            guard() &&
+                store.historyEnabled() && store.dataGeneration() == generation &&
+                store.historyOwnerCurrentForSession(accountId, brokerOwnerId, guard)
+        }
 
         while (index < pending.size && batches < 16 && sameHistory()) {
             val batch = ArrayList<AnalyticsEvent>(60)
@@ -441,12 +599,67 @@ internal class PrefsSyncCoordinator(
             if (!sameHistory() || accepted !in 1..batch.size) break
             val last = batch[accepted - 1]
             if (!sameHistory()) break
-            prefs.put(ANALYTICS_UPLOAD_CURSOR_KEY, "${last.createdUtcMs}|${last.eventId}")
+            val cursorValue = "${last.createdUtcMs}|${last.eventId}"
+            val advanced = session.withOwnership {
+                store.commitAnalyticsCursorForSession(accountId, brokerOwnerId, cursorValue, guard) {
+                    prefs.put(ANALYTICS_UPLOAD_CURSOR_KEY, cursorValue)
+                }
+            }
+            if (!advanced) break
             lastUploaded = accepted
             batches++
             if (accepted < batch.size) break
         }
         if (batches > 0) log("analytics: uploaded $batches batch(es), last=$lastUploaded events")
+    }
+}
+
+/** Owner/session snapshot captured when the UI accepts an erase, before any dispatcher queueing. */
+internal interface HistoryEraseOwner {
+    val session: PrefsSyncSession?
+    fun isCurrent(): Boolean
+    fun <T> withOwnership(block: () -> T): T
+}
+
+internal class HistoryEraseRequest internal constructor(internal val owner: HistoryEraseOwner)
+
+/**
+ * Carries one owner erase from UI acceptance through local deletion, pending-epoch creation, cursor removal and the
+ * server clear using only the captured owner/session. Any ownership change rejects the queued work before it touches
+ * the replacement owner's local history, cursor or broker data.
+ */
+internal class HistoryEraseCoordinator(
+    private val flushTelemetry: (Long) -> Unit,
+    private val eraseLocal: (guard: () -> Boolean) -> Boolean,
+    private val clearAnalyticsCursor: () -> Unit,
+    private val readClearEpoch: () -> Long,
+    private val clearServerAnalytics: (PrefsSyncSession, Long) -> Unit,
+) {
+    fun execute(request: HistoryEraseRequest): Boolean {
+        val owner = request.owner
+        if (!owner.isCurrent()) return false
+        flushTelemetry(1_500L)
+        if (!owner.isCurrent()) return false
+        var serverPlan: Pair<PrefsSyncSession, Long>? = null
+        val erased = owner.withOwnership {
+            if (!owner.isCurrent()) return@withOwnership false
+            val guard = { owner.isCurrent() }
+            if (!eraseLocal(guard)) return@withOwnership false
+            if (!owner.isCurrent()) return@withOwnership false
+            clearAnalyticsCursor()
+            val epoch = readClearEpoch()
+            val session = owner.session
+            if (session != null && session.isCurrent()) {
+                serverPlan = session to epoch
+            }
+            true
+        }
+        if (!erased) return false
+        val plan = serverPlan
+        if (plan != null && owner.isCurrent() && plan.first.isCurrent()) {
+            clearServerAnalytics(plan.first, plan.second)
+        }
+        return true
     }
 }
 
@@ -992,15 +1205,86 @@ class XMusicApp : Application() {
         prefsSync.uploadAnalyticsOnce(session) { timeoutMs -> flushTelemetry(timeoutMs) }
     }
 
-    /** Owner erase: forget the upload cursor and delete this device's uploaded analytics on the broker. */
-    fun clearServerAnalytics() {
-        val session = currentPrefsSession()
-        val epoch = personalizationStore.pendingClearEpoch().takeIf { it > 0L } ?: personalizationStore.prefsEraseEpoch()
-        prefs.put(PREF_ANALYTICS_CURSOR, null)
-        if (session == null) return
-        analyticsUploadScope.launch {
-            runCatching { prefsSync.clearServerAnalytics(session, epoch) }
-                .onFailure { xlog("analytics clear failed (${it::class.simpleName})") }
+    private val historyEraseCoordinator by lazy {
+        HistoryEraseCoordinator(
+            flushTelemetry = { timeoutMs -> flushTelemetry(timeoutMs) },
+            eraseLocal = { guard -> homeSession.eraseHistoryAndModels(guard) },
+            clearAnalyticsCursor = { prefs.put(PREF_ANALYTICS_CURSOR, null) },
+            readClearEpoch = {
+                personalizationStore.pendingClearEpoch().takeIf { it > 0L } ?: personalizationStore.prefsEraseEpoch()
+            },
+            clearServerAnalytics = { session, epoch ->
+                analyticsUploadScope.launch {
+                    runCatching { prefsSync.clearServerAnalytics(session, epoch) }
+                        .onFailure { xlog("analytics clear failed (${it::class.simpleName})") }
+                }
+            },
+        )
+    }
+
+    /**
+     * Captures the authenticated owner/session synchronously at UI acceptance. The returned request can be queued on
+     * the serialized personalization dispatcher and is rejected if ownership changes before it executes.
+     */
+    internal fun acceptHistoryErase(): HistoryEraseRequest {
+        connect // idempotent: ensure the current binding/client exists before snapshotting
+        return synchronized(connectBindingLock) {
+            val binding = connectBinding
+            val client = binding?.client
+            val session = if (binding != null) {
+                currentPrefsSessionForBinding(binding) as? ConnectPrefsSession
+            } else {
+                null
+            }
+            val ui = client?.ui?.value
+            HistoryEraseRequest(
+                AppHistoryEraseOwner(
+                    binding = binding,
+                    client = client,
+                    prefsSession = session,
+                    observedAccountId = ui?.accountId,
+                    observedDeviceId = ui?.deviceId,
+                ),
+            )
+        }
+    }
+
+    internal fun runHistoryErase(request: HistoryEraseRequest): Boolean =
+        historyEraseCoordinator.execute(request)
+
+    private inner class AppHistoryEraseOwner(
+        private val binding: ConnectBinding?,
+        private val client: ConnectClient?,
+        private val prefsSession: ConnectPrefsSession?,
+        private val observedAccountId: String?,
+        private val observedDeviceId: String?,
+    ) : HistoryEraseOwner {
+        override val session: PrefsSyncSession? get() = prefsSession
+
+        override fun isCurrent(): Boolean {
+            val currentBinding = connectBinding
+            if (binding != null) {
+                if (currentBinding !== binding || client == null || binding.client !== client) return false
+            } else if (currentBinding != null) {
+                return false
+            }
+            if (prefsSession != null) return prefsSession.isCurrent()
+            val c = client ?: binding?.client
+            if (c != null) {
+                val ui = c.ui.value
+                if (ui.accountId != observedAccountId || ui.deviceId != observedDeviceId) return false
+            }
+            val current = currentBinding?.let { currentPrefsSessionForBinding(it) }
+            return current == null
+        }
+
+        override fun <T> withOwnership(block: () -> T): T {
+            val s = prefsSession
+            return if (s != null) {
+                s.withOwnership(block)
+            } else {
+                synchronized(connectBindingLock) { block() }
+            }
         }
     }
 
@@ -1028,13 +1312,22 @@ class XMusicApp : Application() {
         ticket: ConnectClient.SyncSession,
         msg: JsonObject,
     ) {
-        if (connectBinding?.client !== client) return
+        val binding = connectBinding ?: return
+        if (binding.client !== client) return
         if (client.syncSession.value !== ticket || !client.isCurrent(ticket)) return
+        val session = ConnectPrefsSession(binding, client, ticket)
+        if (!session.isCurrent()) return
         val state = decodeRemotePrefs(msg) ?: return
-        val wiped = personalizationStore.applyRemotePreferenceStateForSession(state, ticket.accountId) {
-            connectBinding?.client === client &&
-                client.syncSession.value === ticket && client.isCurrent(ticket)
-        }
+        val wiped = personalizationStore.applyRemotePreferenceStateForSession(
+            state = state,
+            accountId = ticket.accountId,
+            brokerOwnerId = session.brokerOwnerId,
+            guard = {
+                connectBinding === binding && binding.client === client &&
+                    client.syncSession.value === ticket && client.isCurrent(ticket)
+            },
+            withOwnership = { block -> session.withOwnership(block) },
+        )
         if (wiped) {
             homeSession.refreshMetrics()
         }
@@ -1150,6 +1443,7 @@ class XMusicApp : Application() {
         }
 
     private data class ConnectBinding(
+        val id: Long,
         val endpointUrl: String?,
         val endpointId: String?,
         val client: ConnectClient,
@@ -1157,6 +1451,7 @@ class XMusicApp : Application() {
     )
 
     private val connectBindingLock = Any()
+    private val connectBindingSequence = java.util.concurrent.atomic.AtomicLong(0L)
     @Volatile private var connectBinding: ConnectBinding? = null
     private val connectClientsFlow = MutableStateFlow<ConnectClient?>(null)
 
@@ -1167,11 +1462,18 @@ class XMusicApp : Application() {
     ) : PrefsSyncSession {
         override val accountId: String = ticket.accountId
         override val deviceId: String = ticket.deviceId
+        override val brokerOwnerId: String =
+            encodeBrokerOwnerId(binding.endpointId, binding.endpointUrl, binding.id)
         override val isReady: Boolean get() = client.ui.value.ready
         override fun isCurrent(): Boolean =
             connectBinding === binding &&
                 client.syncSession.value === ticket &&
                 client.isCurrent(ticket)
+
+        override fun <T> withOwnership(block: () -> T): T =
+            synchronized(connectBindingLock) {
+                client.withSessionOwnership(ticket) { block() }
+            }
 
         override suspend fun getPrefs(): JsonObject = client.getPrefs(ticket)
         override suspend fun putPrefs(bucket: JsonObject): JsonObject = client.putPrefs(ticket, bucket)
@@ -1180,16 +1482,21 @@ class XMusicApp : Application() {
         override suspend fun clearAnalytics() = client.clearAnalytics(ticket)
     }
 
-    /** Captures the exact live client/ticket at operation acceptance; null when unlinked, unready or stale. */
-    private fun currentPrefsSession(): PrefsSyncSession? {
-        val c = connect
-        val binding = connectBinding ?: return null
-        if (binding.client !== c) return null
+    private fun currentPrefsSessionForBinding(binding: ConnectBinding): PrefsSyncSession? {
+        val c = binding.client
         if (!c.ui.value.ready) return null
         val ticket = c.syncSession.value ?: return null
         if (ticket.accountId.isBlank() || ticket.deviceId.isBlank()) return null
         if (!c.isCurrent(ticket)) return null
         return ConnectPrefsSession(binding, c, ticket)
+    }
+
+    /** Captures the exact live client/ticket at operation acceptance; null when unlinked, unready or stale. */
+    private fun currentPrefsSession(): PrefsSyncSession? {
+        val c = connect
+        val binding = connectBinding ?: return null
+        if (binding.client !== c) return null
+        return currentPrefsSessionForBinding(binding)
     }
 
     /**
@@ -1213,6 +1520,7 @@ class XMusicApp : Application() {
                 val http = connectHttpClient()
                 val client = buildConnectClient(endpointUrl, endpointId, http)
                 val binding = ConnectBinding(
+                    id = connectBindingSequence.incrementAndGet(),
                     endpointUrl = endpointUrl,
                     endpointId = endpointId,
                     client = client,

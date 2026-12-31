@@ -20,6 +20,7 @@ import win.milmanart.xmusic.personalization.ChoiceRecord
 import win.milmanart.xmusic.personalization.ChoiceSource
 import win.milmanart.xmusic.personalization.ContextSnapshot
 import win.milmanart.xmusic.personalization.DevicePreferenceBucket
+import win.milmanart.xmusic.personalization.EraseGuardedPersonalizationStore
 import win.milmanart.xmusic.personalization.FeatureSchemaV2
 import win.milmanart.xmusic.personalization.HabitSnapshot
 import win.milmanart.xmusic.personalization.HomeFilterRanker
@@ -40,6 +41,8 @@ import win.milmanart.xmusic.personalization.candidateHistoryKey
 import win.milmanart.xmusic.personalization.cellBucketOf
 import win.milmanart.xmusic.personalization.localCalendarOf
 
+internal const val PREFS_BROKER_OWNER_ID_KEY = "prefs_broker_owner_id"
+
 /** Minimal transactional metadata view used by session-owned preference/account transitions. */
 internal interface PrefsMetadataTx {
     fun get(key: String): String?
@@ -49,44 +52,94 @@ internal interface PrefsMetadataTx {
 
 internal interface PrefsMetadataBackend {
     fun read(key: String): String?
-    /** Runs [block] atomically; commits only when [block] returns true, otherwise rolls back. */
-    fun transaction(block: (PrefsMetadataTx) -> Boolean): Boolean
+    /**
+     * Runs [block] atomically; commits only when [block] and [commitGuard] both return true, otherwise rolls back.
+     * [commitGuard] is evaluated after all mutations while the transaction is still open, immediately before
+     * setTransactionSuccessful/endTransaction. Callers serialize the whole call with ownership invalidation.
+     */
+    fun transaction(block: (PrefsMetadataTx) -> Boolean, commitGuard: () -> Boolean = { true }): Boolean
 }
 
 /**
  * Pure session-owned preference metadata transitions shared by [SqlitePersonalizationStore] and unit tests.
- * Every transition revalidates the live session ownership guard inside the transaction immediately before commit so
- * an account replacement or sign-out resuming mid-transaction rolls back instead of mutating durable metadata/history.
+ * Every transition wraps the transaction in [withOwnership] and revalidates the live session ownership guard and
+ * durable owner inside that wrapper immediately before commit, so binding replacement, ticket invalidation or a
+ * sign-out resuming mid-transaction rolls back instead of mutating durable metadata/history.
  */
 internal class SessionPrefsTransactions(
     private val backend: PrefsMetadataBackend,
+    /** Test-only gate invoked after a successful final guard and before the commit decision is finalized. */
+    private val afterFinalGuardBeforeCommit: (() -> Unit)? = null,
 ) {
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true; explicitNulls = false }
 
-    fun setAccountId(accountId: String?, guard: (() -> Boolean)? = null): Boolean {
+    private fun guardedCommit(
+        guard: (() -> Boolean)?,
+        ownerMatches: () -> Boolean,
+    ): () -> Boolean = {
+        fun valid(): Boolean = (guard == null || guard()) && ownerMatches()
+        val ok = valid()
+        if (ok && afterFinalGuardBeforeCommit != null) {
+            afterFinalGuardBeforeCommit.invoke()
+            valid()
+        } else {
+            ok
+        }
+    }
+
+    fun setAccountId(
+        accountId: String?,
+        guard: (() -> Boolean)? = null,
+        brokerOwnerId: String? = null,
+        withOwnership: (() -> Boolean) -> Boolean = { it() },
+    ): Boolean {
         val aid = accountId?.trim().orEmpty()
+        val expectedBroker = brokerOwnerId?.trim()
         var switched = false
-        val committed = backend.transaction { tx ->
-            if (guard != null && !guard()) return@transaction false
-            val prev = tx.get("prefs_account_id") ?: ""
-            if (prev == aid) return@transaction false
-            val curSwitched = prev.isNotEmpty() && aid.isNotEmpty() && prev != aid
-            if (prev.isNotEmpty() && aid != prev) {
-                tx.set("prefs_remote_state", "{}")
-                tx.set("prefs_state_rev", "0")
-                tx.set("prefs_erase_epoch", "0")
-                tx.set("prefs_pending_clear_epoch", "0")
-            }
-            if (curSwitched) {
-                val nextGen = (tx.get("data_generation")?.toLongOrNull() ?: 1L) + 1L
-                tx.clearHistoryTables()
-                tx.set("data_generation", nextGen.toString())
-                tx.set("prefs_seq", "0")
-            }
-            tx.set("prefs_account_id", aid)
-            if (guard != null && !guard()) return@transaction false
-            switched = curSwitched
-            true
+        var txRef: PrefsMetadataTx? = null
+        val committed = withOwnership {
+            backend.transaction(
+                block = { tx ->
+                    txRef = tx
+                    if (guard != null && !guard()) return@transaction false
+                    val prev = tx.get("prefs_account_id") ?: ""
+                    val prevBroker = tx.get(PREFS_BROKER_OWNER_ID_KEY) ?: ""
+                    val accountChanged = prev != aid
+                    val brokerChanged = expectedBroker != null && prevBroker != expectedBroker
+                    if (!accountChanged && !brokerChanged) return@transaction false
+                    val accountSwitched = prev.isNotEmpty() && aid.isNotEmpty() && prev != aid
+                    val brokerSwitched =
+                        expectedBroker != null && prevBroker.isNotEmpty() && prevBroker != expectedBroker
+                    if ((prev.isNotEmpty() && aid != prev) || brokerSwitched) {
+                        tx.set("prefs_remote_state", "{}")
+                        tx.set("prefs_state_rev", "0")
+                        tx.set("prefs_erase_epoch", "0")
+                        tx.set("prefs_pending_clear_epoch", "0")
+                    }
+                    val curSwitched = accountSwitched || brokerSwitched
+                    if (curSwitched) {
+                        val nextGen = (tx.get("data_generation")?.toLongOrNull() ?: 1L) + 1L
+                        tx.clearHistoryTables()
+                        tx.set("data_generation", nextGen.toString())
+                        tx.set("prefs_seq", "0")
+                    }
+                    tx.set("prefs_account_id", aid)
+                    if (expectedBroker != null) tx.set(PREFS_BROKER_OWNER_ID_KEY, expectedBroker)
+                    switched = curSwitched
+                    true
+                },
+                commitGuard = guardedCommit(guard) {
+                    val tx = txRef
+                    if (tx == null) {
+                        false
+                    } else {
+                        val storedAccount = tx.get("prefs_account_id") ?: ""
+                        storedAccount == aid &&
+                            (expectedBroker == null ||
+                                (tx.get(PREFS_BROKER_OWNER_ID_KEY) ?: "") == expectedBroker)
+                    }
+                },
+            )
         }
         return committed && switched
     }
@@ -96,39 +149,55 @@ internal class SessionPrefsTransactions(
         serverEpoch: Long,
         serverRev: Long,
         guard: (() -> Boolean)? = null,
+        brokerOwnerId: String? = null,
+        withOwnership: (() -> Boolean) -> Boolean = { it() },
     ): Boolean {
         val expected = accountId?.trim()
         if (accountId != null && expected.isNullOrEmpty()) return false
-        var applied = false
-        val committed = backend.transaction { tx ->
-            if (guard != null && !guard()) return@transaction false
+        val expectedBroker = brokerOwnerId?.trim()
+        fun ownerMatches(tx: PrefsMetadataTx): Boolean {
             if (expected != null) {
                 val stored = tx.get("prefs_account_id") ?: ""
-                if (stored.isNotEmpty() && stored != expected) return@transaction false
+                if (stored.isNotEmpty() && stored != expected) return false
             }
-            val pending = tx.get("prefs_pending_clear_epoch")?.toLongOrNull() ?: 0L
-            val localEpoch = tx.get("prefs_erase_epoch")?.toLongOrNull() ?: 0L
-            var changed = false
-            if (serverEpoch >= pending && pending > 0L) {
-                tx.set("prefs_pending_clear_epoch", "0")
-                changed = true
+            if (expectedBroker != null) {
+                val storedBroker = tx.get(PREFS_BROKER_OWNER_ID_KEY) ?: ""
+                if (storedBroker.isNotEmpty() && storedBroker != expectedBroker) return false
             }
-            if (serverEpoch > localEpoch) {
-                tx.set("prefs_erase_epoch", serverEpoch.toString())
-                changed = true
-            }
-            if (serverRev > 0L && serverEpoch >= localEpoch) {
-                tx.set("prefs_state_rev", serverRev.toString())
-                changed = true
-            }
-            if (!changed) return@transaction false
-            if (guard != null && !guard()) return@transaction false
-            if (expected != null) {
-                val storedNow = tx.get("prefs_account_id") ?: ""
-                if (storedNow.isNotEmpty() && storedNow != expected) return@transaction false
-            }
-            applied = true
-            true
+            return true
+        }
+        var applied = false
+        var txRef: PrefsMetadataTx? = null
+        val committed = withOwnership {
+            backend.transaction(
+                block = { tx ->
+                    txRef = tx
+                    if (guard != null && !guard()) return@transaction false
+                    if (!ownerMatches(tx)) return@transaction false
+                    val pending = tx.get("prefs_pending_clear_epoch")?.toLongOrNull() ?: 0L
+                    val localEpoch = tx.get("prefs_erase_epoch")?.toLongOrNull() ?: 0L
+                    var changed = false
+                    if (serverEpoch >= pending && pending > 0L) {
+                        tx.set("prefs_pending_clear_epoch", "0")
+                        changed = true
+                    }
+                    if (serverEpoch > localEpoch) {
+                        tx.set("prefs_erase_epoch", serverEpoch.toString())
+                        changed = true
+                    }
+                    if (serverRev > 0L && serverEpoch >= localEpoch) {
+                        tx.set("prefs_state_rev", serverRev.toString())
+                        changed = true
+                    }
+                    if (!changed) return@transaction false
+                    applied = true
+                    true
+                },
+                commitGuard = guardedCommit(guard) {
+                    val tx = txRef
+                    tx != null && ownerMatches(tx)
+                },
+            )
         }
         return committed && applied
     }
@@ -137,43 +206,61 @@ internal class SessionPrefsTransactions(
         state: AccountPreferenceState,
         accountId: String?,
         guard: (() -> Boolean)? = null,
+        brokerOwnerId: String? = null,
+        withOwnership: (() -> Boolean) -> Boolean = { it() },
     ): Boolean {
         val expected = accountId?.trim()
         if (accountId != null && expected.isNullOrEmpty()) return false
-        var wiped = false
-        val committed = backend.transaction { tx ->
-            if (guard != null && !guard()) return@transaction false
+        val expectedBroker = brokerOwnerId?.trim()
+        fun ownerMatches(tx: PrefsMetadataTx): Boolean {
             if (expected != null) {
                 val stored = tx.get("prefs_account_id") ?: ""
-                if (stored.isNotEmpty() && stored != expected) return@transaction false
+                if (stored.isNotEmpty() && stored != expected) return false
             }
-            val pendingClear = tx.get("prefs_pending_clear_epoch")?.toLongOrNull() ?: 0L
-            if (pendingClear > 0L && state.eraseEpoch < pendingClear) return@transaction false
-            val localEpoch = tx.get("prefs_erase_epoch")?.toLongOrNull() ?: 0L
-            val localRev = tx.get("prefs_state_rev")?.toLongOrNull() ?: 0L
-            if (state.eraseEpoch < localEpoch) return@transaction false
-            if (state.eraseEpoch == localEpoch && state.stateRev > 0L && state.stateRev < localRev) return@transaction false
-            var curWiped = false
-            if (state.eraseEpoch > localEpoch) {
-                val nextGen = (tx.get("data_generation")?.toLongOrNull() ?: 1L) + 1L
-                tx.clearHistoryTables()
-                tx.set("data_generation", nextGen.toString())
-                tx.set("prefs_seq", "0")
-                tx.set("prefs_erase_epoch", state.eraseEpoch.toString())
-                if (state.eraseEpoch >= pendingClear) tx.set("prefs_pending_clear_epoch", "0")
-                curWiped = true
+            if (expectedBroker != null) {
+                val storedBroker = tx.get(PREFS_BROKER_OWNER_ID_KEY) ?: ""
+                if (storedBroker.isNotEmpty() && storedBroker != expectedBroker) return false
             }
-            val ser = MapSerializer(String.serializer(), DevicePreferenceBucket.serializer())
-            tx.set("prefs_remote_state", json.encodeToString(ser, state.devices))
-            if (state.stateRev > 0L) tx.set("prefs_state_rev", state.stateRev.toString())
-            else if (curWiped) tx.set("prefs_state_rev", "0")
-            if (guard != null && !guard()) return@transaction false
-            if (expected != null) {
-                val storedNow = tx.get("prefs_account_id") ?: ""
-                if (storedNow.isNotEmpty() && storedNow != expected) return@transaction false
-            }
-            wiped = curWiped
-            true
+            return true
+        }
+        var wiped = false
+        var txRef: PrefsMetadataTx? = null
+        val committed = withOwnership {
+            backend.transaction(
+                block = { tx ->
+                    txRef = tx
+                    if (guard != null && !guard()) return@transaction false
+                    if (!ownerMatches(tx)) return@transaction false
+                    val pendingClear = tx.get("prefs_pending_clear_epoch")?.toLongOrNull() ?: 0L
+                    if (pendingClear > 0L && state.eraseEpoch < pendingClear) return@transaction false
+                    val localEpoch = tx.get("prefs_erase_epoch")?.toLongOrNull() ?: 0L
+                    val localRev = tx.get("prefs_state_rev")?.toLongOrNull() ?: 0L
+                    if (state.eraseEpoch < localEpoch) return@transaction false
+                    if (state.eraseEpoch == localEpoch && state.stateRev > 0L && state.stateRev < localRev) {
+                        return@transaction false
+                    }
+                    var curWiped = false
+                    if (state.eraseEpoch > localEpoch) {
+                        val nextGen = (tx.get("data_generation")?.toLongOrNull() ?: 1L) + 1L
+                        tx.clearHistoryTables()
+                        tx.set("data_generation", nextGen.toString())
+                        tx.set("prefs_seq", "0")
+                        tx.set("prefs_erase_epoch", state.eraseEpoch.toString())
+                        if (state.eraseEpoch >= pendingClear) tx.set("prefs_pending_clear_epoch", "0")
+                        curWiped = true
+                    }
+                    val ser = MapSerializer(String.serializer(), DevicePreferenceBucket.serializer())
+                    tx.set("prefs_remote_state", json.encodeToString(ser, state.devices))
+                    if (state.stateRev > 0L) tx.set("prefs_state_rev", state.stateRev.toString())
+                    else if (curWiped) tx.set("prefs_state_rev", "0")
+                    wiped = curWiped
+                    true
+                },
+                commitGuard = guardedCommit(guard) {
+                    val tx = txRef
+                    tx != null && ownerMatches(tx)
+                },
+            )
         }
         return committed && wiped
     }
@@ -187,7 +274,8 @@ internal class SessionPrefsTransactions(
 class SqlitePersonalizationStore(context: Context) :
     SQLiteOpenHelper(context, DB_NAME, null, DB_VERSION),
     PersonalizationStore,
-    PrefsSyncStore {
+    PrefsSyncStore,
+    EraseGuardedPersonalizationStore {
 
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true; explicitNulls = false }
     private val floatListSer = ListSerializer(Float.serializer())
@@ -199,9 +287,10 @@ class SqlitePersonalizationStore(context: Context) :
                 if (c.moveToFirst()) c.getString(0) else null
             }
 
-        override fun transaction(block: (PrefsMetadataTx) -> Boolean): Boolean {
+        override fun transaction(block: (PrefsMetadataTx) -> Boolean, commitGuard: () -> Boolean): Boolean {
             val db = writableDatabase
             db.beginTransaction()
+            var ended = false
             try {
                 val tx = object : PrefsMetadataTx {
                     override fun get(key: String): String? =
@@ -215,11 +304,17 @@ class SqlitePersonalizationStore(context: Context) :
                         HISTORY_TABLES.forEach { db.delete(it, null, null) }
                     }
                 }
-                val ok = block(tx)
+                if (!block(tx)) return false
+                val ok = commitGuard()
                 if (ok) db.setTransactionSuccessful()
+                try {
+                    db.endTransaction()
+                } finally {
+                    ended = true
+                }
                 return ok
             } finally {
-                db.endTransaction()
+                if (!ended) runCatching { db.endTransaction() }
             }
         }
     })
@@ -294,10 +389,12 @@ class SqlitePersonalizationStore(context: Context) :
 
     override fun dataGeneration(): Long = synchronized(lock) { dataGenerationLocked() }
 
-    override fun eraseAll(): Long = synchronized(lock) {
+    private fun eraseAllLocked(guard: () -> Boolean): Long? {
+        if (!guard()) return null
         val db = writableDatabase
         val next = dataGenerationLocked() + 1L
         val nextEpoch = (getMeta("prefs_erase_epoch", "0").toLongOrNull() ?: 0L) + 1L
+        var committed: Long? = null
         db.beginTransaction()
         try {
             listOf(
@@ -311,11 +408,22 @@ class SqlitePersonalizationStore(context: Context) :
             setMeta(db, "prefs_pending_clear_epoch", nextEpoch.toString())
             setMeta(db, "prefs_state_rev", "0")
             setMeta(db, "prefs_remote_state", "{}")
-            db.setTransactionSuccessful()
+            if (guard()) {
+                db.setTransactionSuccessful()
+                committed = next
+            }
         } finally {
             db.endTransaction()
         }
-        next
+        return committed
+    }
+
+    override fun eraseAll(): Long = synchronized(lock) {
+        eraseAllLocked { true } ?: dataGenerationLocked()
+    }
+
+    override fun eraseAllIfOwned(guard: () -> Boolean): Long? = synchronized(lock) {
+        eraseAllLocked(guard)
     }
 
     override fun saveSession(sessionId: String, startedUtcMs: Long, entrySource: String, expectedGeneration: Long?) {
@@ -500,8 +608,7 @@ class SqlitePersonalizationStore(context: Context) :
         rows
     }
 
-    /** Uses the same order as the upload cursor so a backlog or tied timestamps cannot skip rows. */
-    override fun eventsAfter(ts: Long, eventId: String, limit: Int): List<AnalyticsEvent> = synchronized(lock) {
+    private fun eventsAfterLocked(ts: Long, eventId: String, limit: Int): List<AnalyticsEvent> {
         val rows = ArrayList<AnalyticsEvent>()
         readableDatabase.rawQuery(
             "SELECT json FROM events WHERE created_utc_ms >= ? AND " +
@@ -513,7 +620,53 @@ class SqlitePersonalizationStore(context: Context) :
                     .getOrNull()?.let(rows::add)
             }
         }
-        rows
+        return rows
+    }
+
+    /** Uses the same order as the upload cursor so a backlog or tied timestamps cannot skip rows. */
+    override fun eventsAfter(ts: Long, eventId: String, limit: Int): List<AnalyticsEvent> = synchronized(lock) {
+        eventsAfterLocked(ts, eventId, limit)
+    }
+
+    private fun historyOwnerMatchesLocked(accountId: String, brokerOwnerId: String): Boolean {
+        val expectedAccount = accountId.trim()
+        if (expectedAccount.isEmpty()) return false
+        if (getMeta("prefs_account_id", "") != expectedAccount) return false
+        return getMeta(PREFS_BROKER_OWNER_ID_KEY, "") == brokerOwnerId.trim()
+    }
+
+    override fun historyOwnerCurrentForSession(
+        accountId: String,
+        brokerOwnerId: String,
+        guard: () -> Boolean,
+    ): Boolean = synchronized(lock) {
+        guard() && historyOwnerMatchesLocked(accountId, brokerOwnerId)
+    }
+
+    override fun eventsAfterForSession(
+        accountId: String,
+        brokerOwnerId: String,
+        ts: Long,
+        eventId: String,
+        limit: Int,
+        guard: () -> Boolean,
+    ): List<AnalyticsEvent> = synchronized(lock) {
+        if (!guard()) return@synchronized emptyList()
+        if (!historyOwnerMatchesLocked(accountId, brokerOwnerId)) return@synchronized emptyList()
+        eventsAfterLocked(ts, eventId, limit)
+    }
+
+    override fun commitAnalyticsCursorForSession(
+        accountId: String,
+        brokerOwnerId: String,
+        cursor: String,
+        guard: () -> Boolean,
+        write: () -> Unit,
+    ): Boolean = synchronized(lock) {
+        if (!guard()) return@synchronized false
+        if (!historyOwnerMatchesLocked(accountId, brokerOwnerId)) return@synchronized false
+        write()
+        true
     }
 
     /** Streams every stored event as one JSON object per line without loading the whole table into memory. */
@@ -982,19 +1135,42 @@ class SqlitePersonalizationStore(context: Context) :
 
     override fun confirmPrefsClearForSession(
         accountId: String,
+        brokerOwnerId: String?,
         serverEpoch: Long,
         serverRev: Long,
         guard: () -> Boolean,
-    ): Boolean = synchronized(lock) {
-        prefsTx.confirmPrefsClear(accountId, serverEpoch, serverRev, guard)
+        withOwnership: (() -> Boolean) -> Boolean,
+    ): Boolean = withOwnership {
+        synchronized(lock) {
+            prefsTx.confirmPrefsClear(
+                accountId = accountId,
+                serverEpoch = serverEpoch,
+                serverRev = serverRev,
+                guard = guard,
+                brokerOwnerId = brokerOwnerId,
+                withOwnership = { it() },
+            )
+        }
     }
 
     override fun setAccountId(accountId: String?): Boolean = synchronized(lock) {
         prefsTx.setAccountId(accountId, guard = null)
     }
 
-    override fun setAccountIdForSession(accountId: String, guard: () -> Boolean): Boolean = synchronized(lock) {
-        prefsTx.setAccountId(accountId, guard)
+    override fun setAccountIdForSession(
+        accountId: String,
+        brokerOwnerId: String,
+        guard: () -> Boolean,
+        withOwnership: (() -> Boolean) -> Boolean,
+    ): Boolean = withOwnership {
+        synchronized(lock) {
+            prefsTx.setAccountId(
+                accountId = accountId,
+                guard = guard,
+                brokerOwnerId = brokerOwnerId,
+                withOwnership = { it() },
+            )
+        }
     }
 
     override fun buildLocalPreferenceBucket(nowUtcMs: Long, deviceId: String): DevicePreferenceBucket = synchronized(lock) {
@@ -1074,15 +1250,26 @@ class SqlitePersonalizationStore(context: Context) :
     override fun applyRemotePreferenceStateForSession(
         state: AccountPreferenceState,
         accountId: String,
+        brokerOwnerId: String?,
         guard: () -> Boolean,
-    ): Boolean = synchronized(lock) {
-        prefsTx.applyRemotePreferenceState(state, accountId, guard)
+        withOwnership: (() -> Boolean) -> Boolean,
+    ): Boolean = withOwnership {
+        synchronized(lock) {
+            prefsTx.applyRemotePreferenceState(
+                state = state,
+                accountId = accountId,
+                guard = guard,
+                brokerOwnerId = brokerOwnerId,
+                withOwnership = { it() },
+            )
+        }
     }
 
     override fun buildLocalPreferenceBucketForSession(
         nowUtcMs: Long,
         deviceId: String,
         accountId: String,
+        brokerOwnerId: String?,
         guard: () -> Boolean,
     ): DevicePreferenceBucket? = synchronized(lock) {
         val expected = accountId.trim()
@@ -1090,10 +1277,19 @@ class SqlitePersonalizationStore(context: Context) :
         if (!guard()) return@synchronized null
         val stored = getMeta("prefs_account_id", "")
         if (stored.isNotEmpty() && stored != expected) return@synchronized null
+        val expectedBroker = brokerOwnerId?.trim()
+        if (expectedBroker != null) {
+            val storedBroker = getMeta(PREFS_BROKER_OWNER_ID_KEY, "")
+            if (storedBroker.isNotEmpty() && storedBroker != expectedBroker) return@synchronized null
+        }
         val bucket = buildLocalPreferenceBucket(nowUtcMs, deviceId)
         if (!guard()) return@synchronized null
         val storedAfter = getMeta("prefs_account_id", "")
         if (storedAfter.isNotEmpty() && storedAfter != expected) return@synchronized null
+        if (expectedBroker != null) {
+            val storedBrokerAfter = getMeta(PREFS_BROKER_OWNER_ID_KEY, "")
+            if (storedBrokerAfter.isNotEmpty() && storedBrokerAfter != expectedBroker) return@synchronized null
+        }
         bucket
     }
 
