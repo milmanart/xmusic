@@ -203,5 +203,19 @@ Wait-For { -not (Test-Path -LiteralPath $installRoot2) } 90 "wipe install root r
 Wait-For { -not (Test-Path -LiteralPath $profileRoot) } 30 "confirmed profile wipe"
 Wait-For { -not (Test-Path -LiteralPath $uninstallKey) } 30 "HKCU uninstall key removal after wipe"
 
-Write-Host "release-lifecycle: OK (install, launch smoke, upgrade, confirmation, malformed/partial fixtures, quiet uninstall, confirmed wipe)"
+# 8. Double-click/self-contained installer path: no --install argument; embedded ZIP installs and stays
+#    installed. --no-launch is test-only so CI does not start a GUI app; default user flow launches xMusic.exe.
+$selfRoot = Join-Path $workRoot "self-embedded-install"
+& $setupExe --root $selfRoot --shortcuts startmenu --no-launch
+Assert-True ($LASTEXITCODE -eq 0) "self-extracting xMusicSetup.exe install failed"
+$stateSelf = Read-Current $selfRoot
+Assert-True ($stateSelf.version -eq $SecondVersion) "self-extracting install version mismatch: $($stateSelf.version)"
+Assert-True (Test-Path -LiteralPath (Join-Path $selfRoot "xMusic.exe") -PathType Leaf) "self-extracting install lacks xMusic.exe"
+Assert-True (Test-Path -LiteralPath (Join-Path $selfRoot ("versions\" + $SecondVersion + "\app\jvmArgs.txt")) -PathType Leaf) "self-extracting install lacks app image"
+& (Join-Path $selfRoot "Uninstall xMusic.exe") --uninstall --quiet --root $selfRoot --shortcuts startmenu
+Assert-True ($LASTEXITCODE -eq 0) "self-extracting test uninstall failed"
+Wait-For { -not (Test-Path -LiteralPath $selfRoot) } 90 "self-extracting test install root removal"
+Wait-For { -not (Test-Path -LiteralPath $uninstallKey) } 30 "HKCU uninstall key removal after self-extracting test"
+
+Write-Host "release-lifecycle: OK (install, launch smoke, upgrade, confirmation, malformed/partial fixtures, quiet uninstall, confirmed wipe, self-extracting installer)"
 exit 0

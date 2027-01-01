@@ -19,7 +19,9 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -290,6 +292,176 @@ void collectProfileRoots(std::vector<fs::path>& roots) {
     }
 }
 
+
+std::wstring quotePowerShell(const std::wstring& value) {
+    std::wstring out = L"'";
+    for (wchar_t c : value) {
+        if (c == L'\'') out += L"''";
+        else out.push_back(c);
+    }
+    out.push_back(L'\'');
+    return out;
+}
+
+bool findEmbeddedPayload(const std::wstring& selfPath, uint64_t& offset, uint64_t& length) {
+    std::ifstream in(fs::path(selfPath), std::ios::binary | std::ios::ate);
+    if (!in) return false;
+    const std::streamoff end = in.tellg();
+    if (end < 16) return false;
+    in.seekg(end - 16);
+    char trailer[16] = {};
+    if (!in.read(trailer, 16)) return false;
+    static const char magic[8] = {'X', 'M', 'S', 'E', 'L', 'F', '0', '1'};
+    if (std::memcmp(trailer + 8, magic, 8) != 0) return false;
+    uint64_t len = 0;
+    for (int i = 7; i >= 0; --i) len = (len << 8) | static_cast<unsigned char>(trailer[i]);
+    if (len == 0 || len > static_cast<uint64_t>(end) - 16) return false;
+    offset = static_cast<uint64_t>(end) - 16 - len;
+    length = len;
+    return true;
+}
+
+bool copyEmbeddedPayload(const std::wstring& selfPath, uint64_t offset, uint64_t length, const fs::path& outZip,
+                         std::string& error) {
+    std::ifstream src(fs::path(selfPath), std::ios::binary);
+    if (!src) {
+        error = "cannot open installer executable";
+        return false;
+    }
+    src.seekg(static_cast<std::streamoff>(offset));
+    std::ofstream dst(outZip, std::ios::binary | std::ios::trunc);
+    if (!src || !dst) {
+        error = "cannot create temporary payload file";
+        return false;
+    }
+    char buffer[65536];
+    uint64_t remaining = length;
+    while (remaining > 0) {
+        const std::streamsize want = static_cast<std::streamsize>(remaining < sizeof(buffer) ? remaining : sizeof(buffer));
+        src.read(buffer, want);
+        const std::streamsize got = src.gcount();
+        if (got <= 0) {
+            error = "cannot read embedded payload";
+            return false;
+        }
+        dst.write(buffer, got);
+        if (!dst) {
+            error = "cannot write temporary payload file";
+            return false;
+        }
+        remaining -= static_cast<uint64_t>(got);
+    }
+    dst.flush();
+    if (!dst) {
+        error = "cannot flush temporary payload file";
+        return false;
+    }
+    return true;
+}
+
+bool extractZipPayload(const fs::path& zipPath, const fs::path& destDir, std::string& error) {
+    wchar_t systemDir[MAX_PATH];
+    const DWORD systemLen = GetSystemDirectoryW(systemDir, MAX_PATH);
+    if (systemLen == 0 || systemLen >= MAX_PATH) {
+        error = "cannot locate Windows system directory";
+        return false;
+    }
+    const fs::path systemRoot(std::wstring(systemDir, systemLen));
+    std::error_code ec;
+    const fs::path tar = systemRoot / L"tar.exe";
+    if (fs::is_regular_file(tar, ec)) {
+        DWORD exitCode = 1;
+        if (runProcess(tar.wstring(), {L"-xf", zipPath.wstring(), L"-C", destDir.wstring()}, destDir.wstring(),
+                       exitCode) && exitCode == 0) {
+            return true;
+        }
+    }
+    const fs::path powershell = systemRoot / L"WindowsPowerShell" / L"v1.0" / L"powershell.exe";
+    if (!fs::is_regular_file(powershell, ec)) {
+        error = "cannot extract installer payload (tar and PowerShell unavailable)";
+        return false;
+    }
+    const std::wstring command = L"Expand-Archive -LiteralPath " + quotePowerShell(zipPath.wstring()) +
+                                 L" -DestinationPath " + quotePowerShell(destDir.wstring()) + L" -Force";
+    DWORD exitCode = 1;
+    if (!runProcess(powershell.wstring(),
+                    {L"-NoProfile", L"-NonInteractive", L"-ExecutionPolicy", L"Bypass", L"-Command", command},
+                    destDir.wstring(), exitCode) || exitCode != 0) {
+        error = "cannot extract embedded installer payload";
+        return false;
+    }
+    return true;
+}
+
+bool performInstall(const fs::path& sourceImageIn, const fs::path& installRootIn, const std::string& version,
+                    const std::string& shortcutsRaw, const fs::path& legacySourceIn, const fs::path& profileDirIn,
+                    bool consent, bool wipeLegacy, bool confirmWipeLegacy, const std::string& backupId,
+                    std::string& error) {
+    const fs::path sourceImage = fs::absolute(sourceImageIn).lexically_normal();
+    const fs::path installRoot = fs::absolute(installRootIn).lexically_normal();
+    fs::path legacySource;
+    fs::path profileDir;
+    if (!legacySourceIn.empty()) legacySource = fs::absolute(legacySourceIn).lexically_normal();
+    if (!profileDirIn.empty()) profileDir = fs::absolute(profileDirIn).lexically_normal();
+    xmusic::installer::StdInstallerFs fs;
+    xmusic::installer::InstallRequest request;
+    request.sourceImage = sourceImage;
+    request.installRoot = installRoot;
+    request.version = version;
+    request.nowSeconds = static_cast<int64_t>(
+        std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch())
+            .count());
+    xmusic::installer::InstallResult result = xmusic::installer::installRelease(fs, request);
+    if (!result.ok) {
+        error = "install failed: " + result.error;
+        return false;
+    }
+    std::vector<std::string> hookArgs = {"--xmusic-install-hooks", wideToUtf8(installRoot.wstring()), version,
+                                         "--shortcuts", shortcutsRaw};
+    if (!runJvmHook(installRoot, version, hookArgs)) {
+        error = "install: shell registration/shortcut hook failed";
+        return false;
+    }
+    if (!legacySource.empty()) {
+        std::vector<std::string> migrateArgs = {"--xmusic-migrate-legacy",
+                                                wideToUtf8(legacySource.wstring()),
+                                                wideToUtf8(profileDir.wstring())};
+        if (consent) migrateArgs.push_back("--consent");
+        if (wipeLegacy) migrateArgs.push_back("--wipe");
+        if (confirmWipeLegacy) migrateArgs.push_back("--confirm-wipe");
+        if (!backupId.empty()) {
+            migrateArgs.push_back("--backup-id");
+            migrateArgs.push_back(backupId);
+        }
+        if (!runJvmHook(installRoot, version, migrateArgs)) {
+            error = "install: legacy migration hook failed";
+            return false;
+        }
+    }
+    return true;
+}
+
+void showSetupError(const std::string& message) {
+    printLineUtf8(message);
+    const std::wstring wide = utf8ToWide(message);
+    MessageBoxW(nullptr, wide.c_str(), L"xMusic Setup", MB_OK | MB_ICONERROR);
+}
+
+std::wstring defaultInstallRoot() {
+    wchar_t localAppData[MAX_PATH];
+    const DWORD len = GetEnvironmentVariableW(L"LOCALAPPDATA", localAppData, MAX_PATH);
+    if (len > 0 && len < MAX_PATH) {
+        return (fs::path(std::wstring(localAppData, len)) / L"Programs" / L"xMusic").wstring();
+    }
+    wchar_t userProfile[MAX_PATH];
+    const DWORD plen = GetEnvironmentVariableW(L"USERPROFILE", userProfile, MAX_PATH);
+    if (plen > 0 && plen < MAX_PATH) {
+        return (fs::path(std::wstring(userProfile, plen)) / L"AppData" / L"Local" / L"Programs" / L"xMusic")
+            .wstring();
+    }
+    return std::wstring();
+}
+
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
@@ -298,13 +470,7 @@ int wmain(int argc, wchar_t** argv) {
     std::string mode;
     if (args.empty()) {
         const std::wstring self = lowerWide(executablePath());
-        if (self.find(L"uninstall") != std::wstring::npos) {
-            mode = "uninstall";
-        } else {
-            printLine(L"usage: xMusicSetup.exe --install <image> --root <dir> --version <ver> [--shortcuts list] [--migrate-legacy <src> --profile <dir> --consent [--wipe-legacy --confirm-wipe]]");
-            printLine(L"       xMusicSetup.exe --uninstall --root <dir> [--quiet] [--wipe --confirm-wipe] [--user-data <dir>]... [--shortcuts list]");
-            return 2;
-        }
+        if (self.find(L"uninstall") != std::wstring::npos) mode = "uninstall";
     }
 
     fs::path installRoot;
@@ -321,6 +487,7 @@ int wmain(int argc, wchar_t** argv) {
     bool wipeLegacy = false;
     bool confirmWipeLegacy = false;
     bool uninstallWorker = false;
+    bool noLaunch = false;
     DWORD parentPid = 0;
     std::string backupId;
     std::vector<fs::path> userDataDirs;
@@ -356,6 +523,8 @@ int wmain(int argc, wchar_t** argv) {
             shortcutsSpecified = true;
         } else if (arg == L"--quiet") {
             quiet = true;
+        } else if (arg == L"--no-launch") {
+            noLaunch = true;
         } else if (arg == L"--wipe") {
             wipe = true;
         } else if (arg == L"--confirm-wipe") {
@@ -396,47 +565,86 @@ int wmain(int argc, wchar_t** argv) {
             printLineUtf8("install: --install, --root and --version are required");
             return 2;
         }
-        sourceImage = fs::absolute(sourceImage).lexically_normal();
-        installRoot = fs::absolute(installRoot).lexically_normal();
-        if (!legacySource.empty()) legacySource = fs::absolute(legacySource).lexically_normal();
-        if (!profileDir.empty()) profileDir = fs::absolute(profileDir).lexically_normal();
-        xmusic::installer::StdInstallerFs fs;
-        xmusic::installer::InstallRequest request;
-        request.sourceImage = sourceImage;
-        request.installRoot = installRoot;
-        request.version = version;
-        request.nowSeconds = static_cast<int64_t>(
-            std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch())
-                .count());
-        xmusic::installer::InstallResult result = xmusic::installer::installRelease(fs, request);
-        if (!result.ok) {
-            printLineUtf8("install failed: " + result.error);
+        std::string error;
+        if (!performInstall(sourceImage, installRoot, version, shortcutsRaw, legacySource, profileDir, consent,
+                            wipeLegacy, confirmWipeLegacy, backupId, error)) {
+            printLineUtf8(error);
             return 1;
-        }
-        // Shell synchronization through the desktop headless command (production caller of registry/shortcuts).
-        std::vector<std::string> hookArgs = {"--xmusic-install-hooks", wideToUtf8(installRoot.wstring()), version,
-                                             "--shortcuts", shortcutsRaw};
-        if (!runJvmHook(installRoot, version, hookArgs)) {
-            printLineUtf8("install: shell registration/shortcut hook failed");
-            return 1;
-        }
-        if (!legacySource.empty()) {
-            std::vector<std::string> migrateArgs = {"--xmusic-migrate-legacy",
-                                                    wideToUtf8(legacySource.wstring()),
-                                                    wideToUtf8(profileDir.wstring())};
-            if (consent) migrateArgs.push_back("--consent");
-            if (wipeLegacy) migrateArgs.push_back("--wipe");
-            if (confirmWipeLegacy) migrateArgs.push_back("--confirm-wipe");
-            if (!backupId.empty()) {
-                migrateArgs.push_back("--backup-id");
-                migrateArgs.push_back(backupId);
-            }
-            if (!runJvmHook(installRoot, version, migrateArgs)) {
-                printLineUtf8("install: legacy migration hook failed");
-                return 1;
-            }
         }
         printLineUtf8("install: ok version=" + version);
+        return 0;
+    }
+
+    if (mode.empty()) {
+        uint64_t payloadOffset = 0;
+        uint64_t payloadLength = 0;
+        const std::wstring selfPath = executablePath();
+        if (!findEmbeddedPayload(selfPath, payloadOffset, payloadLength)) {
+            printLine(L"usage: xMusicSetup.exe --install <image> --root <dir> --version <ver> [--shortcuts list] [--migrate-legacy <src> --profile <dir> --consent [--wipe-legacy --confirm-wipe]]");
+            printLine(L"       xMusicSetup.exe --uninstall --root <dir> [--quiet] [--wipe --confirm-wipe] [--user-data <dir>]... [--shortcuts list]");
+            return 2;
+        }
+        fs::path resolvedRoot = installRoot;
+        if (resolvedRoot.empty()) {
+            const std::wstring defaultRoot = defaultInstallRoot();
+            if (defaultRoot.empty()) {
+                showSetupError("xMusic Setup: cannot resolve LOCALAPPDATA for the default install directory");
+                return 1;
+            }
+            resolvedRoot = fs::path(defaultRoot);
+        }
+        wchar_t tempBuffer[MAX_PATH];
+        const DWORD tempLen = GetTempPathW(MAX_PATH, tempBuffer);
+        if (tempLen == 0 || tempLen >= MAX_PATH) {
+            showSetupError("xMusic Setup: cannot resolve temporary directory");
+            return 1;
+        }
+        const auto tick = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::steady_clock::now().time_since_epoch())
+                              .count();
+        const fs::path workDir = fs::path(std::wstring(tempBuffer, tempLen)) /
+                                 (L"xMusicSetup-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
+                                  std::to_wstring(tick));
+        std::error_code ec;
+        fs::create_directories(workDir, ec);
+        struct Cleanup {
+            fs::path path;
+            ~Cleanup() {
+                std::error_code ignore;
+                if (!path.empty()) fs::remove_all(path, ignore);
+            }
+        } cleanup{workDir};
+        if (ec) {
+            showSetupError("xMusic Setup: cannot create temporary directory");
+            return 1;
+        }
+        const fs::path zipPath = workDir / L"payload.zip";
+        const fs::path imageDir = workDir / L"image";
+        fs::create_directories(imageDir, ec);
+        std::string error;
+        if (ec || !copyEmbeddedPayload(selfPath, payloadOffset, payloadLength, zipPath, error) ||
+            !extractZipPayload(zipPath, imageDir, error)) {
+            showSetupError("xMusic Setup: " + (error.empty() ? std::string("cannot extract payload") : error));
+            return 1;
+        }
+        std::string extractedVersion;
+        if (!readCurrentVersion(imageDir, extractedVersion)) {
+            showSetupError("xMusic Setup: embedded release has no valid current.json");
+            return 1;
+        }
+        const std::string selectedVersion = version.empty() ? extractedVersion : version;
+        if (!performInstall(imageDir, resolvedRoot, selectedVersion, shortcutsRaw, legacySource, profileDir, consent,
+                            wipeLegacy, confirmWipeLegacy, backupId, error)) {
+            showSetupError("xMusic Setup: " + error);
+            return 1;
+        }
+        printLineUtf8("install: ok version=" + selectedVersion);
+        if (!noLaunch) {
+            const fs::path launcher = fs::absolute(resolvedRoot).lexically_normal() / L"xMusic.exe";
+            if (!launchProcessDetached(launcher.wstring(), {}, fs::absolute(resolvedRoot).lexically_normal().wstring())) {
+                printLineUtf8("install: application installed, but automatic launch failed");
+            }
+        }
         return 0;
     }
 
