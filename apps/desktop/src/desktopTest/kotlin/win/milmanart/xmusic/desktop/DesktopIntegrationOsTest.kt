@@ -196,6 +196,60 @@ class DesktopIntegrationOsTest {
     }
 
     @Test
+    fun releaseModeGraphDefaultsCloseToTrayUntilDisabledAndSmokeStaysIsolated() {
+        val dir = Files.createTempDirectory("xmusic-release-tray-graph-test-")
+        val smokeDir = Files.createTempDirectory("xmusic-release-smoke-graph-test-")
+        try {
+            val tray = FakeTray()
+            val graph = DesktopGraph.create(
+                profileDir = dir,
+                audioEngineFactory = { FakeEngine() },
+                connectConfig = DesktopConnectConfig.Disabled,
+                integrationFactory = { DesktopIntegration(tray = tray) },
+                releaseMode = true,
+            )
+            try {
+                assertTrue(graph.releaseMode)
+                assertTrue(graph.isCloseToTrayEnabled())
+                assertTrue(tray.install({}, {}, {}, {}))
+                assertTrue(graph.shouldHideWindowToTray(trayInstalled = true, windowAvailable = true))
+                assertFalse(
+                    graph.shouldHideWindowToTray(trayInstalled = false, windowAvailable = true),
+                    "without an installed tray the window close must quit",
+                )
+                graph.prefs.put(DesktopReleaseDefaults.PREF_CLOSE_TO_TRAY, "0")
+                assertFalse(graph.isCloseToTrayEnabled())
+                assertFalse(graph.shouldHideWindowToTray(trayInstalled = true, windowAvailable = true))
+                graph.prefs.put(DesktopReleaseDefaults.PREF_CLOSE_TO_TRAY, "1")
+                assertTrue(graph.shouldHideWindowToTray(trayInstalled = true, windowAvailable = true))
+            } finally {
+                graph.shutdownBlocking()
+            }
+
+            // A release-image smoke run must never resolve the production Connect default or hide to tray.
+            val smoke = DesktopGraph.create(
+                profileDir = smokeDir,
+                audioEngineFactory = { FakeEngine() },
+                integrationFactory = { DesktopIntegration.noop() },
+                smoke = true,
+                releaseMode = true,
+            )
+            try {
+                assertIs<DesktopConnectConfig.Disabled>(smoke.connectConfig)
+                assertNull(smoke.connect)
+                assertFalse(smoke.isCloseToTrayEnabled())
+                assertFalse(smoke.shouldHideWindowToTray(trayInstalled = true, windowAvailable = true))
+            } finally {
+                smoke.shutdownBlocking()
+            }
+        } finally {
+            for (root in listOf(dir, smokeDir)) {
+                Files.walk(root).use { s -> s.sorted(Comparator.reverseOrder()).forEach { runCatching { Files.deleteIfExists(it) } } }
+            }
+        }
+    }
+
+    @Test
     fun partialHotkeyConflictsReportDegradedAndIgnoreMediaConflicts() {
         val hotkeys = FakeHotkeys()
         val integration = DesktopIntegration(hotkeys = hotkeys)

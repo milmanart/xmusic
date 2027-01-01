@@ -224,8 +224,8 @@ fun connectCapabilityState(
         DesktopConnectConfig.Disabled -> FeatureState.Unavailable(
             ReasonCode.DISABLED_BY_USER,
             msg(
-                "Синхронизация устройств выключена. Укажите адрес брокера в профиле xMusic-Unified или задайте XMUSIC_CONNECT_URL",
-                "Device sync is turned off. Add a broker address in the desktop profile or set XMUSIC_CONNECT_URL to enable it",
+                "Синхронизация устройств выключена. Включите её в разделе «Компьютер» настроек",
+                "Device sync is turned off. Enable it in the Desktop section of Settings",
             ),
         )
         is DesktopConnectConfig.Invalid -> FeatureState.Unavailable(

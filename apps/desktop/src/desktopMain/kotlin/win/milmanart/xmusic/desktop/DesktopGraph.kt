@@ -144,9 +144,10 @@ private fun scrubDownloadsArtworkFromPendingResume(prefs: FilePrefs) {
  *    `Telemetry` installed before the player exists; the resolved Connect endpoint is configured before start and
  *    the tracker is bound to the player. `DesktopDownloads` under `<profile>/downloads` and `Player(yt, http,
  *    engine, hostDeviceKind = PC)` with persisted quality/volume, the stream warmer and the tracker attached.
- * 6. Opt-in Connect (`DesktopConnectConfig`): only when the profile explicitly configures a validated broker URL is
- *    a Connect session (separate WebSocket client + endpoint-scoped DPAPI secret store) created, attached to the
- *    player, personalization and account runtime before start.
+ * 6. Connect (`DesktopConnectConfig`): a validated broker URL (Windows release default, explicit profile/env opt-in
+ *    or override) creates a Connect session (separate WebSocket client + endpoint-scoped DPAPI secret store),
+ *    attached to the player, personalization and account runtime before start. Dev/test/smoke profiles without
+ *    configuration keep Connect disabled.
  * 7. `DesktopIntegration` from `integrationFactory` (no-op by default/tests/smoke; production passes real OS
  *    adapters) with sleep inhibition bound to actual local playback, media buttons/global hotkeys routed through
  *    one deduplicating owner, and the power monitor started once without a readiness precondition.
@@ -181,9 +182,9 @@ class DesktopGraph private constructor(
     val integration: DesktopIntegration,
     /** Durable offline downloads store (also assigned to [player].downloads). */
     val downloads: DesktopDownloads,
-    /** Resolved Connect broker configuration (disabled by default). */
+    /** Resolved Connect broker configuration (dev/test default disabled; Windows release default configured). */
     val connectConfig: DesktopConnectConfig,
-    /** Opt-in Connect client; null unless [connectConfig] is a validated [DesktopConnectConfig.Configured]. */
+    /** Connect client; null unless [connectConfig] is a validated [DesktopConnectConfig.Configured]. */
     val connect: ConnectClient?,
     private val connectSession: DesktopConnectSession?,
     private val capsPlayback: AtomicBoolean,
@@ -196,6 +197,8 @@ class DesktopGraph private constructor(
     private val graphJob: Job,
     private val graphScope: CoroutineScope,
     private val smoke: Boolean,
+    /** True only for the packaged Windows release app image (`-Dxmusic.release=1`). */
+    internal val releaseMode: Boolean,
     private val solverFailure: StateFlow<Boolean>? = null,
     private val decoderMaskFlow: MutableStateFlow<Int>,
     internal val decoderAdapterAvailable: Boolean,
@@ -223,6 +226,20 @@ class DesktopGraph private constructor(
 
     /** Broker endpoint fingerprint of the configured Connect URL, or null when Connect is not configured. */
     val connectEndpointId: String? get() = (connectConfig as? DesktopConnectConfig.Configured)?.endpointId
+
+    /** Effective close-to-tray preference shown by the settings card (release default, explicit prefs override). */
+    internal fun isCloseToTrayEnabled(): Boolean =
+        closeToTraySetting(prefs, releaseMode = releaseMode, smokeMode = smoke)
+
+    /** True only when the window close button must hide to the tray and keep playback alive. */
+    internal fun shouldHideWindowToTray(trayInstalled: Boolean, windowAvailable: Boolean): Boolean =
+        shouldHideWindowToTray(
+            prefs = prefs,
+            trayInstalled = trayInstalled,
+            windowAvailable = windowAvailable,
+            releaseMode = releaseMode,
+            smokeMode = smoke,
+        )
 
     /** Current generation's tracker; rotates with the service boundary (erase/bind/wipe/toggle). */
     val choiceTracker: ChoiceTracker get() = personalization.choiceTracker
@@ -1918,14 +1935,16 @@ class DesktopGraph private constructor(
 
         /**
          * Builds the graph. Performs no network requests by itself; a fresh profile never touches the Python
-         * profile or any production broker/update endpoint. Connect opens a socket only when [connectConfig] (or the
-         * profile's explicit opt-in) resolves to a validated broker URL.
+         * profile or any production broker/update endpoint except the Windows release image's configured default
+         * after smoke checks. Connect opens a socket only when [connectConfig], the profile/env configuration or
+         * [releaseMode] resolves to a validated broker URL; smoke always disables it.
          *
          * @param profileDir isolated profile directory; defaults to [DesktopProfile.resolveProfileDir].
          * @param audioEngineFactory engine factory, injectable for tests; defaults to the native xcore factory.
          * @param connectConfig explicit Connect configuration override (tests, smoke mode); null resolves prefs/env.
          * @param connectHttpFactory WebSocket HTTP client factory for Connect; injectable for tests.
          * @param connectSecretsFactory endpoint-scoped secret store factory for Connect; injectable for tests.
+         * @param releaseMode Windows release defaults (production broker and close-to-tray); false for dev/tests.
          */
         internal fun create(
             profileDir: Path = DesktopProfile.resolveProfileDir(),
@@ -1938,6 +1957,7 @@ class DesktopGraph private constructor(
             integrationFactory: () -> DesktopIntegration = { DesktopIntegration.noop() },
             restoreResume: Boolean = true,
             smoke: Boolean = false,
+            releaseMode: Boolean = DesktopReleaseDefaults.isEnabled(),
             solverFactory: () -> DesktopJsSolver = { DesktopJsSolver() },
             youtubeSecretsFactory: (Path) -> DesktopSecretStore = { DesktopSecretStores.youtubeSession(it) },
             innerTubeFactory: ((HttpClient, Prefs, JsChallengeSolver?) -> InnerTube)? = null,
@@ -1991,8 +2011,12 @@ class DesktopGraph private constructor(
                 }
             }
             if (!smoke) scrubDownloadsArtworkFromPendingResume(prefs)
-            // Smoke never opens a broker socket, even if a profile/env happens to configure one.
-            val resolvedConnect = if (smoke) DesktopConnectConfig.Disabled else (connectConfig ?: DesktopConnectConfig.resolve(prefs))
+            // Smoke never opens a broker socket, even if a profile/env/release default configures one.
+            val resolvedConnect = if (smoke) {
+                DesktopConnectConfig.Disabled
+            } else {
+                connectConfig ?: DesktopConnectConfig.resolve(prefs, releaseMode = releaseMode)
+            }
             val capabilities = CapabilityRegistry()
             // Exactly one zero-I/O capability snapshot per refresh; injected test seams keep their previous semantics.
             val capabilityProvider: (AudioEngine) -> DecoderCapabilitySnapshot = when {
@@ -2411,6 +2435,7 @@ class DesktopGraph private constructor(
                     graphJob = graphJob,
                     graphScope = graphScope,
                     smoke = smoke,
+                    releaseMode = releaseMode,
                     solverFailure = observedSolver?.failed,
                     decoderMaskFlow = decoderMaskFlow,
                     decoderAdapterAvailable = adapterAvailable,

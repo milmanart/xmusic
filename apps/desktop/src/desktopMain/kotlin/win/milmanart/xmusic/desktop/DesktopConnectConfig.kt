@@ -5,11 +5,17 @@ import java.net.URI
 import java.net.URLDecoder
 
 /**
- * Opt-in Connect broker configuration of the desktop client.
+ * Connect broker configuration of the desktop client.
  *
- * A fresh profile has **no** broker URL and no compiled production fallback: Connect stays [Disabled] until the user
- * explicitly enables it through the desktop profile (`connect.enabled=1` and `connect.url=...` in `prefs.json`) or
- * sets the environment override [ENV_URL] (which also acts as explicit opt-in). Smoke runs always disable Connect.
+ * In the Windows release app image (`-Dxmusic.release=1`, see [DesktopReleaseDefaults]) a fresh profile defaults to
+ * Connect enabled with the production broker [DesktopReleaseDefaults.RELEASE_CONNECT_BROKER_URL]. Dev staging,
+ * tests and smoke runs have no release flag, so a fresh profile stays [Disabled] until the user explicitly enables
+ * Connect through the profile (`connect.enabled=1` and `connect.url=...` in `prefs.json`) or the environment
+ * override [ENV_URL] (which also acts as explicit opt-in). Smoke runs always disable Connect.
+ *
+ * Precedence: smoke -> Disabled; explicit user disable (`connect.enabled=0`) -> Disabled unless [ENV_URL] is set;
+ * [ENV_URL] overrides the saved URL; saved `connect.url` overrides the release default; absent preference in release
+ * uses the production broker.
  *
  * The URL is validated before it can reach the WebSocket client:
  * - `wss://` only, except plain `ws://` for explicit loopback development addresses (`localhost`, `127.0.0.1`, `::1`);
@@ -49,18 +55,26 @@ sealed interface DesktopConnectConfig {
 
         /**
          * Resolves the effective configuration. Precedence: smoke mode -> Disabled; environment URL -> configured
-         * (explicit opt-in, overrides the saved URL); otherwise `connect.enabled == "1"` is required.
+         * (explicit opt-in, overrides the saved URL); explicit `connect.enabled == "0"` -> Disabled; otherwise
+         * `connect.enabled == "1"`, a saved URL or the release default (when [releaseMode] is active) can enable it.
          */
         fun resolve(
             prefs: Prefs,
             env: Map<String, String> = System.getenv(),
             smokeMode: Boolean = false,
+            releaseMode: Boolean = DesktopReleaseDefaults.isEnabled(),
         ): DesktopConnectConfig {
             if (smokeMode) return Disabled
             val envUrl = env[ENV_URL]?.trim().orEmpty()
-            val enabled = envUrl.isNotEmpty() || prefs.get(PREF_ENABLED)?.trim() == "1"
+            val savedEnabled = prefs.get(PREF_ENABLED)?.trim()
+            val defaultUrl = if (releaseMode) DesktopReleaseDefaults.RELEASE_CONNECT_BROKER_URL else ""
+            val enabled = envUrl.isNotEmpty() ||
+                savedEnabled == "1" ||
+                (savedEnabled != "0" && defaultUrl.isNotEmpty())
             if (!enabled) return Disabled
-            val raw = envUrl.ifEmpty { prefs.get(PREF_URL)?.trim().orEmpty() }
+            val raw = envUrl
+                .ifEmpty { prefs.get(PREF_URL)?.trim().orEmpty() }
+                .ifEmpty { defaultUrl }
             if (raw.isEmpty()) return Invalid(Problem.URL_MISSING)
             return when (val check = validateUrl(raw)) {
                 is UrlCheck.Valid -> Configured(url = check.url, endpointId = DpapiSecretStore.endpointId(check.url))

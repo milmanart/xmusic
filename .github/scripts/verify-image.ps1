@@ -429,6 +429,7 @@ if ($null -ne $appRelative) {
         } else {
             $lines = $argText -split "`r?`n"
             $classpathEntries = $null
+            $releaseFlagSeen = $false
             $index = 0
             while ($index -lt $lines.Count) {
                 $trimmed = $lines[$index].Trim()
@@ -450,6 +451,7 @@ if ($null -ne $appRelative) {
                     $index += 2
                     continue
                 }
+                if ($unquoted -eq "-Dxmusic.release=1") { $releaseFlagSeen = $true }
                 foreach ($property in @("-Dxmusic.xcore.dir=", "-Dxmusic.smtc.dir=", "-Dxmusic.focus.worker.dir=", "-Dxmusic.rtc.worker.dir=", "-Dxmusic.video.dir=", "-Djava.library.path=", "-Dcompose.application.resources.dir=")) {
                     if ($unquoted.StartsWith($property)) {
                         $value = $unquoted.Substring($property.Length)
@@ -459,6 +461,9 @@ if ($null -ne $appRelative) {
                     }
                 }
                 $index++
+            }
+            if (-not $releaseFlagSeen) {
+                Add-Problem "jvmArgs.txt is missing the release defaults flag -Dxmusic.release=1"
             }
             if ($null -eq $classpathEntries -or $classpathEntries.Count -eq 0) {
                 Add-Problem "jvmArgs.txt has no -cp/-classpath option"

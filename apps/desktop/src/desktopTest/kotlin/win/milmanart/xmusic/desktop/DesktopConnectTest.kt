@@ -371,6 +371,79 @@ class DesktopConnectTest {
     }
 
     @Test
+    fun releaseDefaultsUseProductionBrokerWhileSmokeAndDevStayIsolated() {
+        val empty = MemoryPrefs()
+        // Release build: fresh profile defaults to the production broker and stays reachable for pairing.
+        val release = DesktopConnectConfig.resolve(empty, emptyMap(), releaseMode = true)
+        assertIs<DesktopConnectConfig.Configured>(release)
+        assertEquals("wss://xmusic.milmanart.win/v1/ws", release.url)
+        assertEquals(DesktopReleaseDefaults.RELEASE_CONNECT_BROKER_URL, release.url)
+        assertEquals(DpapiSecretStore.endpointId(release.url), release.endpointId)
+
+        val prevLang = Lang.current
+        try {
+            for (lang in listOf("ru", "en")) {
+                Lang.set(lang)
+                val state = assertIs<FeatureState.Unavailable>(connectCapabilityState(release, null, true))
+                assertEquals(ReasonCode.SIGN_IN_REQUIRED, state.reasonCode)
+                assertTrue(state.message.isNotBlank())
+                assertFalse(state.message.contains("выключена", ignoreCase = true))
+                assertFalse(state.message.contains("turned off", ignoreCase = true))
+            }
+        } finally {
+            Lang.set(prevLang)
+        }
+
+        // Dev/test runs without the release flag keep Connect disabled by default.
+        assertIs<DesktopConnectConfig.Disabled>(DesktopConnectConfig.resolve(empty, emptyMap(), releaseMode = false))
+        // Smoke always wins over release mode and environment overrides.
+        assertIs<DesktopConnectConfig.Disabled>(
+            DesktopConnectConfig.resolve(
+                empty,
+                mapOf(DesktopConnectConfig.ENV_URL to "wss://broker.example.test/v1/ws"),
+                smokeMode = true,
+                releaseMode = true,
+            ),
+        )
+
+        // Explicit user disable is honored in release.
+        assertIs<DesktopConnectConfig.Disabled>(
+            DesktopConnectConfig.resolve(MemoryPrefs(mapOf("connect.enabled" to "0")), emptyMap(), releaseMode = true),
+        )
+        // Enabling without a custom URL in release falls back to the built-in production broker.
+        val enabledOnly = DesktopConnectConfig.resolve(
+            MemoryPrefs(mapOf("connect.enabled" to "1")),
+            emptyMap(),
+            releaseMode = true,
+        )
+        assertIs<DesktopConnectConfig.Configured>(enabledOnly)
+        assertEquals(DesktopReleaseDefaults.RELEASE_CONNECT_BROKER_URL, enabledOnly.url)
+
+        // Saved local/custom override wins over the release default; environment wins over saved/disabled prefs.
+        val local = "ws://127.0.0.1:8095/v1/ws"
+        val custom = DesktopConnectConfig.resolve(MemoryPrefs(mapOf("connect.url" to local)), emptyMap(), releaseMode = true)
+        assertIs<DesktopConnectConfig.Configured>(custom)
+        assertEquals(local, custom.url)
+        val envUrl = "wss://env.example.test/v1/ws"
+        val fromEnv = DesktopConnectConfig.resolve(
+            MemoryPrefs(mapOf("connect.enabled" to "0", "connect.url" to local)),
+            mapOf(DesktopConnectConfig.ENV_URL to envUrl),
+            releaseMode = true,
+        )
+        assertIs<DesktopConnectConfig.Configured>(fromEnv)
+        assertEquals(envUrl, fromEnv.url)
+
+        // An explicit invalid override stays unusable instead of silently falling back to production.
+        val bad = DesktopConnectConfig.resolve(
+            MemoryPrefs(mapOf("connect.enabled" to "1", "connect.url" to "http://broker.example.test/v1/ws")),
+            emptyMap(),
+            releaseMode = true,
+        )
+        assertIs<DesktopConnectConfig.Invalid>(bad)
+        assertEquals(DesktopConnectConfig.Problem.SCHEME_NOT_WSS, bad.problem)
+    }
+
+    @Test
     fun urlValidationRejectsUnsafeFormsAndAllowsLoopbackWs() {
         fun problem(raw: String): DesktopConnectConfig.Problem? =
             (DesktopConnectConfig.validateUrl(raw) as? UrlCheck.Invalid)?.problem

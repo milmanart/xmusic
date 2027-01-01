@@ -146,10 +146,11 @@ internal const val DESKTOP_CLEANUP_SHUTDOWN_TIMEOUT_MS = DesktopGraph.DEFAULT_SH
  * resolved profile, Windows tray/Prev/tooltip + controlled global hotkeys + sleep inhibition + SMTC media session +
  * suspend/resume handling, dynamic window title/DWM theme and durable local personalization (SQLite history, Home
  * recommendations with desktop mood ranking, shadow models, encrypted backup export/import, action log export).
- * Connect is opt-in (profile settings or `XMUSIC_CONNECT_URL`, absent by default); personalization sync/analytics
- * upload start only when that session is ready, and no production broker or update endpoint is compiled in. Smoke
- * mode opens its own disposable profile before anything else, disables Connect, resume, auth, Deno, device selection,
- * DWM and OS integration, starts on an empty Search page and exits with one metrics line.
+ * Connect is enabled by default with the production broker in the Windows release app image (`-Dxmusic.release=1`);
+ * dev/test runs stay opt-in via profile settings or `XMUSIC_CONNECT_URL`. Personalization sync/analytics upload
+ * start only when that session is ready, and no production update endpoint is contacted at startup. Smoke mode opens
+ * its own disposable profile before anything else, disables Connect, resume, auth, Deno, device selection, DWM and OS
+ * integration, starts on an empty Search page and exits with one metrics line.
  */
 fun main(args: Array<String>) {
     // Headless installer/uninstaller/migration/confirmation commands invoked by the shipped native wrappers and
@@ -453,14 +454,14 @@ private fun DesktopApplicationContent(
     val effectiveDark = desktopEffectiveDark(themePref, sampledSystemDark ?: true)
 
     fun requestClose() {
-        // Close-to-tray needs both the explicit user preference and a really installed tray icon;
-        // otherwise closing the window exits (and always performs the bounded cleanup path).
+        // Close-to-tray needs a really installed tray icon and the effective preference (release default on,
+        // explicit ui.closeToTray=0 off, dev/smoke opt-in only); otherwise closing exits through bounded cleanup.
         val win = awtWindowRef.get()
-        val hideToTray = !smoke &&
-            graph.prefs.get("ui.closeToTray") == "1" &&
-            graph.integration.tray.isInstalled &&
-            win != null
-        if (hideToTray) {
+        val hideToTray = graph.shouldHideWindowToTray(
+            trayInstalled = graph.integration.tray.isInstalled,
+            windowAvailable = win != null,
+        )
+        if (hideToTray && win != null) {
             hideMainWindowToTray(graph, win)
             return
         }

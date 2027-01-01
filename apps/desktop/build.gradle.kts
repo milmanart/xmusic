@@ -338,6 +338,9 @@ val stageReleaseAppImage by tasks.registering(Sync::class) {
         if (releaseFocusWorker != null) args += "\"-Dxmusic.focus.worker.dir=.\""
         if (releaseRtcWorker != null) args += "\"-Dxmusic.rtc.worker.dir=.\""
         if (releaseVideoExe != null) args += "\"-Dxmusic.video.dir=.\""
+        // Release-only defaults: Connect uses the production broker and close-to-tray defaults on. Dev staging,
+        // tests and smoke images never carry this flag, so they stay isolated and opt-in.
+        args += "-Dxmusic.release=1"
         if (isWindowsHost) args += "-Djavax.net.ssl.trustStoreType=Windows-ROOT"
         args += "-Dfile.encoding=UTF-8"
         args += "-cp"
@@ -493,6 +496,9 @@ val verifyReleaseAppImage by tasks.registering {
         val hasFocus = trimmedLines.any { it.startsWith("-Dxmusic.focus.worker.dir=") }
         val hasRtc = trimmedLines.any { it.startsWith("-Dxmusic.rtc.worker.dir=") }
         val hasVideo = trimmedLines.any { it.startsWith("-Dxmusic.video.dir=") }
+        check(trimmedLines.count { it == "-Dxmusic.release=1" } == 1) {
+            "verifyReleaseAppImage: jvmArgs.txt must contain exactly one -Dxmusic.release=1 release-defaults flag"
+        }
         check(File(appDir, "xmusic-focus-worker.exe").isFile == hasFocus) {
             "verifyReleaseAppImage: xmusic-focus-worker.exe root artifact and jvmArgs -Dxmusic.focus.worker.dir must agree"
         }

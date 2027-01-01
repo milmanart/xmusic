@@ -90,6 +90,12 @@ class LauncherPackagingTest {
         assertTrue(gradle.contains("into(\"lib\")"))
         assertTrue(gradle.contains("lib/\$name"))
         assertTrue(gradle.contains("jvmArgs.txt"))
+        assertTrue(gradle.contains("-Dxmusic.release=1"), "release app image must enable release defaults")
+        val devStageBlock = gradle.substringAfter("val stageDesktopRuntime").substringBefore("val verifyDesktopArgfile")
+        assertFalse(
+            devStageBlock.contains("xmusic.release"),
+            "dev staging must never carry the release defaults flag",
+        )
         assertTrue(gradle.contains("--strip-native-commands") || gradle.contains("javaw.exe"))
         assertFalse(gradle.contains("--strip-native-commands\n"))
 
@@ -130,6 +136,7 @@ class LauncherPackagingTest {
             "staging",
             "Test-SafeVersionName",
             "Test-SafeRelativePath",
+            "-Dxmusic.release=1",
         )) {
             assertTrue(verify.contains(token), "verify-image.ps1 must reference $token")
         }

@@ -261,12 +261,15 @@ returns 4 rather than guessing.
     `-PvideoDir` (or default `native/*/build/windows-x64`) when available,
   - `jvmArgs.txt` with **relative** classpath entries (`;`-separated `lib/...jar`), relative native dirs
     (`-Dxmusic.xcore.dir=.` / `-Dxmusic.smtc.dir=.` / `-Dxmusic.focus.worker.dir=.` /
-    `-Dxmusic.rtc.worker.dir=.` / `-Dxmusic.video.dir=.` when copied), trust-store/encoding flags, and
-    `win.milmanart.xmusic.desktop.MainKt`.
+    `-Dxmusic.rtc.worker.dir=.` / `-Dxmusic.video.dir=.` when copied), the release-defaults flag
+    `-Dxmusic.release=1` (production Connect broker `wss://xmusic.milmanart.win/v1/ws`, close-to-tray on),
+    trust-store/encoding flags, and `win.milmanart.xmusic.desktop.MainKt`. Dev `stageDesktopRuntime` never
+    adds the release flag.
   - `releaseVersion` default `0.5.0-unified` (override `-PreleaseVersion=...`), validated as a safe single path
     component (same rules as `current.json`).
 - `verifyReleaseAppImage` validates size/whitespace of `jvmArgs.txt`, rejects absolute/repo/build paths and
-  `native/...` leakage, asserts every classpath jar exists under `lib/`, rejects unexpected/stale app-root files,
+  `native/...` leakage, requires exactly one `-Dxmusic.release=1` release-defaults flag, asserts every classpath
+  jar exists under `lib/`, rejects unexpected/stale app-root files,
   requires the root DLLs and all native worker artifacts to agree with their `jvmArgs.txt` native properties,
   verifies referenced focus/rtc/video worker artifacts exist, and with `-PrequireReleaseNative=true` requires
   `xcore.dll`, `win_smtc.dll`, `xmusic-focus-worker.exe`, `xmusic-rtc-worker.exe` and `xmusic-video-worker.exe`.
@@ -328,9 +331,10 @@ Validates an extracted image/archive layout without Gradle or a JDK:
 - no symlink/reparse point anywhere in the tree and no duplicate case-insensitive paths;
 - `current.json` 1..64 KiB, strict JSON non-null object/type/range rules, safe version names, no
   `current.json.tmp`, no stale `versions/.*` / `*.tmp` staging directories;
-- `jvmArgs.txt` 1..256 KiB bounded read, non-whitespace, contains `-cp`/`-classpath`, every classpath entry is a
-  safe relative `lib/...jar` that exists, native path properties are safe relative paths, no absolute drive paths
-  or repo native path leakage, referenced native artifacts present (`xcore.dll`, `win_smtc.dll`,
+- `jvmArgs.txt` 1..256 KiB bounded read, non-whitespace, contains `-cp`/`-classpath` and the release-defaults
+  flag `-Dxmusic.release=1`, every classpath entry is a safe relative `lib/...jar` that exists, native path
+  properties are safe relative paths, no absolute drive paths or repo native path leakage, referenced native
+  artifacts present (`xcore.dll`, `win_smtc.dll`,
   `xmusic-focus-worker.exe`, `xmusic-rtc-worker.exe`, `xmusic-video-worker.exe`);
 - `manifest.json` strict non-null object types/bounds (schemaVersion integer 1, kind, version, runtime/app/launcher
   objects, vetted optional icon/uninstaller), exact `files` inventory equality with disk and exact `app.files`

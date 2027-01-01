@@ -2,9 +2,10 @@
 
 Windows/macOS JVM desktop client of xMusic Unified on top of the shared KMP modules (`:base`, `:net`,
 `:audio`, `:connect`, `:player`, `:ui`, `:personalization`, `:offload`, `:ml`). Catalog browsing, search
-and streaming playback work as a guest. Connect device sync is **opt-in**, offline downloads are stored
-durably inside the isolated profile, and the Windows build wires real tray, global-hotkey and sleep-inhibitor
-adapters. Everything not genuinely implemented is reported as `Unavailable` in `CapabilityRegistry`.
+and streaming playback work as a guest. Connect device sync is enabled out of the box with the production broker
+in the Windows release image and remains **opt-in** in dev/test runs; offline downloads are stored durably inside
+the isolated profile, and the Windows build wires real tray, global-hotkey and sleep-inhibitor adapters.
+Everything not genuinely implemented is reported as `Unavailable` in `CapabilityRegistry`.
 
 ## Requirements
 
@@ -101,13 +102,16 @@ thread-safe, atomic, with corrupt-file quarantine. Keys that look like secrets
   sibling temp + fsync + atomic rename, symlink/oversize/corruption rejection, `close()` keeps the credential
   while `clear()` deletes it and surfaces errors. Non-Windows stays session-only (`InMemorySecretStore`) until
   Keychain/Secret Service adapters exist; `isPersistent=false` makes that visible to callers.
-- **Opt-in Connect** (`DesktopConnectConfig`, `DesktopConnectSession`): disabled by default with no compiled
-  production URL. Enabled by `connect.enabled=1` + `connect.url` in `prefs.json` or the `XMUSIC_CONNECT_URL`
-  environment override. URLs must be `wss://` (plain `ws://` only for loopback development), without embedded
-  credentials, fragments, `..` path segments or sensitive query parameters. A fresh profile opens no socket;
-  the client is created only for a validated configuration, uses a separate WebSocket HTTP client, advertises
-  real capabilities (`playback` only when xcore works; never `gpu_host`/`host_available`/`npu`), attaches to
-  the player before `start()`, and stores its token in the endpoint-scoped DPAPI file. Pairing UI supports a
+- **Connect** (`DesktopConnectConfig`, `DesktopConnectSession`): the Windows release app image
+  (`-Dxmusic.release=1` in `jvmArgs.txt`) defaults to `wss://xmusic.milmanart.win/v1/ws`; dev/test runs without
+  that flag stay disabled by default with no production broker. Explicit enable/override works through
+  `connect.enabled=1` + `connect.url` in `prefs.json` or the `XMUSIC_CONNECT_URL` environment override; explicit
+  `connect.enabled=0` disables the release default, and `XMUSIC_CONNECT_URL` still wins. URLs must be `wss://`
+  (plain `ws://` only for loopback development), without embedded credentials, fragments, `..` path segments or
+  sensitive query parameters. A fresh unconfigured dev profile opens no socket; the client is created only for a
+  validated configuration, uses a separate WebSocket HTTP client, advertises real capabilities (`playback` only
+  when xcore works; never `gpu_host`/`host_available`/`npu`), attaches to the player before `start()`, and stores
+  its token in the endpoint-scoped DPAPI file. Pairing UI supports a
   6-digit code entry (`pair`), inviting another device (`createPairCode` + code/QR/expiry panel), pair-confirm
   dialogs, device rename/transfer/revoke, history and sign-out. Broker error text never reaches `ConnectUi.error`
   or logs (protocol code/class only). Failed durable sign-out keeps
@@ -132,14 +136,18 @@ thread-safe, atomic, with corrupt-file quarantine. Keys that look like secrets
     ES_SYSTEM_REQUIRED`, never display); native self-test during construction; graph acquires only while
     local audio is actually playing without Connect mirror/device error/loading and releases on
     pause/error/takeover/shutdown.
-  - Close-to-tray only when `ui.closeToTray=1` **and** the tray icon is installed; otherwise closing quits
-    with bounded shutdown. Window focus calls `graph.onForeground()` (network preload reset + Connect probe).
+  - Close-to-tray defaults on in the Windows release image (`ui.closeToTray` absent) and off in dev/test runs;
+    explicit `ui.closeToTray=0`/`1` always wins, and the window is hidden only when the tray icon is really
+    installed. Without a tray (or in smoke) closing quits with bounded shutdown; tray menu Quit is the explicit
+    exit. Window focus calls `graph.onForeground()` (network preload reset + Connect probe).
   - SMTC (`MEDIA_SESSION`) and `WM_POWERBROADCAST` (`PowerEventMonitor`) intentionally remain honest no-ops
     (`ADAPTER_NOT_WIRED`); a verified WinRT/COM bridge is future work.
-- **Desktop settings card** (`DesktopSettingsCard` inside shared Settings): Connect broker address save/disable
-  (applies after restart; environment override is surfaced), global-hotkeys switch with immediate
-  registration/rollback and status, close-to-tray switch only when the tray is installed, plus capability rows
-  that explain unavailable surfaces instead of showing dead controls. The broker URL field registers with
+- **Desktop settings card** (`DesktopSettingsCard` inside shared Settings): when Connect is already configured
+  (release default or custom) it shows the current broker and keeps the custom/local address editor behind an
+  optional «Другой адрес брокера» action; disabled dev profiles show the address field directly. Save/disable
+  applies after restart and the environment override is surfaced. Also global-hotkeys status, close-to-tray
+  switch (release default on, only offered when the tray is installed) and capability rows that explain
+  unavailable surfaces instead of showing dead controls. The broker URL field registers with
   `trackTextInputFocus` so window shortcuts (Space, arrows, `m`) never steal typing; prefs writes and native
   hotkey registration run on `Dispatchers.IO`, and switch states derive from the live capability snapshot.
 - **Capability registry**: every `FeatureKey` has an explicit state. `AUDIO_ENGINE`, `CONNECT_SYNC`,
@@ -159,7 +167,7 @@ thread-safe, atomic, with corrupt-file quarantine. Keys that look like secrets
 
 | Capability | State / reason | Why |
 |---|---|---|
-| `CONNECT_SYNC` | `disabled_by_user` by default; `probe_failed` invalid config; `sign_in_required` configured/unlinked; `service_unavailable` linked but offline; `Ready("Connect proto 2")` after welcome | Opt-in only; no compiled production broker URL. |
+| `CONNECT_SYNC` | `disabled_by_user` for unconfigured dev/test or explicit opt-out; `probe_failed` invalid config; `sign_in_required` configured/unlinked; `service_unavailable` linked but offline; `Ready("Connect proto 2")` after welcome | Windows release defaults to the production broker; dev/test/smoke stay isolated and opt-in. |
 | `YOUTUBE_SIGN_IN` | `adapter_not_wired` | No desktop Google OAuth/YouTube cookie flow yet; catalog/search work as guest. |
 | `FOCUS_LOCAL`, `FOCUS_NPU`, `FOCUS_GPU`, `FOCUS_HOST` | `adapter_not_wired` / `not_implemented` | No desktop ML/ORT/DirectML bridge; offload/RTC not attached. Remote `set_vocal_off` and Focus state on takeover are refused/ignored without an offload path. |
 | `EQUALIZER` | `not_implemented` | EQ profile/presets/FIR design exist in `:audio`, audible C++ FIR DSP is not wired into xcore. |
@@ -215,8 +223,10 @@ thread-safe, atomic, with corrupt-file quarantine. Keys that look like secrets
   releases, graph refresh after install, real Windows `SetThreadExecutionState` acquire/release, hotkey parser,
   real `RegisterHotKey` registration/callback dispatch/conflict rollback, real tray install/uninstall when a
   desktop tray exists.
-- `DesktopSettingsCardTest` - Compose UI test: focusing/typing in the broker URL field marks text-input focus so
-  window shortcuts stay suppressed.
+- `DesktopSettingsCardTest` - Compose UI tests: focusing/typing in the broker URL field marks text-input focus
+  so window shortcuts stay suppressed; a configured Connect hides the field behind the optional override action.
+- `DesktopWindowBindingsTest` / `DesktopIntegrationOsTest` cover release close-to-tray defaults, explicit
+  opt-out, missing-tray quit and smoke/release Connect isolation.
 - `:connect` tests: lifecycle/teardown/superseded auth/real loopback WebSocket (pair/create/approve/transfer/
   rename/revoke/bad-code sanitization), failed durable sign-out pending/auto-restore suppression, endpoint-scoped
   pending keys and constructor failure listener.

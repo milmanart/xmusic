@@ -48,9 +48,10 @@ import win.milmanart.xmusic.ui.trackTextInputFocus
 /**
  * Desktop-only settings card rendered inside the shared Settings page.
  *
- * Covers the desktop-specific surfaces that are intentionally opt-in:
- * - Connect broker address (validated, saved to `prefs.json`; endpoint changes apply after a restart);
- * - close-to-tray (only offered when the tray icon is really installed);
+ * Covers the desktop-specific surfaces:
+ * - Connect broker address (the Windows release image has a built-in default; a custom/local override is optional
+ *   and validated, saved to `prefs.json`, endpoint changes apply after a restart);
+ * - close-to-tray (release default on, explicit opt-out persisted; only offered when the tray icon is installed);
  * - status-only rows for unsupported OS bridges (the global hotkey editor lives in the Hotkeys tab and is owned by
  *   [DesktopHotkeyController] in the graph).
  *
@@ -69,65 +70,115 @@ fun DesktopSettingsCard(graph: DesktopGraph) {
 
     var brokerUrl by remember { mutableStateOf(prefs.get(DesktopConnectConfig.PREF_URL).orEmpty()) }
     var connectNote by remember { mutableStateOf<String?>(null) }
-    var closeToTray by remember { mutableStateOf(prefs.get(PREF_CLOSE_TO_TRAY) == "1") }
+    val connectConfig = graph.connectConfig
+    val connectConfigured = connectConfig is DesktopConnectConfig.Configured
+    val effectiveBrokerUrl = (connectConfig as? DesktopConnectConfig.Configured)?.url
+    val builtInBrokerUrl = if (graph.releaseMode) DesktopReleaseDefaults.RELEASE_CONNECT_BROKER_URL else null
+    var showBrokerEditor by remember(connectConfig) { mutableStateOf(!connectConfigured) }
+    var closeToTray by remember { mutableStateOf(graph.isCloseToTrayEnabled()) }
+
+    fun disableConnect() {
+        scope.launch {
+            withContext(Dispatchers.IO) { prefs.put(DesktopConnectConfig.PREF_ENABLED, "0") }
+            connectNote = if (langRu) "Сохранено. Перезапустите xMusic, чтобы отключить синхронизацию."
+            else "Saved. Restart xMusic to turn device sync off."
+        }
+    }
 
     Card(tr("Компьютер", "Desktop")) {
-        // ---- Connect broker (opt-in; endpoint changes take effect after restart) ----
+        // ---- Connect broker (release default built in; custom/local override optional) ----
         CapabilityStatusRow(
             tr("Синхронизация устройств (Connect)", "Device sync (Connect)"),
             snapshot[FeatureKey.CONNECT_SYNC],
             testTag = "desktop-capability-CONNECT_SYNC",
         )
         Spacer(Modifier.height(6.dp))
-        Text(
-            tr("Адрес брокера Connect (wss://; изменения применяются после перезапуска)", "Connect broker address (wss://; applies after restart)"),
-            style = t(13, color = x.onSurfaceVariant),
-        )
-        Spacer(Modifier.height(6.dp))
-        Box(
-            Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(x.surfaceContainer)
-                .border(1.dp, x.outlineVariant, RoundedCornerShape(12.dp)).padding(horizontal = 12.dp, vertical = 10.dp),
-        ) {
-            if (brokerUrl.isEmpty()) {
-                Text("wss://broker.example/v1/ws", style = t(14, color = x.outline))
-            }
-            BasicTextField(
-                value = brokerUrl,
-                onValueChange = { brokerUrl = it; connectNote = null },
-                singleLine = true,
-                textStyle = t(14),
-                cursorBrush = SolidColor(x.primary),
-                modifier = Modifier.fillMaxWidth()
-                    .testTag("desktop-connect-url")
-                    .trackTextInputFocus("desktop-connect-url", shortcuts),
+        if (connectConfigured && !showBrokerEditor && effectiveBrokerUrl != null) {
+            val usingBuiltIn = prefs.get(DesktopConnectConfig.PREF_URL).isNullOrBlank()
+            Text(
+                if (usingBuiltIn) {
+                    tr("Используется встроенный брокер: $effectiveBrokerUrl", "Using the built-in broker: $effectiveBrokerUrl")
+                } else {
+                    tr("Текущий адрес брокера: $effectiveBrokerUrl", "Current broker address: $effectiveBrokerUrl")
+                },
+                style = t(13, color = x.onSurfaceVariant),
             )
-        }
-        Spacer(Modifier.height(8.dp))
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-            Btn(tr("Сохранить и включить", "Save and enable"), null, primary = true) {
-                val check = DesktopConnectConfig.validateUrl(brokerUrl)
-                if (check is UrlCheck.Valid) {
-                    scope.launch {
-                        withContext(Dispatchers.IO) {
-                            prefs.put(DesktopConnectConfig.PREF_URL, check.url)
-                            prefs.put(DesktopConnectConfig.PREF_ENABLED, "1")
+            Spacer(Modifier.height(8.dp))
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Btn(
+                    tr("Другой адрес брокера", "Use another broker"),
+                    null,
+                    primary = false,
+                    modifier = Modifier.testTag("desktop-connect-override"),
+                ) { showBrokerEditor = true }
+                Btn(tr("Выключить", "Disable"), null, primary = false) { disableConnect() }
+            }
+        } else {
+            Text(
+                tr("Адрес брокера Connect (wss://; изменения применяются после перезапуска)", "Connect broker address (wss://; applies after restart)"),
+                style = t(13, color = x.onSurfaceVariant),
+            )
+            Spacer(Modifier.height(6.dp))
+            Box(
+                Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(x.surfaceContainer)
+                    .border(1.dp, x.outlineVariant, RoundedCornerShape(12.dp)).padding(horizontal = 12.dp, vertical = 10.dp),
+            ) {
+                if (brokerUrl.isEmpty()) {
+                    Text(effectiveBrokerUrl ?: builtInBrokerUrl ?: "wss://host/v1/ws", style = t(14, color = x.outline))
+                }
+                BasicTextField(
+                    value = brokerUrl,
+                    onValueChange = { brokerUrl = it; connectNote = null },
+                    singleLine = true,
+                    textStyle = t(14),
+                    cursorBrush = SolidColor(x.primary),
+                    modifier = Modifier.fillMaxWidth()
+                        .testTag("desktop-connect-url")
+                        .trackTextInputFocus("desktop-connect-url", shortcuts),
+                )
+            }
+            Spacer(Modifier.height(8.dp))
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Btn(tr("Сохранить и включить", "Save and enable"), null, primary = true) {
+                    if (brokerUrl.isBlank() && builtInBrokerUrl != null) {
+                        // Release build, empty field: enable with the built-in production broker.
+                        scope.launch {
+                            withContext(Dispatchers.IO) {
+                                prefs.put(DesktopConnectConfig.PREF_URL, null)
+                                prefs.put(DesktopConnectConfig.PREF_ENABLED, "1")
+                            }
+                            brokerUrl = ""
+                            connectNote = if (langRu) "Сохранено. Перезапустите xMusic, чтобы включить встроенный брокер."
+                            else "Saved. Restart xMusic to enable the built-in broker."
                         }
-                        brokerUrl = check.url
-                        connectNote = if (langRu) "Сохранено. Перезапустите xMusic, чтобы применить адрес."
-                        else "Saved. Restart xMusic to apply the broker address."
+                    } else {
+                        val check = DesktopConnectConfig.validateUrl(brokerUrl)
+                        if (check is UrlCheck.Valid) {
+                            scope.launch {
+                                withContext(Dispatchers.IO) {
+                                    prefs.put(DesktopConnectConfig.PREF_URL, check.url)
+                                    prefs.put(DesktopConnectConfig.PREF_ENABLED, "1")
+                                }
+                                brokerUrl = check.url
+                                connectNote = if (langRu) "Сохранено. Перезапустите xMusic, чтобы применить адрес."
+                                else "Saved. Restart xMusic to apply the broker address."
+                            }
+                        } else {
+                            val problem = (check as UrlCheck.Invalid).problem
+                            val state = connectCapabilityState(DesktopConnectConfig.Invalid(problem), null, false)
+                            connectNote = (state as? FeatureState.Unavailable)?.message
+                                ?: (if (langRu) "Некорректный адрес" else "Invalid address")
+                        }
+                    }
+                }
+                if (connectConfigured) {
+                    Btn(tr("Отмена", "Cancel"), null, primary = false) {
+                        brokerUrl = prefs.get(DesktopConnectConfig.PREF_URL).orEmpty()
+                        connectNote = null
+                        showBrokerEditor = false
                     }
                 } else {
-                    val problem = (check as UrlCheck.Invalid).problem
-                    val state = connectCapabilityState(DesktopConnectConfig.Invalid(problem), null, false)
-                    connectNote = (state as? FeatureState.Unavailable)?.message
-                        ?: (if (langRu) "Некорректный адрес" else "Invalid address")
-                }
-            }
-            Btn(tr("Выключить", "Disable"), null, primary = false) {
-                scope.launch {
-                    withContext(Dispatchers.IO) { prefs.put(DesktopConnectConfig.PREF_ENABLED, "0") }
-                    connectNote = if (langRu) "Сохранено. Перезапустите xMusic, чтобы отключить синхронизацию."
-                    else "Saved. Restart xMusic to turn device sync off."
+                    Btn(tr("Выключить", "Disable"), null, primary = false) { disableConnect() }
                 }
             }
         }
@@ -178,7 +229,8 @@ fun DesktopSettingsCard(graph: DesktopGraph) {
                         closeToTray = on
                         scope.launch {
                             withContext(Dispatchers.IO) {
-                                prefs.put(PREF_CLOSE_TO_TRAY, if (on) "1" else null)
+                                // Persist explicit "0"/"1": an absent key follows the Windows release default (on).
+                                prefs.put(DesktopReleaseDefaults.PREF_CLOSE_TO_TRAY, if (on) "1" else "0")
                             }
                         }
                     },
@@ -216,5 +268,3 @@ fun DesktopSettingsCard(graph: DesktopGraph) {
     // Collapsible Discord section (opt-in RPC, filters, checkout); status stays local to the desktop card.
     DesktopDiscordCard(graph)
 }
-
-private const val PREF_CLOSE_TO_TRAY = "ui.closeToTray"

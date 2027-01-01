@@ -101,6 +101,38 @@ class DesktopSettingsCardTest {
 
     @OptIn(ExperimentalTestApi::class)
     @Test
+    fun configuredConnectShowsCompactBrokerSummaryAndRevealsOptionalOverride() {
+        val dir = Files.createTempDirectory("xmusic-settings-card-connect-test-")
+        val url = "ws://127.0.0.1:1/ws"
+        val graph = DesktopGraph.create(
+            profileDir = dir,
+            audioEngineFactory = { NullEngine() },
+            connectConfig = DesktopConnectConfig.Configured(url, DpapiSecretStore.endpointId(url)),
+        )
+        try {
+            runDesktopComposeUiTest(width = 900, height = 760) {
+                setContent {
+                    XTheme("dark") {
+                        CompositionLocalProvider(LocalShortcutState provides ShortcutState()) {
+                            DesktopSettingsCard(graph)
+                        }
+                    }
+                }
+                waitForIdle()
+                // A configured Connect (release default or custom) does not present a required broker field.
+                onNodeWithTag("desktop-connect-url").assertDoesNotExist()
+                onNodeWithTag("desktop-connect-override").performClick()
+                waitForIdle()
+                onNodeWithTag("desktop-connect-url").assertExists()
+            }
+        } finally {
+            graph.shutdownBlocking()
+            deleteRecursively(dir)
+        }
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
     fun historyCardUsesCommittedStateAndShowsOfflineEraseWhileOff() {
         withLang("ru") {
             val toggles = ArrayList<Boolean>()
