@@ -3,6 +3,7 @@ package win.milmanart.xmusic.qr
 import android.Manifest
 import android.content.pm.PackageManager
 import android.os.SystemClock
+import java.security.MessageDigest
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.CameraSelector
@@ -117,8 +118,9 @@ actual fun QrScannerPreview(
                     val imageAnalysis = ImageAnalysis.Builder()
                         .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                         .build()
-                    var lastRaw = ""
+                    var lastHash = ByteArray(0)
                     var lastAt = 0L
+                    val digest = MessageDigest.getInstance("SHA-256")
                     imageAnalysis.setAnalyzer(executor) { proxy ->
                         val media = proxy.image
                         if (media == null) {
@@ -135,8 +137,9 @@ actual fun QrScannerPreview(
                                     }?.rawValue?.trim()
                                     if (!raw.isNullOrBlank()) {
                                         val now = SystemClock.elapsedRealtime()
-                                        if (raw != lastRaw || now - lastAt > 2_000L) {
-                                            lastRaw = raw
+                                        val hash = digest.digest(raw.toByteArray(Charsets.UTF_8))
+                                        if (!MessageDigest.isEqual(hash, lastHash) || now - lastAt > 2_000L) {
+                                            lastHash = hash
                                             lastAt = now
                                             latestOnScanned.value(raw)
                                         }
@@ -171,3 +174,5 @@ actual fun QrScannerPreview(
 
     AndroidView(factory = { previewView }, modifier = modifier)
 }
+
+actual val qrScannerSupported: Boolean = true

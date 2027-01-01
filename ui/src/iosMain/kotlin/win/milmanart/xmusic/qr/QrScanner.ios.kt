@@ -32,3 +32,5 @@ actual fun QrScannerPreview(
         )
     }
 }
+
+actual val qrScannerSupported: Boolean = false

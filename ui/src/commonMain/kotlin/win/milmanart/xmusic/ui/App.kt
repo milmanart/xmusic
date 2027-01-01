@@ -81,6 +81,7 @@ import coil3.memory.MemoryCache
 import coil3.network.ktor3.KtorNetworkFetcherFactory
 import dev.chrisbanes.haze.hazeSource
 import dev.chrisbanes.haze.rememberHazeState
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
@@ -92,6 +93,8 @@ import win.milmanart.xmusic.Platform
 import win.milmanart.xmusic.capability.CapabilityRegistry
 import win.milmanart.xmusic.capability.CapabilitySnapshot
 import win.milmanart.xmusic.capability.FeatureKey
+import win.milmanart.xmusic.capability.FeatureState
+import win.milmanart.xmusic.capability.ReasonCode
 import win.milmanart.xmusic.connect.ConnectClient
 import win.milmanart.xmusic.connect.ConnectUi
 import win.milmanart.xmusic.innertube.ExploreView
@@ -108,6 +111,7 @@ import win.milmanart.xmusic.personalization.SelectionMeta
 import win.milmanart.xmusic.personalization.Telemetry
 import win.milmanart.xmusic.personalization.telemetryJson
 import win.milmanart.xmusic.player.Player
+import win.milmanart.xmusic.qr.sha256Hex
 import win.milmanart.xmusic.tr
 import win.milmanart.xmusic.update.UpdateControl
 import win.milmanart.xmusic.update.UpdateUi
@@ -212,7 +216,7 @@ fun App(
     onGoogleSignIn: (suspend (nonce: String?) -> Result<String>)? = null,
     onYouTubeSignIn: (() -> Unit)? = null,
     onYouTubeSignOut: (() -> Unit)? = null,
-    onQrYouTubeSync: (suspend () -> Result<Unit>)? = null,
+    onReceiveYtSyncUri: (suspend (String) -> Result<Unit>)? = null,
     onCopyFocusDiagnostics: (() -> Boolean)? = null,
     onCopyText: ((String) -> Boolean)? = null,
     focusHost: FocusHostUi = FocusHostUi(),
@@ -321,8 +325,21 @@ fun App(
             signInAllowed && connectAllowed -> onGoogleSignIn
             else -> null
         }
-        val gatedQrYouTubeSync: (suspend () -> Result<Unit>)? =
-            if (signInAllowed && connectAllowed) onQrYouTubeSync else null
+        // Desktop YOUTUBE_SIGN_IN is reported Unavailable(SIGN_IN_REQUIRED/SERVICE_UNAVAILABLE) while Connect is
+        // unlinked even though a combined QR pairs Connect first and can then transfer YouTube Music. Keep the
+        // receive callback for that recoverable state; genuinely disabled/unsupported configurations stay excluded.
+        val ytCapabilityState = capSnapshot?.get(FeatureKey.YOUTUBE_SIGN_IN)
+        val desktopConnectRecoverableYt = desktop != null && connectAllowed &&
+            ytCapabilityState is FeatureState.Unavailable &&
+            (ytCapabilityState.reasonCode == ReasonCode.SIGN_IN_REQUIRED ||
+                ytCapabilityState.reasonCode == ReasonCode.SERVICE_UNAVAILABLE)
+        val ytSyncAllowed = signInAllowed || desktopConnectRecoverableYt
+        val gatedReceiveYtSyncUri: (suspend (String) -> Result<Unit>)? = when {
+            !connectAllowed -> null
+            desktop != null -> if (ytSyncAllowed) desktop.account.onReceiveUri else null
+            ytSyncAllowed -> onReceiveYtSyncUri
+            else -> null
+        }
         // Desktop QR sender needs a confirmed YouTube session, linked/ready Connect with a device id, and a callback.
         val gatedShowYtSyncQr: (() -> Unit)? = if (desktop != null) {
             if (desktop.account.signedIn && connect != null && connectUi.linked && connectUi.ready &&
@@ -333,8 +350,6 @@ fun App(
         } else if (signInAllowed && connectAllowed) {
             onShowYtSyncQr
         } else null
-        val qrSyncAllowed = gatedQrYouTubeSync != null
-        val showYtQrAllowed = gatedShowYtSyncQr != null
         PlatformSystemBars(dark = x.dark)
         // A new language: YouTube texts must be fetched again (hl), so the page cache starts over.
         val cache = remember(Lang.current) { PageCache() }
@@ -382,18 +397,24 @@ fun App(
         var showQueue by remember { mutableStateOf(false) }
         val catalogUri = LocalUriHandler.current
         var showDevices by remember { mutableStateOf(false) }
-        var showQrSyncSheet by remember { mutableStateOf(false) }
-        var showYtSyncQr by remember { mutableStateOf(false) }
+        var showLinkByQrDialog by remember { mutableStateOf(false) }
+        var showShareLinkQr by remember { mutableStateOf(false) }
+        var sharePairCode by remember { mutableStateOf<String?>(null) }
+        var sharePairExpiresTs by remember { mutableStateOf<Long?>(null) }
+        var sharePairBusy by remember { mutableStateOf(false) }
+        var sharePairError by remember { mutableStateOf<String?>(null) }
+        var shareExpectYt by remember { mutableStateOf(false) }
+        var shareStaleYtFingerprint by remember { mutableStateOf<String?>(null) }
+        var shareNowMs by remember { mutableLongStateOf(0L) }
+        var sharePairRequestGeneration by remember { mutableLongStateOf(0L) }
+        var sharePairJob by remember { mutableStateOf<Job?>(null) }
         // Long-press actions of a song or a card.
         var songActions by remember { mutableStateOf<SongActionTarget?>(null) }
         var tileActions by remember { mutableStateOf<Tile?>(null) }
-        var qrAutoLaunch by remember { mutableStateOf(false) }
         fun openDesktopAccount() {
             expanded = false
             showQueue = false
             showDevices = false
-            showQrSyncSheet = false
-            qrAutoLaunch = false
             songActions = null
             tileActions = null
             catalogHistory.clear()
@@ -471,18 +492,33 @@ fun App(
             route = previous?.first ?: Route(route.from)
             if (previous?.second == true && ui.current != null) expanded = true
         }
-        // Closing the QR sheet ends the offer: its key never outlives the code on screen.
-        fun closeYtSyncQr() {
-            if (!showYtSyncQr) return
-            showYtSyncQr = false
+        // Closing the sender dialog ends the offer: its key never outlives the code on screen.
+        fun closeShareLinkQr() {
+            sharePairRequestGeneration += 1
+            sharePairJob?.cancel()
+            sharePairJob = null
+            sharePairBusy = false
+            if (!showShareLinkQr) return
+            showShareLinkQr = false
+            sharePairCode = null
+            sharePairExpiresTs = null
+            sharePairError = null
+            shareStaleYtFingerprint = null
+            shareExpectYt = false
             onCloseYtSyncQr?.invoke()
         }
-        PlatformBackHandler(enabled = showQrSyncSheet && qrSyncAllowed) { showQrSyncSheet = false }
-        PlatformBackHandler(enabled = !(showQrSyncSheet && qrSyncAllowed) && showDevices && connectAllowed) { showDevices = false }
-        PlatformBackHandler(enabled = !(showQrSyncSheet && qrSyncAllowed) && !(showDevices && connectAllowed) && showYtSyncQr && showYtQrAllowed) { closeYtSyncQr() }
+        fun closeLinkByQr() {
+            showLinkByQrDialog = false
+        }
+        PlatformBackHandler(enabled = showLinkByQrDialog && connectAllowed) { closeLinkByQr() }
+        PlatformBackHandler(enabled = !(showLinkByQrDialog && connectAllowed) && showShareLinkQr) { closeShareLinkQr() }
         PlatformBackHandler(
-            enabled = !(showQrSyncSheet && qrSyncAllowed) && !(showDevices && connectAllowed) &&
-                !(showYtSyncQr && showYtQrAllowed) && route.page == Page.COLLECTION && !expanded,
+            enabled = !(showLinkByQrDialog && connectAllowed) && !showShareLinkQr &&
+                showDevices && connectAllowed,
+        ) { showDevices = false }
+        PlatformBackHandler(
+            enabled = !(showLinkByQrDialog && connectAllowed) && !showShareLinkQr &&
+                !(showDevices && connectAllowed) && route.page == Page.COLLECTION && !expanded,
         ) { leaveCollection() }
 
         val toasts = remember { mutableStateListOf<ToastMsg>() }
@@ -505,6 +541,71 @@ fun App(
             }
         }
         val appScope = rememberCoroutineScope()
+        fun requestSharePairCode(client: ConnectClient) {
+            sharePairJob?.cancel()
+            sharePairRequestGeneration += 1
+            val generation = sharePairRequestGeneration
+            val authGeneration = client.authorizationGeneration()
+            sharePairBusy = true
+            sharePairError = null
+            sharePairJob = appScope.launch {
+                try {
+                    Telemetry.log("connect_pair_create", source = "CONNECT", label = "attempt")
+                    client.createPairCode().fold(
+                        onSuccess = { code ->
+                            Telemetry.log("connect_pair_create", source = "CONNECT", label = "ok")
+                            if (showShareLinkQr && generation == sharePairRequestGeneration &&
+                                connect === client && client.isAuthorizationCurrent(authGeneration)
+                            ) {
+                                sharePairCode = code
+                                sharePairExpiresTs = client.ui.value.pairExpiresTs
+                                shareNowMs = client.serverNowMs()
+                            }
+                        },
+                        onFailure = { err ->
+                            Telemetry.log("connect_pair_create", source = "CONNECT", label = "failed", payload = buildJsonObject {
+                                put("code", connectErrorTag(err))
+                            })
+                            if (showShareLinkQr && generation == sharePairRequestGeneration && connect === client) {
+                                sharePairError = connectErrorText(err, Lang.isRu)
+                            }
+                        },
+                    )
+                } finally {
+                    if (generation == sharePairRequestGeneration) {
+                        sharePairBusy = false
+                        sharePairJob = null
+                    }
+                }
+            }
+        }
+        fun openLinkByQr() {
+            if (connect != null && connectAllowed) showLinkByQrDialog = true
+        }
+        fun openShareLinkQr() {
+            val client = connect ?: return
+            if (!connectAllowed || !connectUi.linked || !connectUi.ready) return
+            val expectYt = accountSignedIn && gatedShowYtSyncQr != null
+            shareExpectYt = expectYt
+            shareStaleYtFingerprint = ytSyncOffer.uri?.let { sha256Hex(it) }
+            sharePairCode = null
+            sharePairExpiresTs = null
+            sharePairError = null
+            shareNowMs = client.serverNowMs()
+            showShareLinkQr = true
+            requestSharePairCode(client)
+            if (expectYt) gatedShowYtSyncQr?.invoke()
+        }
+        fun refreshShareLinkQr() {
+            val client = connect ?: return
+            if (!showShareLinkQr) return
+            sharePairCode = null
+            sharePairExpiresTs = null
+            sharePairError = null
+            shareStaleYtFingerprint = ytSyncOffer.uri?.let { sha256Hex(it) }
+            requestSharePairCode(client)
+            if (shareExpectYt) (onRefreshYtSyncQr ?: gatedShowYtSyncQr)?.invoke()
+        }
         // Desktop: one shared like/media/warm owner for every visible track copy, recreated per confirmed session.
         val trackInteractions: TrackInteractions? = if (desktop != null) {
             remember(player, appScope, accountSignedIn, sessionGeneration) {
@@ -528,67 +629,39 @@ fun App(
         DisposableEffect(trackInteractions) {
             onDispose { trackInteractions?.close() }
         }
-        suspend fun runQuickGoogleQrSignIn(): Boolean {
-            val c = connect ?: return false
-            val picker = gatedGoogleSignIn ?: return false
-            // Capture both the immutable client and its sign-out generation before requesting the challenge; both
-            // must stay current through picker completion and the terminal auth commit.
-            val authGeneration = c.authorizationGeneration()
-            if (!c.isAuthorizationCurrent(authGeneration)) return false
-            val ch = c.requestAuthChallenge("sign_in").getOrElse { err ->
-                pushToast(err.message ?: tr("Нет связи с сервером", "No connection to the server"), ToastKind.ERROR)
-                return false
+        LaunchedEffect(connectAllowed) {
+            if (!connectAllowed) {
+                showDevices = false
+                showLinkByQrDialog = false
+                closeShareLinkQr()
             }
-            if (!c.isAuthorizationCurrent(authGeneration)) return false
-            val tok = picker(ch).getOrElse { err ->
-                val msg = err.message ?: tr("Ошибка входа", "Sign-in error")
-                if (msg != tr("Вход отменён", "Sign-in cancelled")) pushToast(msg, ToastKind.ERROR)
-                return false
-            }
-            if (!c.isAuthorizationCurrent(authGeneration)) return false
-            val res = c.signInGoogle(tok, ch, expectedAuthGeneration = authGeneration)
-            if (res.isFailure) {
-                pushToast(res.exceptionOrNull()?.message ?: tr("Ошибка входа", "Sign-in error"), ToastKind.ERROR)
-                return false
-            }
-            if (!yt.signedIn.value) {
-                if (gatedQrYouTubeSync != null) {
-                    qrAutoLaunch = true
-                    showQrSyncSheet = true
-                } else {
-                    gatedYouTubeSignIn?.invoke()
-                }
-            }
-            return true
         }
-        LaunchedEffect(connect, gatedGoogleSignIn, signInAllowed, connectAllowed) {
-            // Desktop never auto-opens a browser: the legacy Quick sign-in flow is kept for legacy callers only.
-            if (desktop == null && signInAllowed && connectAllowed && connect != null && gatedGoogleSignIn != null &&
-                !connect.ui.value.linked && !yt.signedIn.value &&
-                prefs.get("connect.manual.unlink") != "1"
+        LaunchedEffect(showShareLinkQr, connectUi.linked, connectUi.ready, shareExpectYt, gatedShowYtSyncQr) {
+            if (showShareLinkQr && (!connectAllowed || !connectUi.linked || !connectUi.ready ||
+                    (shareExpectYt && gatedShowYtSyncQr == null))
             ) {
-                runQuickGoogleQrSignIn()
+                closeShareLinkQr()
             }
         }
-        LaunchedEffect(connectAllowed, qrSyncAllowed, showYtQrAllowed) {
-            if (!connectAllowed) showDevices = false
-            if (!qrSyncAllowed && showQrSyncSheet) {
-                showQrSyncSheet = false
-                qrAutoLaunch = false
-            }
-            if (!showYtQrAllowed && showYtSyncQr) closeYtSyncQr()
-        }
-        // The offer sheet closes/cancels on a finished ACK, session replacement and window disposal too.
+        // The sender dialog closes/cancels on a finished ACK, session replacement and window disposal too.
         LaunchedEffect(ytSyncOffer.done) {
-            if (ytSyncOffer.done && showYtSyncQr) closeYtSyncQr()
+            if (ytSyncOffer.done && showShareLinkQr) closeShareLinkQr()
         }
         LaunchedEffect(accountSignedIn, sessionGeneration) {
-            if (showYtSyncQr) closeYtSyncQr()
+            if (showShareLinkQr) closeShareLinkQr()
         }
-        val showYtQrOpen by rememberUpdatedState(showYtSyncQr)
-        val closeYtSyncOffer by rememberUpdatedState(onCloseYtSyncQr)
+        LaunchedEffect(showShareLinkQr, sharePairCode, sharePairExpiresTs) {
+            val c = connect ?: return@LaunchedEffect
+            if (!showShareLinkQr || sharePairExpiresTs == null) return@LaunchedEffect
+            while (true) {
+                shareNowMs = c.serverNowMs()
+                delay(1_000)
+            }
+        }
+        val shareOpen by rememberUpdatedState(showShareLinkQr)
+        val closeShareOffer by rememberUpdatedState(onCloseYtSyncQr)
         DisposableEffect(Unit) {
-            onDispose { if (showYtQrOpen) closeYtSyncOffer?.invoke() }
+            onDispose { if (shareOpen) closeShareOffer?.invoke() }
         }
         LaunchedEffect(Unit) {
             player.toasts.collect { msg -> pushToast(msg) }
@@ -598,8 +671,8 @@ fun App(
         val haze = rememberHazeState()
         val chrome = remember { ChromeState() }
         PlatformBackHandler(
-            enabled = !(showQrSyncSheet && qrSyncAllowed) && !(showDevices && connectAllowed) &&
-                !(showYtSyncQr && showYtQrAllowed) && expanded,
+            enabled = !(showLinkByQrDialog && connectAllowed) && !showShareLinkQr &&
+                !(showDevices && connectAllowed) && expanded,
         ) { expanded = false }
         LaunchedEffect(ui.current) {
             if (ui.current == null) {
@@ -685,12 +758,13 @@ fun App(
                         // handle their own Escape. While any modal is open, transport/navigation shortcuts are not
                         // intercepted; Escape first closes the topmost layer and only then blurs input / goes back.
                         val sheetOpen = songActions != null || tileActions != null ||
-                            (showQueue && !expandedLayout) || (showDevices && connect != null && connectAllowed) ||
-                            (showQrSyncSheet && gatedQrYouTubeSync != null) ||
-                            showYtSyncQr
+                            (showQueue && !expandedLayout) ||
+                            (showDevices && connect != null && connectAllowed)
                         val dialogOpen = focusModuleUndecided ||
                             (focusModelOffer != null && (capSnapshot == null || focusModuleOn)) ||
-                            (connectAllowed && connectUi.pendingPairConfirm != null)
+                            (connectAllowed && connectUi.pendingPairConfirm != null) ||
+                            (connectAllowed && showLinkByQrDialog) ||
+                            showShareLinkQr
                         val modalOpen = sheetOpen || dialogOpen
                         val fullPlayerOpen = expanded && ui.current != null && !expandedLayout
                         val canGoBack = route.page == Page.COLLECTION && !sheetOpen && !dialogOpen
@@ -700,8 +774,8 @@ fun App(
                                 tileActions != null -> tileActions = null
                                 showQueue && !expandedLayout -> showQueue = false
                                 showDevices && connect != null && connectAllowed -> showDevices = false
-                                showQrSyncSheet && gatedQrYouTubeSync != null -> { showQrSyncSheet = false; qrAutoLaunch = false }
-                                showYtSyncQr -> closeYtSyncQr()
+                                showShareLinkQr -> closeShareLinkQr()
+                                showLinkByQrDialog -> closeLinkByQr()
                                 expanded && ui.current != null && !expandedLayout -> expanded = false
                                 else -> Unit // a dialog window handles its own Escape
                             }
@@ -908,13 +982,8 @@ fun App(
                                     ui = ui,
                                     open = ::open,
                                     onYouTubeSignIn = gatedYouTubeSignIn,
+                                    onOpenLinkByQr = if (connect != null && connectAllowed) ({ openLinkByQr() }) else null,
                                     connectLinked = connectUi.linked,
-                                    onQrSyncClick = if (gatedQrYouTubeSync != null) {
-                                        { qrAutoLaunch = true; showQrSyncSheet = true }
-                                    } else null,
-                                    onQuickSignIn = if (desktop == null && connect != null && gatedGoogleSignIn != null && gatedQrYouTubeSync != null) {
-                                        { appScope.launch { runQuickGoogleQrSignIn() } }
-                                    } else null,
                                     onOpenArtist = openArtistFromPage,
                                     onCandidatesDiscovered = onCandidatesDiscovered,
                                     onSongLongPress = { songActions = SongActionTarget(it) },
@@ -961,10 +1030,8 @@ fun App(
                                     onAutoCheckUpdate = if (updates != null && updatesAllowed) { { Telemetry.log("update_check", source = "SETTINGS", label = "auto"); updates.checkNow(false) } } else null,
                                     connect, connectUi, gatedGoogleSignIn,
                                     accountSignedIn, gatedYouTubeSignIn, onYouTubeSignOut,
-                                    onQrYouTubeSync = gatedQrYouTubeSync,
-                                    onOpenQrSync = if (gatedQrYouTubeSync != null) {
-                                        { qrAutoLaunch = true; showQrSyncSheet = true }
-                                    } else null,
+                                    onOpenLinkByQr = if (connect != null && connectAllowed) ({ openLinkByQr() }) else null,
+                                    onOpenShareLinkQr = if (connect != null && connectAllowed) ({ openShareLinkQr() }) else null,
                                     onToast = { msg -> pushToast(msg) },
                                     onCopyText = copyText,
                                     developerMode = developerMode,
@@ -1034,9 +1101,6 @@ fun App(
                                     onPlayHistory = { tid, title ->
                                         player.playSong(Song(tid, title), SelectionMeta(source = ChoiceSource.HISTORY))
                                     },
-                                    onOpenYtSyncQr = if (gatedShowYtSyncQr != null) {
-                                        { gatedShowYtSyncQr(); showYtSyncQr = true }
-                                    } else null,
                                     language = language,
                                     onLanguage = {
                                         Telemetry.log("setting_language", source = "SETTINGS", payload = buildJsonObject {
@@ -1270,22 +1334,38 @@ fun App(
                             onToast = { msg -> pushToast(msg) },
                         )
                     }
-                    if (showQrSyncSheet && gatedQrYouTubeSync != null) {
-                        YtSyncSheet(
-                            autoLaunch = qrAutoLaunch,
-                            onQrSync = gatedQrYouTubeSync,
-                            onBrowserSignIn = if (gatedYouTubeSignIn != null) {
-                                { showQrSyncSheet = false; qrAutoLaunch = false; gatedYouTubeSignIn() }
-                            } else null,
-                            onClose = { showQrSyncSheet = false; qrAutoLaunch = false },
+                    if (showLinkByQrDialog && connectAllowed && connect != null) {
+                        LinkByQrDialog(
+                            connect = connect,
+                            connectUi = connectUi,
+                            ytSignedIn = accountSignedIn,
+                            signInAllowed = signInAllowed,
+                            ytSyncAllowed = ytSyncAllowed,
+                            onGoogleSignIn = gatedGoogleSignIn,
+                            onYouTubeSignIn = gatedYouTubeSignIn,
+                            onReceiveYtSyncUri = gatedReceiveYtSyncUri,
+                            sessionGeneration = sessionGeneration,
+                            onDismiss = { showLinkByQrDialog = false },
                             onToast = { msg -> pushToast(msg) },
+                            hostOwnsYtToast = desktop != null,
                         )
                     }
-                    if (showYtSyncQr && gatedShowYtSyncQr != null) {
-                        YtSyncShowSheet(
-                            offer = ytSyncOffer,
-                            onRefresh = { onRefreshYtSyncQr?.invoke() },
-                            onClose = ::closeYtSyncQr,
+                    if (showShareLinkQr && connect != null) {
+                        val pairRemainingSec = sharePairExpiresTs?.takeIf { it > 0L }?.let {
+                            ((it - shareNowMs).coerceAtLeast(0L)) / 1000L
+                        }
+                        ShareLinkQrDialog(
+                            pairCode = sharePairCode,
+                            pairRemainingSec = pairRemainingSec,
+                            ytOffer = ytSyncOffer,
+                            expectYtSync = shareExpectYt,
+                            staleYtFingerprint = shareStaleYtFingerprint,
+                            pairBusy = sharePairBusy,
+                            pairError = sharePairError,
+                            desktopMode = desktop != null,
+                            onRefresh = { refreshShareLinkQr() },
+                            onClose = { closeShareLinkQr() },
+                            onCopyText = copyText,
                         )
                     }
                     // A missing Focus model: the whole app asks once, at the root, before anything is downloaded.
@@ -1296,6 +1376,9 @@ fun App(
                     if (connectAllowed) connectUi.pendingPairConfirm?.let { req ->
                         val pairClient = connect
                         PairConfirmDialog(req) { approve ->
+                            if (!approve) {
+                                if (showShareLinkQr) closeShareLinkQr() else onCloseYtSyncQr?.invoke()
+                            }
                             pairClient?.let { c ->
                                 appScope.launch {
                                     // Carry the exact pending request instance as the opaque identity so a delayed

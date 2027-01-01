@@ -25,9 +25,21 @@ class QrSyncTest {
         assertEquals("sid_99", parsed.sid)
         assertContentEquals(key, parsed.key)
 
+        // Combined sender QR and the alias host carry the same E2EE payload; the extra c= pair code is ignored.
+        val combined = parseYtSyncUri("xmusic://yt-sync?d=d_pc1&s=sid_99&k=$keyB64&c=123456")
+        assertNotNull(combined)
+        assertEquals("d_pc1", combined.deviceId)
+        assertEquals("sid_99", combined.sid)
+        assertContentEquals(key, combined.key)
+        val link = parseYtSyncUri("xmusic://link?c=123456&d=d_pc1&s=sid_99&k=$keyB64")
+        assertNotNull(link)
+        assertEquals("d_pc1", link.deviceId)
+        assertContentEquals(key, link.key)
+
         assertNull(parseYtSyncUri("https://example.com/?d=a&s=b&k=$keyB64"))
         assertNull(parseYtSyncUri("xmusic://yt-sync?d=d_pc1&s=sid_99&k=short"))
         assertNull(parseYtSyncUri("xmusic://yt-sync?s=sid_99&k=$keyB64"))
+        assertNull(parseYtSyncUri("xmusic://link?d=d_pc1&s=sid_99"))
     }
 
     @Test

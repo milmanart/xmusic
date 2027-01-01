@@ -1185,9 +1185,8 @@ fun LibraryPage(
     ui: PlayerUi,
     open: (Tile) -> Unit,
     onYouTubeSignIn: (() -> Unit)? = null,
+    onOpenLinkByQr: (() -> Unit)? = null,
     connectLinked: Boolean = false,
-    onQrSyncClick: (() -> Unit)? = null,
-    onQuickSignIn: (() -> Unit)? = null,
     onOpenArtist: ((String, String) -> Unit)? = null,
     onCandidatesDiscovered: ((List<RecommendationCandidate>) -> Unit)? = null,
     onSongLongPress: ((Song) -> Unit)? = null,
@@ -1419,27 +1418,32 @@ fun LibraryPage(
                         }
                     } else Card(tr("Войдите в аккаунт", "Sign in to your account")) {
                         StatusLine(
-                            if (connectLinked) tr("Отсканируйте QR на ПК или войдите в браузере, чтобы подтянуть библиотеку и рекомендации.",
-                                "Scan the QR code on your PC or sign in in the browser to load your library and recommendations.")
-                            else tr("Войдите через Google, чтобы подтянуть личные рекомендации, плейлисты и синхронизацию с ПК.",
-                                "Sign in with Google to load your personal recommendations, playlists and PC sync.")
+                            if (onOpenLinkByQr != null) {
+                                if (connectLinked) tr(
+                                    "Отсканируйте QR-код на другом устройстве, чтобы подтянуть библиотеку и рекомендации.",
+                                    "Scan the QR code on another device to load your library and recommendations.",
+                                ) else tr(
+                                    "Привяжите устройство по QR, чтобы подтянуть личные рекомендации, плейлисты и синхронизацию с ПК.",
+                                    "Link this device by QR to load your personal recommendations, playlists and PC sync.",
+                                )
+                            } else {
+                                tr(
+                                    "Войдите через Google, чтобы подтянуть личные рекомендации, плейлисты и синхронизацию с ПК.",
+                                    "Sign in with Google to load your personal recommendations, playlists and PC sync.",
+                                )
+                            }
                         )
-                        if (connectLinked && onQrSyncClick != null) {
+                        if (onOpenLinkByQr != null) {
                             Spacer(Modifier.height(14.dp))
-                            Btn(tr("Сканировать QR с ПК", "Scan QR from PC"), null, primary = true) { onQrSyncClick() }
-                            if (onYouTubeSignIn != null) {
-                                Spacer(Modifier.height(10.dp))
-                                Btn(tr("Войти в браузере", "Sign in in browser"), XIcons.User, primary = false) { onYouTubeSignIn() }
-                            }
-                        } else {
-                            if (onYouTubeSignIn != null) {
-                                Spacer(Modifier.height(14.dp))
-                                Btn(tr("Войти через Google", "Sign in with Google"), XIcons.User, primary = true) { onYouTubeSignIn() }
-                            }
-                            if (onQuickSignIn != null) {
-                                Spacer(Modifier.height(10.dp))
-                                Btn(tr("Быстрый вход (аккаунт + QR)", "Quick sign-in (account + QR)"), null, primary = onYouTubeSignIn == null) { onQuickSignIn() }
-                            }
+                            Btn(
+                                tr("Привязать по QR", "Link by QR"),
+                                null,
+                                primary = true,
+                                modifier = Modifier.testTag("library-link-qr"),
+                            ) { onOpenLinkByQr() }
+                        } else if (onYouTubeSignIn != null) {
+                            Spacer(Modifier.height(14.dp))
+                            Btn(tr("Войти через Google", "Sign in with Google"), XIcons.User, primary = true) { onYouTubeSignIn() }
                         }
                     }
                 }
@@ -1732,7 +1736,7 @@ fun SettingsPage(theme: String, onTheme: (String) -> Unit, quality: Quality, onQ
                  connect: ConnectClient? = null, connectUi: ConnectUi = ConnectUi(),
                  onGoogleSignIn: (suspend (nonce: String?) -> Result<String>)? = null,
                  ytSignedIn: Boolean = false, onYouTubeSignIn: (() -> Unit)? = null, onYouTubeSignOut: (() -> Unit)? = null,
-                 onQrYouTubeSync: (suspend () -> Result<Unit>)? = null, onOpenQrSync: (() -> Unit)? = null,
+                 onOpenLinkByQr: (() -> Unit)? = null, onOpenShareLinkQr: (() -> Unit)? = null,
                  onToast: (String) -> Unit = {},
                  onCopyText: ((String) -> Unit)? = null,
                  developerMode: Boolean,
@@ -1749,7 +1753,6 @@ fun SettingsPage(theme: String, onTheme: (String) -> Unit, quality: Quality, onQ
                  deviceName: String = "",
                  onDeviceNameSave: ((String) -> Unit)? = null,
                  onPlayHistory: ((String, String) -> Unit)? = null,
-                 onOpenYtSyncQr: (() -> Unit)? = null,
                  language: String = "system",
                  onLanguage: (String) -> Unit = {},
                  downloads: Downloads? = null,
@@ -1814,8 +1817,8 @@ fun SettingsPage(theme: String, onTheme: (String) -> Unit, quality: Quality, onQ
                                         ytSignedIn = ytSignedIn,
                                         onYouTubeSignIn = onYouTubeSignIn,
                                         onYouTubeSignOut = onYouTubeSignOut,
-                                        onQrYouTubeSync = onQrYouTubeSync,
-                                        onOpenQrSync = onOpenQrSync,
+                                        onOpenLinkByQr = onOpenLinkByQr,
+                                        onOpenShareLinkQr = onOpenShareLinkQr,
                                         onToast = onToast,
                                         onCopyText = onCopyText,
                                         focusHost = focusHost,
@@ -1824,7 +1827,6 @@ fun SettingsPage(theme: String, onTheme: (String) -> Unit, quality: Quality, onQ
                                         deviceName = deviceName,
                                         onDeviceNameSave = onDeviceNameSave,
                                         onPlayHistory = onPlayHistory,
-                                        onOpenYtSyncQr = onOpenYtSyncQr,
                                         capabilities = capabilities,
                                         focusModuleOn = focusModuleOn,
                                         desktopAccount = desktop?.account,
@@ -1851,7 +1853,6 @@ fun SettingsPage(theme: String, onTheme: (String) -> Unit, quality: Quality, onQ
                                                 account = desktop.account,
                                                 connectUi = connectUi,
                                                 state = capabilities[FeatureKey.YOUTUBE_SIGN_IN],
-                                                onShowQr = onOpenYtSyncQr,
                                                 onToast = onToast,
                                             )
                                         }
@@ -1882,7 +1883,6 @@ fun SettingsPage(theme: String, onTheme: (String) -> Unit, quality: Quality, onQ
                                         account = desktop.account,
                                         connectUi = connectUi,
                                         state = capabilities?.get(FeatureKey.YOUTUBE_SIGN_IN) ?: FeatureState.Unknown,
-                                        onShowQr = onOpenYtSyncQr,
                                         onToast = onToast,
                                     )
                                     if (focusHost.enabled) {

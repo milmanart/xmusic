@@ -157,4 +157,48 @@ class YtSessionPublicationGateTest {
         assertFalse(saveThread.isAlive)
         assertFalse(readThread.isAlive)
     }
+    @Test
+    fun qrSaveAtEpochRejectsStaleSessionWithoutMutatingPublishedState() {
+        var epoch = 5L
+        var diskCookie: String? = "OLD"
+        var ramCookie: String? = "OLD"
+        var sanitizedCalls = 0
+        val gate = YtSessionPublicationGate(
+            catalogGeneration = { 1L },
+            currentEpoch = { epoch },
+            currentCookie = { diskCookie },
+            setCookie = { ramCookie = it },
+            persistSave = { raw ->
+                diskCookie = raw
+                true
+            },
+            persistClear = {
+                diskCookie = null
+                true
+            },
+            recoveryRequired = { false },
+            sanitize = {
+                sanitizedCalls++
+                it
+            },
+            onEpochPublished = { epoch += 1 },
+        )
+        // A login/logout advanced the epoch while the QR receiver awaited the sender's sealed response.
+        epoch = 6L
+        assertNull(gate.saveAtEpoch("NEW", 5L))
+        assertEquals("OLD", diskCookie)
+        assertEquals("OLD", ramCookie)
+        assertEquals(6L, epoch)
+        assertEquals(0, sanitizedCalls)
+        assertNull(gate.cookieForEpoch(5L))
+
+        // Current epoch is accepted atomically and publishes the new cookie + epoch.
+        assertIs<YtSessionSaveResult.Saved>(gate.saveAtEpoch("NEW", 6L))
+        assertEquals("NEW", diskCookie)
+        assertEquals("NEW", ramCookie)
+        assertEquals(7L, epoch)
+        assertEquals(1, sanitizedCalls)
+        assertEquals("NEW", gate.cookieForEpoch(7L))
+    }
+
 }

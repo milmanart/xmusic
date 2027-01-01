@@ -327,8 +327,20 @@ class DesktopYtSyncTest {
         assertEquals(offer.sid, parsed.sid)
         assertTrue(offer.key.contentEquals(parsed.key))
         assertEquals(32, parsed.key.size)
+
+        // Combined sender QR: extra c= pairing code is ignored by the E2EE parser; link alias host is accepted.
+        val keyB64 = Base64.getUrlEncoder().withoutPadding().encodeToString(offer.key)
+        val combined = assertNotNull(parseYtSyncUri("xmusic://yt-sync?d=pc1&s=${offer.sid}&k=$keyB64&c=123456"))
+        assertEquals("pc1", combined.deviceId)
+        assertEquals(offer.sid, combined.sid)
+        assertTrue(offer.key.contentEquals(combined.key))
+        val link = assertNotNull(parseYtSyncUri("xmusic://link?c=654321&d=pc1&s=${offer.sid}&k=$keyB64"))
+        assertEquals("pc1", link.deviceId)
+        assertTrue(offer.key.contentEquals(link.key))
+
         assertNull(parseYtSyncUri("https://example.com"))
         assertNull(parseYtSyncUri("xmusic://yt-sync?d=pc1&s=sid&k=short"))
+        assertNull(parseYtSyncUri("xmusic://link?d=pc1&s=sid"))
     }
 
     @Test

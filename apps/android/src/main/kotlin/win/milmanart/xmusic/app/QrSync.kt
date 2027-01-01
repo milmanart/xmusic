@@ -36,7 +36,7 @@ data class YtSyncPayload(val deviceId: String, val sid: String, val key: ByteArr
 /** Parses `xmusic://yt-sync?d=<pc_device_id>&s=<sid>&k=<base64url_32B>` scanned from the PC QR modal. */
 fun parseYtSyncUri(raw: String): YtSyncPayload? = runCatching {
     val uri = URI(raw.trim())
-    if (uri.scheme != "xmusic" || uri.host != "yt-sync") return null
+    if (uri.scheme != "xmusic" || (uri.host != "yt-sync" && uri.host != "link")) return null
     val query = uri.rawQuery ?: return null
     val params = LinkedHashMap<String, String>()
     for (part in query.split('&')) {
@@ -223,7 +223,12 @@ private fun verifyLive(app: XMusicApp, payload: YtSyncPayload, myDid: String, ti
 /** Scans a PC `xmusic://yt-sync` QR code, pulls E2E-encrypted YouTube Music cookies, and saves them locally. */
 suspend fun scanAndSyncYouTube(activity: ComponentActivity, app: XMusicApp): Result<Unit> {
     val raw = scanQrCode(activity).getOrElse { return Result.failure(it) }
-    val payload = parseYtSyncUri(raw)
+    return syncYouTubeFromUri(raw, app)
+}
+
+/** Pulls E2E-encrypted YouTube Music cookies from an already-scanned QR URI and saves them locally. */
+suspend fun syncYouTubeFromUri(rawUri: String, app: XMusicApp): Result<Unit> {
+    val payload = parseYtSyncUri(rawUri)
         ?: return Result.failure(IllegalStateException(notXmusicMessage()))
     var gotRes = false
     return try {
@@ -235,6 +240,7 @@ suspend fun scanAndSyncYouTube(activity: ComponentActivity, app: XMusicApp): Res
         val ticket = app.connect.syncSession.value
             ?: throw YtSyncReceiveFailure("not_ready", receiveFailureMessage())
         if (!app.connect.isCurrent(ticket)) throw YtSyncReceiveFailure("stale", receiveFailureMessage())
+        val ytEpoch = app.ytSessionEpoch
         val challengeBytes = ByteArray(16).also { SecureRandom().nextBytes(it) }
         val challenge = Base64.getUrlEncoder().withoutPadding().encodeToString(challengeBytes)
         val response = app.connect.requestYtSync(payload.deviceId, payload.sid, challenge)
@@ -243,7 +249,9 @@ suspend fun scanAndSyncYouTube(activity: ComponentActivity, app: XMusicApp): Res
         verifyLive(app, payload, myDid, ticket)
         val cookie = decryptYtSync(payload.key, payload.sid, payload.deviceId, myDid, challenge, nonce, ct)
         verifyLive(app, payload, myDid, ticket)
-        if (!app.saveYouTubeCookie(cookie)) {
+        val saved = app.saveYouTubeCookieAtEpoch(cookie, ytEpoch)
+            ?: throw YtSyncReceiveFailure("stale", receiveFailureMessage())
+        if (!saved) {
             throw YtSyncReceiveFailure("save_failed", tr("Не удалось сохранить сессию в хранилище", "Could not save session to storage"))
         }
         app.connect.sendYtSyncAck(payload.deviceId, payload.sid, ok = true)

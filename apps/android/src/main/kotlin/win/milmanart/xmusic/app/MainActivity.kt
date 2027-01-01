@@ -2,12 +2,14 @@ package win.milmanart.xmusic.app
 
 import android.Manifest
 import android.content.ClipData
+import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.AudioManager
 import android.os.Build
 import android.os.Bundle
+import android.os.PersistableBundle
 import android.view.KeyEvent
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -392,7 +394,7 @@ class MainActivity : ComponentActivity() {
                         )
                     }
                 },
-                onQrYouTubeSync = { scanAndSyncYouTube(this@MainActivity, app) },
+                onReceiveYtSyncUri = { raw -> syncYouTubeFromUri(raw, app) },
                 ytSyncOffer = ytSyncOffer,
                 onShowYtSyncQr = {
                     Telemetry.log("yt_qr_host_show", source = "CONNECT")
@@ -409,7 +411,13 @@ class MainActivity : ComponentActivity() {
                 onCopyText = { text ->
                     val clipboard = getSystemService(ClipboardManager::class.java)
                     runCatching {
-                        clipboard?.setPrimaryClip(ClipData.newPlainText("xMusic", text))
+                        val clip = ClipData.newPlainText("xMusic", text)
+                        if (Build.VERSION.SDK_INT >= 33) {
+                            clip.description.extras = PersistableBundle().apply {
+                                putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+                            }
+                        }
+                        clipboard?.setPrimaryClip(clip)
                         clipboard != null
                     }.getOrDefault(false)
                 },
