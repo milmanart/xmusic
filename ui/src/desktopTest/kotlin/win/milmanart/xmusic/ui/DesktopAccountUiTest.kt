@@ -27,6 +27,7 @@ import androidx.compose.ui.test.pressKey
 import androidx.compose.ui.test.runDesktopComposeUiTest
 import androidx.compose.ui.text.font.FontFamily
 import io.ktor.client.HttpClient
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import win.milmanart.xmusic.Lang
 import win.milmanart.xmusic.audio.AudioEngine
@@ -48,12 +49,16 @@ import win.milmanart.xmusic.innertube.Quality
 import win.milmanart.xmusic.innertube.YouTubeAccountInfo
 import win.milmanart.xmusic.player.Player
 import win.milmanart.xmusic.innertube.InnerTube
+import win.milmanart.xmusic.qr.buildCombinedLinkQrUri
+import win.milmanart.xmusic.qr.sha256Hex
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
 @OptIn(ExperimentalTestApi::class)
 class DesktopAccountUiTest {
+    private val key = "A".repeat(43)
+    private fun ytUri(did: String = "first") = "xmusic://yt-sync?d=$did&s=sid&k=$key"
 
     @Test
     fun googleWorksWithoutYoutubeAndNeverAutolaunches() = runDesktopComposeUiTest(width = 900, height = 1600) {
@@ -111,29 +116,116 @@ class DesktopAccountUiTest {
             }
             waitForIdle()
 
-            // Google Connect button exists although YOUTUBE_SIGN_IN is disabled and nothing was launched automatically.
-            onNodeWithText("Войти в xMusic Connect через Google").assertIsDisplayed()
+            // Unified receiver button exists although YOUTUBE_SIGN_IN is disabled and nothing auto-launched.
+            onNodeWithTag("account-link-qr").assertIsDisplayed()
+            onAllNodesWithText("Привязать это устройство").assertCountEquals(0)
+            onAllNodesWithText("Сканировать QR с ПК").assertCountEquals(0)
+            onAllNodesWithText("Быстрый вход (аккаунт + QR)").assertCountEquals(0)
+            onAllNodesWithText("Войти в xMusic Connect через Google").assertCountEquals(0)
+            onNodeWithTag("account-share-qr").assertDoesNotExist()
             assertEquals(emptyList(), googleCalls)
             assertEquals(emptyList(), youtubeSignInCalls)
 
-            // Reconnect surfaces (temporarily offline / sign-in required) keep the same unlinked Google action.
+            // Reconnect surfaces (temporarily offline / sign-in required) keep the same unified receiver action.
             runOnUiThread { connectCapability = FeatureState.Unavailable(ReasonCode.SERVICE_UNAVAILABLE) }
             waitForIdle()
-            onNodeWithText("Войти в xMusic Connect через Google").assertIsDisplayed()
-            assertEquals(emptyList(), googleCalls)
+            onNodeWithTag("account-link-qr").assertIsDisplayed()
             runOnUiThread { connectCapability = FeatureState.Unavailable(ReasonCode.SIGN_IN_REQUIRED) }
             waitForIdle()
-            onNodeWithText("Войти в xMusic Connect через Google").assertIsDisplayed()
+            onNodeWithTag("account-link-qr").assertIsDisplayed()
             assertEquals(emptyList(), googleCalls)
             assertEquals(emptyList(), youtubeSignInCalls)
 
-            // OAuth absent: the host notice is shown and pairing controls stay reachable.
+            // Desktop Google OIDC fallback lives inside the unified dialog even when YouTube capability is disabled.
             runOnUiThread { connectCapability = FeatureState.Ready("connect") }
             waitForIdle()
-            onNodeWithText("Свяжите это устройство", substring = true).assertDoesNotExist()
-            onNodeWithText("Привязать это устройство").assertExists()
+            onNodeWithTag("account-link-qr").performClick()
+            waitForIdle()
+            onNodeWithTag("link-qr-dialog").assertIsDisplayed()
+            onNodeWithTag("link-qr-google-fallback").assertIsDisplayed()
+            onNodeWithText("Войти через Google").assertIsDisplayed()
+            onNodeWithTag("link-qr-field").assertIsDisplayed()
+            assertEquals(emptyList(), googleCalls)
+            assertEquals(emptyList(), youtubeSignInCalls)
+            onNodeWithTag("link-qr-cancel").performClick()
+            waitForIdle()
+            onNodeWithTag("link-qr-dialog").assertDoesNotExist()
         } finally {
             kotlinx.coroutines.runBlocking { player.shutdown() }
+            connect.close()
+            http.close()
+            Lang.set(previous)
+        }
+    }
+
+    @Test
+    fun linkByQrButtonOpensUnifiedDialogAndValidatesInput() = runDesktopComposeUiTest(width = 900, height = 1600) {
+        val previous = Lang.current
+        Lang.set("ru")
+        val http = HttpClient()
+        val connect = testConnectClient(http, AccountPrefs())
+        try {
+            var show by mutableStateOf(false)
+            val toasts = mutableListOf<String>()
+            val ui = ConnectUi()
+            setContent {
+                AccountTestTheme {
+                    ConnectSettingsCard(
+                        ui = ui,
+                        connect = connect,
+                        onGoogleSignIn = null,
+                        onOpenLinkByQr = { show = true },
+                        onToast = { toasts.add(it) },
+                        desktopAccount = DesktopAccountUi(),
+                    )
+                    if (show) {
+                        LinkByQrDialog(
+                            connect = connect,
+                            connectUi = ui,
+                            ytSignedIn = false,
+                            signInAllowed = true,
+                            onGoogleSignIn = null,
+                            onYouTubeSignIn = null,
+                            onReceiveYtSyncUri = null,
+                            sessionGeneration = 0L,
+                            onDismiss = { show = false },
+                            onToast = { toasts.add(it) },
+                        )
+                    }
+                }
+            }
+            waitForIdle()
+            onNodeWithTag("account-link-qr").assertExists().performClick()
+            waitForIdle()
+            onNodeWithTag("link-qr-dialog").assertIsDisplayed()
+            onNodeWithText("6 цифр или xmusic://…").assertExists()
+            onAllNodesWithText("Ввести код").assertCountEquals(0)
+            onNodeWithTag("link-qr-submit").assertIsNotEnabled()
+
+            onNodeWithTag("link-qr-field").performTextInput("not-a-qr")
+            waitForIdle()
+            onNodeWithTag("link-qr-submit").assertIsEnabled().performClick()
+            waitForIdle()
+            onNodeWithTag("link-qr-error").assertExists()
+            onNodeWithText("Это не QR-код xMusic").assertExists()
+            onNodeWithTag("link-qr-submit").assertIsNotEnabled()
+
+            onNodeWithTag("link-qr-field").performTextInput("123456")
+            waitForIdle()
+            onNodeWithTag("link-qr-submit").assertIsEnabled()
+            onNodeWithTag("link-qr-field").performKeyInput { pressKey(Key.Escape) }
+            waitForIdle()
+            onNodeWithTag("link-qr-dialog").assertDoesNotExist()
+
+            // Reopen: the draft was cleared and Esc closed the dialog.
+            runOnUiThread { show = true }
+            waitForIdle()
+            onNodeWithTag("link-qr-submit").assertIsNotEnabled()
+            onNodeWithTag("link-qr-cancel").performClick()
+            waitForIdle()
+            onNodeWithTag("link-qr-dialog").assertDoesNotExist()
+            assertTrue(toasts.isEmpty())
+        } finally {
             connect.close()
             http.close()
             Lang.set(previous)
@@ -153,6 +245,7 @@ class DesktopAccountUiTest {
                         ui = ConnectUi(),
                         connect = connect,
                         onGoogleSignIn = null,
+                        onOpenLinkByQr = {},
                         onToast = {},
                         capabilities = CapabilitySnapshot(
                             mapOf(
@@ -166,7 +259,8 @@ class DesktopAccountUiTest {
             }
             waitForIdle()
             onNodeWithText("OAuth не настроен").assertIsDisplayed()
-            onNodeWithText("Привязать это устройство").assertExists()
+            onNodeWithTag("account-link-qr").assertExists()
+            onAllNodesWithText("Привязать это устройство").assertCountEquals(0)
         } finally {
             connect.close()
             http.close()
@@ -260,6 +354,8 @@ class DesktopAccountUiTest {
             // Unknown/false Premium never claims the absence of a subscription; only true shows the badge.
             onAllNodesWithText("Premium").assertCountEquals(0)
             onAllNodesWithText(degraded.message, substring = true).assertCountEquals(1)
+            onNodeWithTag("yt-receive").assertDoesNotExist()
+            onNodeWithTag("yt-send").assertDoesNotExist()
 
             val signOut = onNodeWithText("Выйти из YouTube Music")
             signOut.assertIsDisplayed().performClick()
@@ -292,220 +388,569 @@ class DesktopAccountUiTest {
     }
 
     @Test
-    fun qrDirectionRequiresReadyAndClearsDraft() {
+    fun shareLinkQrDialogShowsCombinedCodeAndCopiesOnDesktopClick() = runDesktopComposeUiTest(width = 900, height = 1600) {
         val previous = Lang.current
         Lang.set("ru")
-        // --- Receive on PC and send from PC conditions ---
-        runDesktopComposeUiTest(width = 900, height = 1800) {
+        try {
+            val copied = mutableListOf<String>()
+            var refreshes = 0
+            var closes = 0
+            setContent {
+                AccountTestTheme {
+                    ShareLinkQrDialog(
+                        pairCode = "123456",
+                        pairRemainingSec = 90L,
+                        ytOffer = YtSyncOfferUi(uri = ytUri("pc-1"), remainingSec = 90),
+                        expectYtSync = true,
+                        pairBusy = false,
+                        pairError = null,
+                        desktopMode = true,
+                        onRefresh = { refreshes++ },
+                        onClose = { closes++ },
+                        onCopyText = { copied.add(it) },
+                    )
+                }
+            }
+            waitForIdle()
+            onNodeWithTag("share-link-qr").assertExists()
+            onNodeWithText("123 456").assertExists()
+            onNodeWithTag("pair-code").performClick()
+            waitForIdle()
+            assertEquals(listOf("123456"), copied)
+            onNodeWithText("Код действует 1:30").assertExists()
+            onNodeWithTag("share-link-refresh").performClick()
+            waitForIdle()
+            assertEquals(1, refreshes)
+            assertEquals(0, closes)
+        } finally {
+            Lang.set(previous)
+        }
+    }
+
+    @Test
+    fun shareLinkQrDialogWaitStateExpiryErrorsAndCopyLink() = runDesktopComposeUiTest(width = 900, height = 1800) {
+        val previous = Lang.current
+        Lang.set("ru")
+        try {
+            var pairCode by mutableStateOf<String?>(null)
+            var pairRemaining by mutableStateOf<Long?>(null)
+            var offer by mutableStateOf(YtSyncOfferUi())
+            var stale by mutableStateOf<String?>(null)
+            var pairBusy by mutableStateOf(false)
+            var pairError by mutableStateOf<String?>(null)
+            val copied = mutableListOf<String>()
+            var refreshes = 0
+            var closes = 0
+            setContent {
+                AccountTestTheme {
+                    ShareLinkQrDialog(
+                        pairCode = pairCode,
+                        pairRemainingSec = pairRemaining,
+                        ytOffer = offer,
+                        expectYtSync = true,
+                        staleYtFingerprint = stale,
+                        pairBusy = pairBusy,
+                        pairError = pairError,
+                        desktopMode = false,
+                        onRefresh = { refreshes++ },
+                        onClose = { closes++ },
+                        onCopyText = { copied.add(it) },
+                    )
+                }
+            }
+            waitForIdle()
+            onNodeWithText("Создаём QR-код…").assertExists()
+            onNodeWithTag("share-link-qr").assertDoesNotExist()
+
+            // Pair code alone is not enough for a combined QR: wait for the YouTube offer too.
+            runOnUiThread {
+                pairCode = "123456"
+                pairRemaining = 60L
+            }
+            waitForIdle()
+            onNodeWithTag("share-link-qr").assertDoesNotExist()
+            onNodeWithText("Создаём QR-код…").assertExists()
+            onNodeWithTag("pair-code").assertExists()
+
+            val uri = ytUri("pc-1")
+            runOnUiThread { offer = YtSyncOfferUi(uri = uri, remainingSec = 45) }
+            waitForIdle()
+            onNodeWithTag("share-link-qr").assertExists()
+            onNodeWithText("Код действует 0:45").assertExists()
+            onNodeWithTag("share-link-copy").assertIsDisplayed().performClick()
+            waitForIdle()
+            assertEquals(listOf(buildCombinedLinkQrUri("123456", uri)), copied)
+
+            // A stale offer URI from before Refresh is never combined with the new pair code.
+            runOnUiThread { stale = sha256Hex(uri) }
+            waitForIdle()
+            onNodeWithTag("share-link-qr").assertDoesNotExist()
+            onNodeWithText("Создаём QR-код…").assertExists()
+            runOnUiThread {
+                stale = null
+                offer = offer.copy(remainingSec = 45)
+            }
+            waitForIdle()
+            onNodeWithTag("share-link-qr").assertExists()
+
+            // min(pairRemaining, ytRemaining) expires the QR even while the pair code is still valid.
+            runOnUiThread { pairRemaining = 0L }
+            waitForIdle()
+            onNodeWithTag("share-link-qr").assertDoesNotExist()
+            onNodeWithText("Код истёк").assertExists()
+            onNodeWithTag("share-link-copy").assertDoesNotExist()
+            onNodeWithTag("share-link-refresh").performClick()
+            waitForIdle()
+            assertEquals(1, refreshes)
+
+            // Error categories are localized; raw host codes never reach the UI.
+            runOnUiThread {
+                pairRemaining = 60L
+                offer = offer.copy(remainingSec = 60, error = "save_failed")
+            }
+            waitForIdle()
+            onNodeWithText("Не удалось получить сессию. Обновите код и повторите попытку").assertExists()
+            onAllNodesWithText("save_failed", substring = true).assertCountEquals(0)
+            onNodeWithTag("share-link-qr").assertDoesNotExist()
+
+            runOnUiThread { offer = offer.copy(error = "not_xmusic") }
+            waitForIdle()
+            onNodeWithText("Это не QR-код xMusic").assertExists()
+            onAllNodesWithText("not_xmusic", substring = true).assertCountEquals(0)
+
+            runOnUiThread { offer = offer.copy(error = "not_linked") }
+            waitForIdle()
+            onNodeWithText("Устройство не привязано").assertExists()
+
+            runOnUiThread { offer = offer.copy(error = "offline") }
+            waitForIdle()
+            onNodeWithText("Нет связи с сервером — попробуйте ещё раз").assertExists()
+
+            runOnUiThread { offer = offer.copy(error = "not_signed_in") }
+            waitForIdle()
+            onNodeWithText("Сначала войдите в YouTube Music").assertExists()
+
+            runOnUiThread { offer = offer.copy(error = null, remainingSec = 0) }
+            waitForIdle()
+            onNodeWithTag("share-link-qr").assertDoesNotExist()
+            onNodeWithText("Код истёк").assertExists()
+
+            runOnUiThread { pairError = "Нет связи с сервером"; pairCode = null }
+            waitForIdle()
+            onNodeWithTag("share-link-error").assertExists()
+            onNodeWithText("Нет связи с сервером").assertExists()
+            runOnUiThread { pairError = null; pairCode = "654321" }
+            waitForIdle()
+
+            runOnUiThread { offer = offer.copy(done = true) }
+            waitForIdle()
+            waitForIdle()
+            assertTrue(closes >= 1)
+        } finally {
+            Lang.set(previous)
+        }
+    }
+
+    @Test
+    fun unifiedLinkReceiveFlowHandlesSelfInvalidFailureCancelAndEsc() = runDesktopComposeUiTest(width = 900, height = 1800) {
+        val previous = Lang.current
+        Lang.set("ru")
+        try {
             val http = HttpClient()
             val connect = testConnectClient(http, AccountPrefs())
             try {
-                val received = mutableListOf<String>()
-                val toasts = mutableListOf<String>()
+                var show by mutableStateOf(true)
+                var signedIn by mutableStateOf(false)
                 var deferred = CompletableDeferred<Result<Unit>>()
-                var ui by mutableStateOf(ConnectUi(linked = true, ready = true, deviceId = "pc-1"))
-                fun guestAccount() = DesktopAccountUi(
-                    signedIn = false,
-                    loading = false,
-                    onReceiveUri = { raw ->
-                        received.add(raw)
-                        deferred.await()
-                    },
-                )
-                var account by mutableStateOf(guestAccount())
-                var sendCalls = 0
-                val capabilities = CapabilitySnapshot(
-                    mapOf(
-                        FeatureKey.CONNECT_SYNC to FeatureState.Ready("connect"),
-                        FeatureKey.YOUTUBE_SIGN_IN to FeatureState.Ready("youtube-auth"),
-                    ),
-                )
+                val received = mutableListOf<String>()
+                var cancellations = 0
+                val toasts = mutableListOf<String>()
+                val fixedUi = ConnectUi(linked = true, ready = true, deviceId = "pc-1")
                 setContent {
                     AccountTestTheme {
-                        CompositionLocalProvider(LocalWindowLayout provides WindowLayout.EXPANDED) {
-                            ConnectSettingsCard(
-                                ui = ui,
+                        if (show) {
+                            LinkByQrDialog(
                                 connect = connect,
+                                connectUi = fixedUi,
+                                ytSignedIn = signedIn,
+                                signInAllowed = true,
                                 onGoogleSignIn = null,
+                                onYouTubeSignIn = null,
+                                onReceiveYtSyncUri = { raw ->
+                                    received.add(raw)
+                                    try {
+                                        deferred.await()
+                                    } catch (e: CancellationException) {
+                                        cancellations++
+                                        throw e
+                                    }
+                                },
+                                sessionGeneration = 0L,
+                                onDismiss = { show = false },
                                 onToast = { toasts.add(it) },
-                                onOpenYtSyncQr = { sendCalls++ },
-                                capabilities = capabilities,
-                                desktopAccount = account,
                             )
                         }
                     }
                 }
                 waitForIdle()
+                fun submit(uri: String) {
+                    onNodeWithTag("link-qr-field").performTextInput(uri)
+                    waitForIdle()
+                    onNodeWithTag("link-qr-submit").performClick()
+                    waitForIdle()
+                }
+                val failureText = "Не удалось получить сессию. Обновите код и повторите попытку"
+                onNodeWithTag("link-qr-dialog").assertIsDisplayed()
+                onNodeWithTag("link-qr-submit").assertIsNotEnabled()
 
-                onNodeWithTag("yt-send").assertDoesNotExist()
-                onNodeWithTag("yt-receive").assertIsDisplayed().performClick()
+                // Foreign/invalid input and self-QR are rejected locally before any host callback.
+                submit("https://example.com/qr")
+                onNodeWithText("Это не QR-код xMusic").assertExists()
+                assertEquals(emptyList(), received)
+                onNodeWithTag("link-qr-field").performTextInput(ytUri("pc-1"))
                 waitForIdle()
-                onNodeWithTag("yt-receive-dialog").assertIsDisplayed()
-                onNodeWithTag("yt-receive-connect").assertIsNotEnabled()
-                onNodeWithText("Вставьте ссылку из QR-кода телефона", substring = true).assertExists()
+                onNodeWithTag("link-qr-submit").performClick()
+                waitForIdle()
+                onNodeWithText("Нельзя использовать QR-код этого же устройства").assertExists()
+                assertEquals(emptyList(), received)
 
-                val secret = "xmusic://yt-sync?d=secret-value&s=1&k=2"
-                onNodeWithTag("yt-receive-field").performTextInput(secret)
-                waitForIdle()
-                onNodeWithTag("yt-receive-connect").assertIsEnabled().performClick()
-                waitForIdle()
-                // Text is removed from state immediately on submit; a repeated submit is blocked while busy.
-                assertEquals(listOf(secret), received)
-                onNodeWithTag("yt-receive-connect").assertIsNotEnabled()
+                // Failure while linked keeps the dialog open with inline error; no raw exception leaks.
+                val secretUri = ytUri("secret-value")
+                submit(secretUri)
+                assertEquals(listOf(secretUri), received)
+                onNodeWithTag("link-qr-submit").assertIsNotEnabled()
                 onAllNodesWithText("secret-value", substring = true).assertCountEquals(0)
+                runOnUiThread { deferred.complete(Result.failure(RuntimeException("boom-secret"))) }
+                waitForIdle()
+                onNodeWithTag("link-qr-dialog").assertIsDisplayed()
+                onNodeWithText(failureText).assertExists()
+                onAllNodesWithText("boom-secret", substring = true).assertCountEquals(0)
+                assertTrue(toasts.isEmpty())
+                onNodeWithTag("link-qr-cancel").performClick()
+                waitForIdle()
+                onNodeWithTag("link-qr-dialog").assertDoesNotExist()
+                assertEquals(0, cancellations)
 
+                // Host flips to signed in while submitting and the callback fails: dialog closes, failure toast stays.
                 runOnUiThread {
-                    deferred.complete(Result.failure(RuntimeException("secret-value boom")))
+                    show = true
+                    signedIn = false
+                    deferred = CompletableDeferred()
                 }
                 waitForIdle()
-                assertEquals(listOf(secret), received)
-                onNodeWithText("Не удалось получить сессию. Обновите код и повторите попытку").assertExists()
-                onAllNodesWithText("secret-value", substring = true).assertCountEquals(0)
-                onAllNodesWithText("boom", substring = true).assertCountEquals(0)
+                submit(ytUri("second"))
+                runOnUiThread { signedIn = true }
+                waitForIdle()
+                onNodeWithTag("link-qr-dialog").assertIsDisplayed()
+                runOnUiThread { deferred.complete(Result.failure(RuntimeException("late"))) }
+                waitForIdle()
+                onNodeWithTag("link-qr-dialog").assertDoesNotExist()
+                assertEquals(listOf(failureText), toasts)
 
-                // Non-xMusic input is rejected locally and never sent to the host callback.
-                onNodeWithTag("yt-receive-field").performTextInput("not-a-qr")
+                // Explicit Cancel cancels the running receive job and never reports a result afterwards.
+                toasts.clear()
+                runOnUiThread {
+                    show = true
+                    signedIn = false
+                    deferred = CompletableDeferred()
+                }
                 waitForIdle()
-                onNodeWithTag("yt-receive-connect").performClick()
+                submit(ytUri("third"))
+                onNodeWithTag("link-qr-cancel").performClick()
                 waitForIdle()
-                assertEquals(1, received.size)
-                onNodeWithText("Это не QR-код xMusic").assertExists()
-
-                // Esc cancels the dialog and clears the draft.
-                onNodeWithTag("yt-receive-field").performClick()
-                onNodeWithTag("yt-receive-field").performKeyInput { pressKey(Key.Escape) }
-                waitForIdle()
-                onNodeWithTag("yt-receive-dialog").assertDoesNotExist()
-
-                // Disconnect while the dialog is open hides the receive action and clears the field.
-                onNodeWithTag("yt-receive").performClick()
-                waitForIdle()
-                onNodeWithTag("yt-receive-field").performTextInput("xmusic://yt-sync?d=draft")
-                waitForIdle()
-                runOnUiThread { ui = ui.copy(linked = false) }
-                waitForIdle()
-                onNodeWithTag("yt-receive-dialog").assertDoesNotExist()
-                onNodeWithTag("yt-receive").assertDoesNotExist()
-                runOnUiThread { ui = ui.copy(linked = true, ready = true, deviceId = "pc-1") }
-                waitForIdle()
-                onNodeWithTag("yt-receive").assertIsDisplayed().performClick()
-                waitForIdle()
-                onNodeWithTag("yt-receive-connect").assertIsNotEnabled()
-                onNodeWithTag("yt-receive-cancel").performClick()
-                waitForIdle()
-                onNodeWithTag("yt-receive-dialog").assertDoesNotExist()
-
-                // Loading during submission (applyCookies sets loading = true) keeps the dialog open until the
-                // coroutine owned by the controls scope finishes; only success closes it and no toast is emitted.
-                deferred = CompletableDeferred()
-                onNodeWithTag("yt-receive").performClick()
-                waitForIdle()
-                onNodeWithTag("yt-receive-field").performTextInput("xmusic://yt-sync?d=second")
-                waitForIdle()
-                onNodeWithTag("yt-receive-connect").performClick()
-                waitForIdle()
-                assertEquals(2, received.size)
-                runOnUiThread { account = account.copy(loading = true) }
-                waitForIdle()
-                onNodeWithTag("yt-receive-dialog").assertIsDisplayed()
-                onNodeWithTag("yt-receive-connect").assertIsNotEnabled()
-                onNodeWithTag("yt-receive").assertDoesNotExist()
-                deferred.complete(Result.success(Unit))
-                waitForIdle()
-                assertEquals(2, received.size)
-                onNodeWithTag("yt-receive-dialog").assertDoesNotExist()
+                onNodeWithTag("link-qr-dialog").assertDoesNotExist()
+                waitUntil(timeoutMillis = 2_000) { cancellations == 1 }
                 assertTrue(toasts.isEmpty())
-                runOnUiThread { account = account.copy(loading = false) }
+                runOnUiThread { deferred.complete(Result.success(Unit)) }
                 waitForIdle()
-                onNodeWithTag("yt-receive").assertIsDisplayed()
+                assertTrue(toasts.isEmpty())
 
-                // Send from PC requires confirmed YouTube, linked + ready Connect, device id and callback.
-                runOnUiThread { account = account.copy(signedIn = true, account = YouTubeAccountInfo("User")) }
+                // Esc during submit cancels the job the same way.
+                runOnUiThread {
+                    show = true
+                    deferred = CompletableDeferred()
+                }
                 waitForIdle()
-                onNodeWithTag("yt-send").assertIsDisplayed().performClick()
+                submit(ytUri("fourth"))
+                onNodeWithTag("link-qr-field").performClick()
+                onNodeWithTag("link-qr-field").performKeyInput { pressKey(Key.Escape) }
                 waitForIdle()
-                assertEquals(1, sendCalls)
-                runOnUiThread { ui = ui.copy(ready = false) }
-                waitForIdle()
-                onNodeWithTag("yt-send").assertDoesNotExist()
-                runOnUiThread { ui = ui.copy(ready = true, deviceId = " ") }
-                waitForIdle()
-                onNodeWithTag("yt-send").assertDoesNotExist()
-                runOnUiThread { ui = ui.copy(deviceId = "pc-1", linked = false) }
-                waitForIdle()
-                onNodeWithTag("yt-send").assertDoesNotExist()
-                runOnUiThread { ui = ui.copy(linked = true) }
-                waitForIdle()
-                onNodeWithTag("yt-send").assertIsDisplayed()
+                onNodeWithTag("link-qr-dialog").assertDoesNotExist()
+                waitUntil(timeoutMillis = 2_000) { cancellations == 2 }
+                assertTrue(toasts.isEmpty())
             } finally {
                 connect.close()
                 http.close()
             }
+        } finally {
+            Lang.set(previous)
         }
+    }
 
-        // --- Sender sheet: TTL, localized error categories and ACK close ---
-        runDesktopComposeUiTest(width = 800, height = 900) {
+    @Test
+    fun legacyYtOnlyQrWithoutGoogleExplainsCodeRequirementAndSessionChangeCloses() = runDesktopComposeUiTest(width = 900, height = 1800) {
+        val previous = Lang.current
+        Lang.set("ru")
+        try {
+            val http = HttpClient()
+            val connect = testConnectClient(http, AccountPrefs())
             try {
-                var offer by mutableStateOf(YtSyncOfferUi(uri = "xmusic://yt-sync?d=abc", remainingSec = 0))
-                var refreshes = 0
-                var closes = 0
+                var show by mutableStateOf(true)
+                var generation by mutableStateOf(0L)
                 setContent {
                     AccountTestTheme {
-                        YtSyncShowSheet(
-                            offer = offer,
-                            onRefresh = { refreshes++ },
-                            onClose = { closes++ },
-                        )
+                        if (show) {
+                            LinkByQrDialog(
+                                connect = connect,
+                                connectUi = ConnectUi(),
+                                ytSignedIn = false,
+                                signInAllowed = true,
+                                onGoogleSignIn = null,
+                                onYouTubeSignIn = null,
+                                onReceiveYtSyncUri = { Result.success(Unit) },
+                                sessionGeneration = generation,
+                                onDismiss = { show = false },
+                                onToast = {},
+                            )
+                        }
                     }
                 }
                 waitForIdle()
-                // Expired QR is not drawn; "Code expired" and Refresh remain.
-                onNodeWithTag("yt-qr", useUnmergedTree = true).assertDoesNotExist()
-                onNodeWithText("Код истёк").assertExists()
-                onNodeWithText("Обновить").assertIsDisplayed().performClick()
+                onNodeWithTag("link-qr-field").performTextInput(ytUri("phone"))
                 waitForIdle()
-                assertEquals(1, refreshes)
+                onNodeWithTag("link-qr-submit").performClick()
+                waitForIdle()
+                onNodeWithText("Этот QR только для YouTube Music. Сначала привяжите устройство 6-значным кодом.").assertExists()
 
-                runOnUiThread { offer = offer.copy(remainingSec = 60) }
+                onNodeWithTag("link-qr-field").performTextInput("xmusic://draft")
                 waitForIdle()
-                onNodeWithTag("yt-qr", useUnmergedTree = true).assertExists()
-                onNodeWithText("Код действует 1:00").assertExists()
-
-                runOnUiThread { offer = offer.copy(error = "save_failed", remainingSec = 60) }
+                runOnUiThread { generation = 1L }
                 waitForIdle()
-                onNodeWithText("Не удалось получить сессию. Обновите код и повторите попытку").assertExists()
-                onAllNodesWithText("save_failed", substring = true).assertCountEquals(0)
-
-                runOnUiThread { offer = offer.copy(error = "not_xmusic") }
-                waitForIdle()
-                onNodeWithText("Это не QR-код xMusic").assertExists()
-                onAllNodesWithText("not_xmusic", substring = true).assertCountEquals(0)
-
-                runOnUiThread { offer = offer.copy(error = "not_linked", remainingSec = 60) }
-                waitForIdle()
-                onNodeWithText("Устройство не привязано").assertExists()
-                onAllNodesWithText("not_linked", substring = true).assertCountEquals(0)
-
-                runOnUiThread { offer = offer.copy(error = "offline", remainingSec = 60) }
-                waitForIdle()
-                onNodeWithText("Нет связи с сервером — попробуйте ещё раз").assertExists()
-
-                runOnUiThread { offer = offer.copy(error = "not_signed_in", remainingSec = 60) }
-                waitForIdle()
-                onNodeWithText("Сначала войдите в YouTube Music").assertExists()
-
-                runOnUiThread { offer = offer.copy(error = null, remainingSec = 0) }
-                waitForIdle()
-                onNodeWithTag("yt-qr", useUnmergedTree = true).assertDoesNotExist()
-                onNodeWithText("Код истёк").assertExists()
-
-                runOnUiThread { offer = offer.copy(done = true) }
-                waitForIdle()
-                waitForIdle()
-                assertEquals(1, closes)
+                onNodeWithTag("link-qr-dialog").assertDoesNotExist()
             } finally {
-                Lang.set(previous)
+                connect.close()
+                http.close()
             }
+        } finally {
+            Lang.set(previous)
+        }
+    }
+
+    @Test
+    fun androidInventoryHasOnlyUnifiedAccountButtons() = runDesktopComposeUiTest(width = 900, height = 1800) {
+        val previous = Lang.current
+        Lang.set("ru")
+        val http = HttpClient()
+        val connect = testConnectClient(http, AccountPrefs())
+        try {
+            var ui by mutableStateOf(ConnectUi())
+            var ytSignedIn by mutableStateOf(false)
+            var capabilities by mutableStateOf<CapabilitySnapshot?>(
+                CapabilitySnapshot(
+                    mapOf(
+                        FeatureKey.CONNECT_SYNC to FeatureState.Ready("connect"),
+                        FeatureKey.YOUTUBE_SIGN_IN to FeatureState.Ready("youtube-auth"),
+                    ),
+                ),
+            )
+            var linkClicks = 0
+            var shareClicks = 0
+            setContent {
+                AccountTestTheme {
+                    ConnectSettingsCard(
+                        ui = ui,
+                        connect = connect,
+                        onGoogleSignIn = { Result.failure(IllegalStateException("picker")) },
+                        ytSignedIn = ytSignedIn,
+                        onYouTubeSignIn = {},
+                        onOpenLinkByQr = { linkClicks++ },
+                        onOpenShareLinkQr = { shareClicks++ },
+                        onToast = {},
+                        capabilities = capabilities,
+                    )
+                }
+            }
+            waitForIdle()
+            // Unlinked + no YouTube: one receiver button, no top-level Google/legacy buttons.
+            onNodeWithTag("account-link-qr").assertIsDisplayed()
+            onNodeWithTag("account-share-qr").assertDoesNotExist()
+            onAllNodesWithText("Привязать это устройство").assertCountEquals(0)
+            onAllNodesWithText("Войти через Google").assertCountEquals(0)
+            onAllNodesWithText("Быстрый вход (аккаунт + QR)").assertCountEquals(0)
+            onAllNodesWithText("Сканировать QR с ПК").assertCountEquals(0)
+            onNodeWithTag("account-link-qr").performClick()
+            waitForIdle()
+            assertEquals(1, linkClicks)
+
+            // Linked + ready + no YouTube: receiver + one unified sender.
+            runOnUiThread { ui = ConnectUi(linked = true, ready = true, deviceId = "phone-1") }
+            waitForIdle()
+            onNodeWithTag("account-link-qr").assertIsDisplayed()
+            onNodeWithTag("account-share-qr").assertIsDisplayed().performClick()
+            waitForIdle()
+            assertEquals(1, shareClicks)
+            onAllNodesWithText("Сканировать QR с ПК").assertCountEquals(0)
+            onAllNodesWithText("Войти в браузере").assertCountEquals(0)
+
+            // Fully signed in: only the unified sender; no legacy "Показать QR"/"Пригласить другое устройство".
+            runOnUiThread { ytSignedIn = true }
+            waitForIdle()
+            onNodeWithTag("account-link-qr").assertDoesNotExist()
+            onNodeWithTag("account-share-qr").assertIsDisplayed()
+            onAllNodesWithText("Показать QR").assertCountEquals(0)
+            onAllNodesWithText("Пригласить другое устройство").assertCountEquals(0)
+
+            // Offline linked + no YouTube: QR disabled, browser fallback keeps YouTube reachable.
+            runOnUiThread {
+                ytSignedIn = false
+                ui = ConnectUi(linked = true, ready = false, deviceId = "phone-1")
+            }
+            waitForIdle()
+            onNodeWithTag("account-link-qr").assertDoesNotExist()
+            onNodeWithTag("account-share-qr").assertDoesNotExist()
+            onNodeWithTag("account-browser-fallback").assertIsDisplayed()
+            onAllNodesWithText("Сканировать QR с ПК").assertCountEquals(0)
+
+            // Guest mode: Connect-only receiver when unlinked, sender when linked/ready, no YouTube actions.
+            runOnUiThread {
+                capabilities = CapabilitySnapshot(
+                    mapOf(
+                        FeatureKey.CONNECT_SYNC to FeatureState.Ready("connect"),
+                        FeatureKey.YOUTUBE_SIGN_IN to FeatureState.Unavailable(ReasonCode.DISABLED_BY_USER),
+                    ),
+                )
+                ui = ConnectUi()
+            }
+            waitForIdle()
+            onNodeWithTag("account-link-qr").assertIsDisplayed()
+            onNodeWithTag("account-browser-fallback").assertDoesNotExist()
+            runOnUiThread { ui = ConnectUi(linked = true, ready = true, deviceId = "phone-1") }
+            waitForIdle()
+            onNodeWithTag("account-link-qr").assertDoesNotExist()
+            onNodeWithTag("account-share-qr").assertIsDisplayed()
+        } finally {
+            connect.close()
+            http.close()
+            Lang.set(previous)
+        }
+    }
+
+    @Test
+    fun receiverDialogAllowsDesktopConnectRecoverableYoutubeSyncWhenCapabilityIsUnavailable() = runDesktopComposeUiTest(width = 900, height = 1800) {
+        val previous = Lang.current
+        Lang.set("ru")
+        try {
+            val http = HttpClient()
+            val connect = testConnectClient(http, AccountPrefs())
+            try {
+                var show by mutableStateOf(true)
+                var deferred = CompletableDeferred<Result<Unit>>()
+                val received = mutableListOf<String>()
+                setContent {
+                    AccountTestTheme {
+                        if (show) {
+                            LinkByQrDialog(
+                                connect = connect,
+                                connectUi = ConnectUi(linked = true, ready = true, deviceId = "pc-1"),
+                                ytSignedIn = false,
+                                signInAllowed = false,
+                                ytSyncAllowed = true,
+                                onGoogleSignIn = null,
+                                onYouTubeSignIn = null,
+                                onReceiveYtSyncUri = { raw ->
+                                    received.add(raw)
+                                    deferred.await()
+                                },
+                                sessionGeneration = 0L,
+                                onDismiss = { show = false },
+                                onToast = {},
+                            )
+                        }
+                    }
+                }
+                waitForIdle()
+                // Capability gate says YOUTUBE_SIGN_IN is not interactive (unlinked desktop), but ytSyncAllowed keeps
+                // the recoverable receive path usable.
+                onNodeWithTag("link-qr-field").performTextInput(ytUri("phone"))
+                waitForIdle()
+                onNodeWithTag("link-qr-submit").performClick()
+                waitForIdle()
+                assertEquals(1, received.size)
+                runOnUiThread { deferred.complete(Result.success(Unit)) }
+                waitForIdle()
+                onNodeWithTag("link-qr-dialog").assertDoesNotExist()
+            } finally {
+                connect.close()
+                http.close()
+            }
+        } finally {
+            Lang.set(previous)
+        }
+    }
+
+    @Test
+    fun shareLinkQrDialogShowsSentAndRetiredStatesWithoutStuckLoadingOrCopying() = runDesktopComposeUiTest(width = 900, height = 1800) {
+        val previous = Lang.current
+        Lang.set("ru")
+        try {
+            var offer by mutableStateOf(YtSyncOfferUi(uri = ytUri("pc-1"), remainingSec = 60))
+            var stale by mutableStateOf<String?>(null)
+            val copied = mutableListOf<String>()
+            setContent {
+                AccountTestTheme {
+                    ShareLinkQrDialog(
+                        pairCode = "123456",
+                        pairRemainingSec = 60L,
+                        ytOffer = offer,
+                        expectYtSync = true,
+                        staleYtFingerprint = stale,
+                        pairBusy = false,
+                        pairError = null,
+                        desktopMode = false,
+                        onRefresh = {},
+                        onClose = {},
+                        onCopyText = { copied.add(it) },
+                    )
+                }
+            }
+            waitForIdle()
+            onNodeWithTag("share-link-qr").assertExists()
+
+            // Sender consumed the offer: URI retires while the ACK is pending. Show "sent", not permanent creating.
+            runOnUiThread { offer = YtSyncOfferUi(uri = null, remainingSec = 0, sent = true) }
+            waitForIdle()
+            onNodeWithText("Отправлено, жду сохранения…").assertExists()
+            onNodeWithText("Создаём QR-код…").assertDoesNotExist()
+            onNodeWithTag("share-link-qr").assertDoesNotExist()
+            onNodeWithTag("share-link-copy").assertDoesNotExist()
+            onNodeWithTag("pair-code").performClick()
+            waitForIdle()
+            assertTrue(copied.isEmpty(), "sent/retired sender codes must not be copyable")
+
+            // Host expired the offer (uri=null, remaining=0): show expired, never an endless creating spinner.
+            runOnUiThread { offer = YtSyncOfferUi(uri = null, remainingSec = 0, sent = false) }
+            waitForIdle()
+            onNodeWithText("Код истёк").assertExists()
+            onNodeWithText("Создаём QR-код…").assertDoesNotExist()
+            onNodeWithTag("share-link-copy").assertDoesNotExist()
+            onNodeWithTag("pair-code").performClick()
+            waitForIdle()
+            assertTrue(copied.isEmpty(), "expired sender codes must not be copyable")
+
+            // A refresh resets retired state for the new offer generation.
+            runOnUiThread {
+                stale = sha256Hex(ytUri("pc-1"))
+                offer = YtSyncOfferUi(uri = ytUri("pc-1"), remainingSec = 60)
+            }
+            waitForIdle()
+            // Same URI as the stale fingerprint is ignored (waiting for the fresh one).
+            onNodeWithTag("share-link-qr").assertDoesNotExist()
+            onNodeWithText("Создаём QR-код…").assertExists()
+            runOnUiThread { offer = YtSyncOfferUi(uri = ytUri("pc-2"), remainingSec = 60) }
+            waitForIdle()
+            onNodeWithTag("share-link-qr").assertExists()
+        } finally {
+            Lang.set(previous)
         }
     }
 
@@ -528,7 +973,6 @@ class DesktopAccountUiTest {
             assertEquals(ru, ytSyncOfferErrorText(code, langRu = true), "RU mapping for $code")
             assertEquals(en, ytSyncOfferErrorText(code, langRu = false), "EN mapping for $code")
         }
-        // Unknown host text never lands raw in the UI and keeps the generic localized fallback.
         assertEquals(
             "Не удалось получить сессию. Обновите код и повторите попытку",
             ytSyncOfferErrorText("some unexpected sentence", langRu = true),
@@ -537,117 +981,15 @@ class DesktopAccountUiTest {
             "Could not receive the session. Refresh the code and try again",
             ytSyncOfferErrorText("some unexpected sentence", langRu = false),
         )
-    }
-
-    @Test
-    fun receiveKeepsDialogOnLoadingShowsFailureAndCancelsJob() = runDesktopComposeUiTest(width = 900, height = 1400) {
-        val previous = Lang.current
-        Lang.set("ru")
-        try {
-            var deferred = CompletableDeferred<Result<Unit>>()
-            var cancellations = 0
-            var account by mutableStateOf(
-                DesktopAccountUi(
-                    signedIn = false,
-                    loading = false,
-                    onReceiveUri = { _ ->
-                        try {
-                            deferred.await()
-                        } catch (e: kotlinx.coroutines.CancellationException) {
-                            cancellations++
-                            throw e
-                        }
-                    },
-                ),
-            )
-            val connectUi = ConnectUi(linked = true, ready = true, deviceId = "pc-1")
-            val toasts = mutableListOf<String>()
-            setContent {
-                AccountTestTheme {
-                    CompositionLocalProvider(LocalWindowLayout provides WindowLayout.EXPANDED) {
-                        DesktopAccountControls(
-                            account = account,
-                            connectUi = connectUi,
-                            state = FeatureState.Ready("youtube-auth"),
-                            onShowQr = null,
-                            onToast = { toasts.add(it) },
-                        )
-                    }
-                }
-            }
-            waitForIdle()
-            fun submit(uri: String) {
-                onNodeWithTag("yt-receive").performClick()
-                waitForIdle()
-                onNodeWithTag("yt-receive-field").performTextInput(uri)
-                waitForIdle()
-                onNodeWithTag("yt-receive-connect").performClick()
-                waitForIdle()
-            }
-            val failureText = "Не удалось получить сессию. Обновите код и повторите попытку"
-
-            // loading = true (applyCookies) + Result.failure: dialog stays open and shows the error inline.
-            submit("xmusic://yt-sync?d=first")
-            runOnUiThread { account = account.copy(loading = true) }
-            waitForIdle()
-            onNodeWithTag("yt-receive-dialog").assertIsDisplayed()
-            runOnUiThread { deferred.complete(Result.failure(RuntimeException("boom-secret"))) }
-            waitForIdle()
-            onNodeWithTag("yt-receive-dialog").assertIsDisplayed()
-            onNodeWithText(failureText).assertExists()
-            onAllNodesWithText("boom-secret", substring = true).assertCountEquals(0)
-            assertTrue(toasts.isEmpty())
-            // Closing the failed dialog afterwards does not cancel anything (the job already finished).
-            onNodeWithTag("yt-receive-cancel").performClick()
-            waitForIdle()
-            onNodeWithTag("yt-receive-dialog").assertDoesNotExist()
-            assertEquals(0, cancellations)
-
-            // Host flips to signed in while submitting and the callback fails: dialog goes away, failure toast remains.
-            runOnUiThread {
-                account = account.copy(loading = false, signedIn = false)
-                deferred = CompletableDeferred()
-            }
-            waitForIdle()
-            submit("xmusic://yt-sync?d=second")
-            runOnUiThread { account = account.copy(signedIn = true, loading = true) }
-            waitForIdle()
-            onNodeWithTag("yt-receive-dialog").assertIsDisplayed()
-            runOnUiThread { deferred.complete(Result.failure(RuntimeException("late"))) }
-            waitForIdle()
-            onNodeWithTag("yt-receive-dialog").assertDoesNotExist()
-            assertEquals(listOf(failureText), toasts)
-
-            // Explicit Cancel cancels the running receive job and never reports a result afterwards.
-            toasts.clear()
-            runOnUiThread {
-                account = account.copy(signedIn = false, loading = false)
-                deferred = CompletableDeferred()
-            }
-            waitForIdle()
-            submit("xmusic://yt-sync?d=third")
-            onNodeWithTag("yt-receive-cancel").performClick()
-            waitForIdle()
-            onNodeWithTag("yt-receive-dialog").assertDoesNotExist()
-            waitUntil(timeoutMillis = 2_000) { cancellations == 1 }
-            assertTrue(toasts.isEmpty())
-            runOnUiThread { deferred.complete(Result.success(Unit)) }
-            waitForIdle()
-            assertTrue(toasts.isEmpty())
-            onNodeWithTag("yt-receive").assertIsDisplayed()
-
-            // Esc during submit cancels the job the same way.
-            deferred = CompletableDeferred()
-            submit("xmusic://yt-sync?d=fourth")
-            onNodeWithTag("yt-receive-field").performClick()
-            onNodeWithTag("yt-receive-field").performKeyInput { pressKey(Key.Escape) }
-            waitForIdle()
-            onNodeWithTag("yt-receive-dialog").assertDoesNotExist()
-            waitUntil(timeoutMillis = 2_000) { cancellations == 2 }
-            assertTrue(toasts.isEmpty())
-        } finally {
-            Lang.set(previous)
-        }
+        // Newly mapped declined pairing errors never echo broker text.
+        assertEquals(
+            "Запрос на привязку отклонён",
+            connectErrorText(win.milmanart.xmusic.connect.ConnectException("pair_denied", "raw"), langRu = true),
+        )
+        assertEquals(
+            "Linking request was declined",
+            connectErrorText(win.milmanart.xmusic.connect.ConnectException("denied", "raw"), langRu = false),
+        )
     }
 
     @Test
@@ -705,20 +1047,17 @@ class DesktopAccountUiTest {
             assertEquals(0, legacySignOutCalls)
             onNodeWithText("Выйти из Connect и YouTube Music").assertIsNotEnabled()
             assertTrue(toasts.isEmpty(), "no success toast before the owner confirms")
-            // A session generation change while the owner is still working must not unlock the button early.
             runOnUiThread { account = account.copy(sessionGeneration = account.sessionGeneration + 1) }
             waitForIdle()
             onNodeWithText("Выйти из Connect и YouTube Music").assertIsNotEnabled()
             assertTrue(toasts.isEmpty())
 
-            // Failure: failure toast only, owner was called once for this click.
             deferred.complete(Result.failure(RuntimeException("boom")))
             waitForIdle()
             assertEquals(1, ownerCalls)
             assertEquals(listOf("Не удалось завершить выход"), toasts)
             assertTrue("Вы вышли" !in toasts)
 
-            // Retry: success toast appears only after a confirmed Result.success.
             deferred = CompletableDeferred()
             onNodeWithText("Выйти из Connect и YouTube Music").assertIsEnabled().performClick()
             waitForIdle()
@@ -791,5 +1130,3 @@ private fun AccountTestTheme(content: @Composable () -> Unit) {
         )
     }
 }
-
-

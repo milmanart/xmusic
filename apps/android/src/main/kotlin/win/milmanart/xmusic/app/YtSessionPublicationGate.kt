@@ -34,9 +34,20 @@ internal class YtSessionPublicationGate(
         YtCookieSnapshot(currentEpoch(), it)
     }
 
-    fun save(cookie: String): YtSessionSaveResult = synchronized(lock) {
+    fun save(cookie: String): YtSessionSaveResult = synchronized(lock) { saveLocked(cookie) }
+
+    /**
+     * Saves only while [expectedEpoch] still owns the published YouTube session. A concurrent login/logout that
+     * bumped the epoch while a QR receiver awaited the encrypted session makes this return null without touching
+     * RAM, disk or the generation.
+     */
+    fun saveAtEpoch(cookie: String, expectedEpoch: Long): YtSessionSaveResult? = synchronized(lock) {
+        if (currentEpoch() != expectedEpoch) null else saveLocked(cookie)
+    }
+
+    private fun saveLocked(cookie: String): YtSessionSaveResult {
         val saved = runCatching { persistSave(cookie) }.getOrDefault(false)
-        if (saved) {
+        return if (saved) {
             val sanitized = sanitize(cookie)
             if (sanitized == null) return YtSessionSaveResult.Invalid
             setCookie(sanitized)

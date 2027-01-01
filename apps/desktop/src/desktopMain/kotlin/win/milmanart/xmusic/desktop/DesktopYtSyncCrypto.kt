@@ -32,7 +32,7 @@ data class YtSyncPayload(val deviceId: String, val sid: String, val key: ByteArr
 /** Parses `xmusic://yt-sync?d=<device_id>&s=<sid>&k=<base64url_32B>` scanned from a QR code. */
 fun parseYtSyncUri(raw: String): YtSyncPayload? = runCatching {
     val uri = URI(raw.trim())
-    if (uri.scheme != "xmusic" || uri.host != "yt-sync") return null
+    if (uri.scheme != "xmusic" || (uri.host != "yt-sync" && uri.host != "link")) return null
     val query = uri.rawQuery ?: return null
     val params = LinkedHashMap<String, String>()
     for (part in query.split('&')) {

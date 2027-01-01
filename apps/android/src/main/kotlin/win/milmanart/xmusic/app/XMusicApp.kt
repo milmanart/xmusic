@@ -1094,6 +1094,29 @@ class XMusicApp : Application() {
         }
     }
 
+    /**
+     * Saves a QR-received YouTube session only while [expectedEpoch] still owns the local YouTube session.
+     * Returns null when another login/logout replaced the session while the transfer was in flight.
+     */
+    internal fun saveYouTubeCookieAtEpoch(cookie: String, expectedEpoch: Long): Boolean? {
+        return when (val result = ytSessionGate.saveAtEpoch(cookie, expectedEpoch)) {
+            null -> null
+            is YtSessionSaveResult.Saved -> {
+                ytExpiryNotifier.onSessionStateChangedExplicitly()
+                true
+            }
+            YtSessionSaveResult.Invalid -> false
+            is YtSessionSaveResult.Failed -> {
+                if (result.recoveryRequired) {
+                    xlog("yt: login finalization failed; recovery required")
+                } else {
+                    xlog("yt: could not persist cookies")
+                }
+                false
+            }
+        }
+    }
+
     /** On-device neural vocal remover (M4 fallback when no PC GPU host is connected). */
     val localFocus: LocalFocusEngine by lazy { LocalFocusEngine(this, Platform.httpClient(), prefs) }
 

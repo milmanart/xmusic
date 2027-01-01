@@ -4,6 +4,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -43,6 +44,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -64,10 +66,12 @@ import win.milmanart.xmusic.connect.HistoryEntry
 import win.milmanart.xmusic.connect.PairConfirmRequest
 import win.milmanart.xmusic.personalization.Telemetry
 import win.milmanart.xmusic.player.Player
+import win.milmanart.xmusic.qr.QrScannerPreview
+import win.milmanart.xmusic.qr.parsePairLinkCode
 import win.milmanart.xmusic.qr.qrMatrix
 import win.milmanart.xmusic.tr
 
-/** Settings card for the Google account, connected devices, transfer and sign-out. */
+/** Settings card for the Google account, connected devices, linking and sign-out. */
 @Composable
 fun ConnectSettingsCard(
     ui: ConnectUi,
@@ -76,8 +80,8 @@ fun ConnectSettingsCard(
     ytSignedIn: Boolean = false,
     onYouTubeSignIn: (() -> Unit)? = null,
     onYouTubeSignOut: (() -> Unit)? = null,
-    onQrYouTubeSync: (suspend () -> Result<Unit>)? = null,
-    onOpenQrSync: (() -> Unit)? = null,
+    onOpenLinkByQr: (() -> Unit)? = null,
+    onOpenShareLinkQr: (() -> Unit)? = null,
     onToast: (String) -> Unit,
     focusHost: FocusHostUi = FocusHostUi(),
     developerMode: Boolean = false,
@@ -85,7 +89,7 @@ fun ConnectSettingsCard(
     deviceName: String = "",
     onDeviceNameSave: ((String) -> Unit)? = null,
     onPlayHistory: ((String, String) -> Unit)? = null,
-    onOpenYtSyncQr: (() -> Unit)? = null,
+    onCopyText: ((String) -> Unit)? = null,
     capabilities: CapabilitySnapshot? = null,
     focusModuleOn: Boolean = true,
     desktopAccount: DesktopAccountUi? = null,
@@ -106,84 +110,10 @@ fun ConnectSettingsCard(
     var showHistory by remember { mutableStateOf(false) }
     var historyItems by remember { mutableStateOf<List<HistoryEntry>?>(null) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
-    var pairCodeInput by remember { mutableStateOf("") }
-    var pairError by remember { mutableStateOf<String?>(null) }
-    var inviteBusy by remember { mutableStateOf(false) }
-    var pairNowMs by remember { mutableStateOf(connect.serverNowMs()) }
-    LaunchedEffect(ui.pairCode, ui.pairExpiresTs) {
-        if (ui.pairCode != null) {
-            while (true) {
-                pairNowMs = connect.serverNowMs()
-                delay(1_000)
-            }
-        }
-    }
 
     val who = ui.profileEmail?.takeIf { it.isNotBlank() } ?: ui.profileName?.takeIf { it.isNotBlank() }
-    val signedIn = ytSignedIn && ui.linked
     val anySigned = ui.linked || ytSignedIn
     val sortedDevices = ui.devices.sortedByDescending { it.online }
-
-    suspend fun runChallengeGoogleSignIn(afterSignIn: () -> Unit) {
-        val picker = onGoogleSignIn ?: return
-        val client = connect
-        val authGeneration = client.authorizationGeneration()
-        if (!client.isAuthorizationCurrent(authGeneration)) {
-            onToast(tr("Вход отменён", "Sign-in cancelled"))
-            return
-        }
-        busy = true
-        try {
-            val ch = client.requestAuthChallenge("sign_in").getOrElse { err ->
-                Telemetry.log("google_sign_in", source = "CONNECT", label = "challenge_failed", payload = buildJsonObject {
-                    put("stage", "challenge")
-                    put("error", connectErrorTag(err))
-                })
-                onToast(connectErrorText(err, langRu))
-                return
-            }
-            if (!client.isAuthorizationCurrent(authGeneration)) {
-                onToast(tr("Вход отменён", "Sign-in cancelled"))
-                return
-            }
-            picker(ch).fold(
-                onSuccess = { idTok ->
-                    if (!client.isAuthorizationCurrent(authGeneration)) {
-                        Telemetry.log("google_sign_in", source = "CONNECT", label = "cancelled", payload = buildJsonObject {
-                            put("stage", "sign_in")
-                        })
-                        onToast(tr("Вход отменён", "Sign-in cancelled"))
-                        return
-                    }
-                    client.signInGoogle(idTok, ch, expectedAuthGeneration = authGeneration).fold(
-                        onSuccess = {
-                            Telemetry.log("google_sign_in", source = "CONNECT", label = "ok")
-                            afterSignIn()
-                        },
-                        onFailure = {
-                            Telemetry.log("google_sign_in", source = "CONNECT", label = "sign_in_failed", payload = buildJsonObject {
-                                put("stage", "sign_in")
-                                put("error", connectErrorTag(it))
-                            })
-                            onToast(connectErrorText(it, langRu))
-                        },
-                    )
-                },
-                onFailure = { err ->
-                    val cancelled = err.message == tr("Вход отменён", "Sign-in cancelled")
-                    Telemetry.log("google_sign_in", source = "CONNECT", label = if (cancelled) "cancelled" else "picker_failed", payload = buildJsonObject {
-                        put("stage", "picker")
-                        put("result", if (cancelled) "cancelled" else "failed")
-                        if (!cancelled) put("error", connectErrorTag(err))
-                    })
-                    // Never echo arbitrary provider/exception text into UI strings.
-                    if (!cancelled) onToast(tr("Не удалось войти", "Sign-in failed"))
-                },
-            )
-        } finally {
-            busy = false
-        }
-    }
     val connectStatusText = when {
         ui.ready -> who?.let { tr("$it · синхронизация активна", "$it · device sync is active") }
             ?: tr("Синхронизация устройств активна", "Device sync is active")
@@ -211,163 +141,92 @@ fun ConnectSettingsCard(
                     },
                 )
             }
-            if (!ui.linked) {
+            val linked = ui.linked
+            val ready = ui.ready
+            val showReceiver = onOpenLinkByQr != null &&
+                (!linked || (ready && !ytSignedIn && !guestMode))
+            val showSender = linked && ready && onOpenShareLinkQr != null
+            if (showReceiver) {
                 Spacer(Modifier.height(12.dp))
-                Text(tr("Привязать это устройство", "Link this device"), style = t(14, FontWeight.SemiBold))
-                Spacer(Modifier.height(4.dp))
-                Text(
-                    tr(
-                        "Введите 6-значный код из раздела «Аккаунт» на уже привязанном устройстве.",
-                        "Enter the 6-digit code from Account on a device that is already linked.",
-                    ),
-                    style = t(12, color = x.onSurfaceVariant),
-                )
-                Spacer(Modifier.height(8.dp))
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Box(
-                        Modifier.weight(1f).clip(RoundedCornerShape(12.dp)).background(x.surfaceContainer)
-                            .border(1.dp, x.outlineVariant, RoundedCornerShape(12.dp)).padding(horizontal = 12.dp, vertical = 10.dp),
-                    ) {
-                        if (pairCodeInput.isEmpty()) Text(tr("6 цифр", "6 digits"), style = t(14, color = x.outline))
-                        BasicTextField(
-                            value = pairCodeInput,
-                            onValueChange = { v -> pairCodeInput = v.filter { it.isDigit() }.take(6); pairError = null },
-                            singleLine = true,
-                            textStyle = t(14),
-                            cursorBrush = SolidColor(x.primary),
-                            modifier = Modifier.fillMaxWidth().trackTextInputFocus("connect-pair-code", shortcuts),
+                Btn(
+                    tr("Привязать по QR", "Link by QR"),
+                    null,
+                    primary = true,
+                    enabled = !busy,
+                    modifier = Modifier.testTag("account-link-qr"),
+                ) { onOpenLinkByQr?.invoke() }
+                val caption = when {
+                    !linked && !desktopMode -> if (!guestMode && !ytSignedIn) {
+                        tr(
+                            "Отсканируйте QR-код на другом устройстве — привяжет синхронизацию и перенесёт YouTube Music.",
+                            "Scan the QR code on another device to link sync and transfer YouTube Music.",
+                        )
+                    } else {
+                        tr(
+                            "Отсканируйте QR-код на другом устройстве или введите 6-значный код, чтобы привязать синхронизацию.",
+                            "Scan the QR code on another device or enter the 6-digit code to link device sync.",
                         )
                     }
-                    Btn(tr("Привязать", "Link"), null, primary = true, enabled = !busy && pairCodeInput.length == 6) {
-                        busy = true
-                        pairError = null
-                        scope.launch {
-                            try {
-                                Telemetry.log("connect_pair", source = "CONNECT", label = "attempt")
-                                connect.pair(pairCodeInput).fold(
-                                    onSuccess = {
-                                        Telemetry.log("connect_pair", source = "CONNECT", label = "ok")
-                                        pairCodeInput = ""
-                                        pairError = null
-                                        onToast(tr("Устройство привязано", "Device linked"))
-                                    },
-                                    onFailure = { err ->
-                                        Telemetry.log("connect_pair", source = "CONNECT", label = "failed", payload = buildJsonObject {
-                                            put("code", connectErrorTag(err))
-                                        })
-                                        pairError = connectErrorText(err, langRu)
-                                    },
-                                )
-                            } finally {
-                                busy = false
-                            }
-                        }
-                    }
+                    !linked -> tr(
+                        "Введите 6-значный код или вставьте ссылку из QR-кода другого устройства, либо войдите через Google.",
+                        "Enter the 6-digit code or paste the link from another device’s QR code, or sign in with Google.",
+                    )
+                    desktopMode -> tr(
+                        "Вставьте ссылку из QR-кода телефона, чтобы перенести YouTube Music.",
+                        "Paste the link from your phone’s QR code to transfer YouTube Music.",
+                    )
+                    else -> tr(
+                        "Отсканируйте QR-код на другом устройстве, чтобы перенести YouTube Music.",
+                        "Scan the QR code on another device to transfer YouTube Music.",
+                    )
                 }
-                pairError?.let { errText ->
-                    Spacer(Modifier.height(6.dp))
-                    Text(errText, style = t(12, color = x.err))
-                }
-            } else if (ui.ready) {
-                Spacer(Modifier.height(12.dp))
-                Btn(tr("Пригласить другое устройство", "Link another device"), null, primary = false, enabled = !busy && !inviteBusy) {
-                    inviteBusy = true
-                    scope.launch {
-                        try {
-                            Telemetry.log("connect_pair_create", source = "CONNECT", label = "attempt")
-                            connect.createPairCode().fold(
-                                onSuccess = { Telemetry.log("connect_pair_create", source = "CONNECT", label = "ok") },
-                                onFailure = { err ->
-                                    Telemetry.log("connect_pair_create", source = "CONNECT", label = "failed", payload = buildJsonObject {
-                                        put("code", connectErrorTag(err))
-                                    })
-                                    onToast(connectErrorText(err, langRu))
-                                },
-                            )
-                        } finally {
-                            inviteBusy = false
-                        }
-                    }
-                }
-                ui.pairCode?.let { shownCode ->
-                    Spacer(Modifier.height(10.dp))
-                    val expiresAt = ui.pairExpiresTs
-                    val remainingSec = if (expiresAt != null && expiresAt > 0L) {
-                        ((expiresAt - pairNowMs).coerceAtLeast(0L) / 1000L)
-                    } else null
-                    PairCodePanel(code = shownCode, remainingSec = remainingSec)
-                }
-            } else {
+                Spacer(Modifier.height(4.dp))
+                Text(caption, style = t(12, color = x.onSurfaceVariant))
+            }
+            if (showSender) {
+                Spacer(Modifier.height(if (showReceiver) 10.dp else 12.dp))
+                Btn(
+                    tr("Привязать другое устройство", "Link another device"),
+                    null,
+                    primary = false,
+                    enabled = !busy,
+                    modifier = Modifier.testTag("account-share-qr"),
+                ) { onOpenShareLinkQr?.invoke() }
+            }
+            if (linked && !ready) {
                 Spacer(Modifier.height(6.dp))
                 Text(
                     tr("Сервер недоступен — приложение переподключается.", "Server is unreachable — reconnecting."),
                     style = t(12, color = x.onSurfaceVariant),
                 )
+                if (!desktopMode && !guestMode && !ytSignedIn && onYouTubeSignIn != null) {
+                    Spacer(Modifier.height(10.dp))
+                    Btn(
+                        tr("Войти в браузере", "Sign in via browser"),
+                        XIcons.User,
+                        primary = true,
+                        enabled = !busy,
+                        modifier = Modifier.testTag("account-browser-fallback"),
+                    ) { onYouTubeSignIn() }
+                }
             }
         }
         if (!desktopMode) {
             if (guestMode) {
                 Spacer(Modifier.height(6.dp))
                 StatusLine(guestModeStatusText(signInState ?: FeatureState.Unknown, langRu))
-            } else if (!anySigned && (onGoogleSignIn != null || onYouTubeSignIn != null)) {
-                Spacer(Modifier.height(6.dp))
-                StatusLine(
-                    tr(
-                        "Войдите через Google для рекомендаций YouTube Music, библиотеки и синхронизации устройств",
-                        "Sign in with Google for YouTube Music recommendations, your library and device sync",
-                    ),
-                )
-            }
-            if (!guestMode) {
-                if (!ytSignedIn && !ui.linked) {
-                    if (onYouTubeSignIn != null) {
-                        Spacer(Modifier.height(14.dp))
-                        Btn(tr("Войти через Google", "Sign in with Google"), XIcons.User, primary = true, enabled = !busy) { onYouTubeSignIn() }
-                    }
-                    if (onGoogleSignIn != null && onQrYouTubeSync != null && onOpenQrSync != null) {
-                        Spacer(Modifier.height(10.dp))
-                        Btn(tr("Быстрый вход (аккаунт + QR)", "Quick sign-in (account + QR)"), null, primary = onYouTubeSignIn == null, enabled = !busy) {
-                            scope.launch { runChallengeGoogleSignIn { onOpenQrSync() } }
-                        }
-                    }
-                } else if (ui.linked && !ytSignedIn) {
-                    if (onOpenQrSync != null) {
-                        Spacer(Modifier.height(14.dp))
-                        Btn(tr("Сканировать QR с ПК", "Scan QR from PC"), null, primary = true, enabled = !busy) { onOpenQrSync() }
-                    }
-                    if (onYouTubeSignIn != null) {
-                        Spacer(Modifier.height(10.dp))
-                        Btn(tr("Войти в браузере", "Sign in via browser"), XIcons.User, primary = onOpenQrSync == null, enabled = !busy) { onYouTubeSignIn() }
-                    }
-                } else if (!ui.linked && onGoogleSignIn != null) {
-                    Spacer(Modifier.height(14.dp))
-                    Btn(tr("Войти через Google", "Sign in with Google"), XIcons.User, primary = true, enabled = !busy) {
-                        scope.launch { runChallengeGoogleSignIn { onToast(tr("Вы вошли", "You're signed in")) } }
-                    }
-                }
             }
         } else {
-            // Desktop: Connect sign-in is a separate Google OIDC button, available without the YouTube capability
-            // and outside the legacy guest-mode wrapper. The YouTube Music account lives in DesktopAccountControls.
+            // Desktop: the Connect account state lives above; the YouTube Music account lives in DesktopAccountControls.
             Spacer(Modifier.height(12.dp))
             val desktop = requireNotNull(desktopAccount)
             val notice = desktop.googleNotice?.takeIf { it.isNotBlank() }
             if (!ui.linked) {
-                if (onGoogleSignIn != null) {
-                    Btn(
-                        tr("Войти в xMusic Connect через Google", "Sign in to xMusic Connect with Google"),
-                        XIcons.User,
-                        primary = true,
-                        enabled = !busy,
-                    ) {
-                        scope.launch { runChallengeGoogleSignIn { onToast(tr("Вы вошли", "You're signed in")) } }
-                    }
-                    if (notice != null) {
-                        Spacer(Modifier.height(6.dp))
-                        StatusLine(notice)
-                    }
-                } else {
+                if (onGoogleSignIn == null) {
                     StatusLine(notice ?: tr("OAuth не настроен", "Google sign-in is not configured"))
+                } else if (notice != null) {
+                    Spacer(Modifier.height(6.dp))
+                    StatusLine(notice)
                 }
             } else if (notice != null) {
                 Spacer(Modifier.height(6.dp))
@@ -377,7 +236,6 @@ fun ConnectSettingsCard(
                 account = desktop,
                 connectUi = ui,
                 state = signInState ?: FeatureState.Unknown,
-                onShowQr = onOpenYtSyncQr,
                 onToast = onToast,
             )
         }
@@ -466,11 +324,6 @@ fun ConnectSettingsCard(
                         )
                     }
                 }
-            }
-            // Legacy phone sends its own YouTube Music session by QR; desktop owns this in DesktopAccountControls.
-            if (!desktopMode && ytSignedIn && ui.linked && onOpenYtSyncQr != null) {
-                Spacer(Modifier.height(10.dp))
-                Btn(tr("Показать QR", "Show QR"), null, primary = false, enabled = !busy) { onOpenYtSyncQr() }
             }
             if (ui.linked && onDeviceNameSave != null) {
                 Spacer(Modifier.height(12.dp))
@@ -820,97 +673,6 @@ fun DevicesSheet(
     }
 }
 
-/** Bottom sheet shown right after 1-tap Google account selection to pull YouTube Music via PC QR code. */
-@Composable
-fun YtSyncSheet(
-    autoLaunch: Boolean,
-    onQrSync: suspend () -> Result<Unit>,
-    onBrowserSignIn: (() -> Unit)?,
-    onClose: () -> Unit,
-    onToast: (String) -> Unit,
-) {
-    val x = LocalX.current
-    val scope = rememberCoroutineScope()
-    var busy by remember { mutableStateOf(false) }
-
-    suspend fun runScan() {
-        if (busy) return
-        busy = true
-        try {
-            onQrSync().fold(
-                onSuccess = {
-                    Telemetry.log("yt_qr_sync", source = "CONNECT", label = "ok")
-                    onToast(tr("YouTube Music подключён", "YouTube Music connected"))
-                    onClose()
-                },
-                onFailure = { err ->
-                    val cancelled = err.message == tr("Сканирование отменено", "Scan cancelled")
-                    Telemetry.log("yt_qr_sync", source = "CONNECT", label = if (cancelled) "cancelled" else "failed", payload = buildJsonObject {
-                        if (!cancelled) put("error", connectErrorTag(err))
-                    })
-                    if (!cancelled) {
-                        onToast(
-                            tr(
-                                "Не удалось получить сессию. Обновите код и повторите попытку",
-                                "Could not receive the session. Refresh the code and try again",
-                            ),
-                        )
-                    }
-                },
-            )
-        } finally {
-            busy = false
-        }
-    }
-
-    LaunchedEffect(autoLaunch) {
-        if (autoLaunch) runScan()
-    }
-
-    val compact = LocalWindowLayout.current == WindowLayout.COMPACT
-    val scrimInteraction = remember { MutableInteractionSource() }
-    Box(
-        Modifier.fillMaxSize().background(Color.Black.copy(alpha = .45f))
-            .clickable(interactionSource = scrimInteraction, indication = null, onClick = onClose),
-        contentAlignment = if (compact) Alignment.BottomCenter else Alignment.Center,
-    ) {
-        val cardInteraction = remember { MutableInteractionSource() }
-        Column(
-            Modifier.widthIn(max = 460.dp).fillMaxWidth().padding(horizontal = 12.dp, vertical = 12.dp)
-                .glass(RoundedCornerShape(24.dp), x.glassFillStrong)
-                .clickable(interactionSource = cardInteraction, indication = null) {}
-                .padding(18.dp),
-        ) {
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Text(tr("Подключить YouTube Music", "Connect YouTube Music"), style = t(18, FontWeight.SemiBold), modifier = Modifier.weight(1f))
-                IconBtn(XIcons.Close, tr("Закрыть", "Close"), size = 44.dp, iconSize = 20.dp, onClick = onClose)
-            }
-            Spacer(Modifier.height(6.dp))
-            Text(
-                tr(
-                    "Откройте xMusic на устройстве, где уже выполнен вход → Настройки → Показать QR и наведите камеру на код, чтобы не вводить пароль",
-                    "Open xMusic on the device that is already signed in → Settings → Show QR, then point the camera at it to skip the password",
-                ),
-                style = t(13, color = x.onSurfaceVariant),
-            )
-            Spacer(Modifier.height(14.dp))
-            Btn(if (busy) tr("Синхронизация…", "Syncing…") else tr("Сканировать QR с ПК", "Scan QR from PC"), null, primary = true, enabled = !busy) {
-                scope.launch { runScan() }
-            }
-            if (onBrowserSignIn != null) {
-                Spacer(Modifier.height(10.dp))
-                Btn(tr("Войти в браузере", "Sign in via browser"), XIcons.User, primary = false, enabled = !busy) {
-                    onBrowserSignIn()
-                }
-            }
-            Spacer(Modifier.height(10.dp))
-            Btn(tr("Позже", "Later"), null, primary = false, enabled = !busy) {
-                onClose()
-            }
-        }
-    }
-}
-
 /** What this phone's own YouTube session offer looks like right now (the desktop's `yt_sync_qr_state`). */
 data class YtSyncOfferUi(
     val uri: String? = null,
@@ -946,88 +708,6 @@ internal fun ytSyncOfferErrorText(error: String, langRu: Boolean): String {
             "Не удалось получить сессию. Обновите код и повторите попытку"
         } else {
             "Could not receive the session. Refresh the code and try again"
-        }
-    }
-}
-
-/** This phone as the sender: the QR another device scans to pull its YouTube Music session. */
-@Composable
-fun YtSyncShowSheet(offer: YtSyncOfferUi, onRefresh: () -> Unit, onClose: () -> Unit) {
-    val x = LocalX.current
-    val matrix = remember(offer.uri) { offer.uri?.let { runCatching { qrMatrix(it) }.getOrNull() } }
-    val showQr = offer.uri != null && offer.remainingSec > 0
-    // As on the PC: the sheet closes itself once the other device has saved the session.
-    LaunchedEffect(offer.done) { if (offer.done) onClose() }
-
-    val compact = LocalWindowLayout.current == WindowLayout.COMPACT
-    val scrimInteraction = remember { MutableInteractionSource() }
-    Box(
-        Modifier.fillMaxSize().background(Color.Black.copy(alpha = .45f))
-            .clickable(interactionSource = scrimInteraction, indication = null, onClick = onClose),
-        contentAlignment = if (compact) Alignment.BottomCenter else Alignment.Center,
-    ) {
-        val cardInteraction = remember { MutableInteractionSource() }
-        Column(
-            Modifier.widthIn(max = 460.dp).fillMaxWidth().padding(horizontal = 12.dp, vertical = 12.dp)
-                .glass(RoundedCornerShape(24.dp), x.glassFillStrong)
-                .clickable(interactionSource = cardInteraction, indication = null) {}
-                .padding(18.dp),
-        ) {
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Text(tr("Вход на другом устройстве по QR", "Sign in on another device by QR"),
-                    style = t(18, FontWeight.SemiBold), modifier = Modifier.weight(1f))
-                IconBtn(XIcons.Close, tr("Закрыть", "Close"), size = 44.dp, iconSize = 20.dp, onClick = onClose)
-            }
-            Spacer(Modifier.height(6.dp))
-            Text(
-                tr(
-                    "Откройте xMusic на другом устройстве → Настройки → Сканировать QR и наведите камеру на этот код",
-                    "Open xMusic on the other device → Settings → Scan QR, then point its camera at this code",
-                ),
-                style = t(13, color = x.onSurfaceVariant),
-            )
-            Spacer(Modifier.height(14.dp))
-            Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-                when {
-                    showQr && matrix != null -> {
-                        Box(
-                            Modifier.size(268.dp).clip(RoundedCornerShape(12.dp)).background(Color.White).padding(22.dp)
-                                .testTag("yt-qr"),
-                        ) {
-                            Canvas(Modifier.fillMaxSize()) {
-                                val n = matrix.size
-                                val cell = size.minDimension / n
-                                val left = (size.width - cell * n) / 2f
-                                val top = (size.height - cell * n) / 2f
-                                for (r in 0 until n) {
-                                    for (c in 0 until n) {
-                                        if (matrix[r][c]) {
-                                            drawRect(Color.Black, Offset(left + c * cell, top + r * cell), Size(cell, cell))
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    offer.uri != null && !showQr -> {
-                        // An expired QR is never drawn: there is nothing to scan, only Refresh remains.
-                    }
-                    else -> {
-                        Text(tr("QR-код не создан", "No QR code yet"), style = t(14, color = x.onSurfaceVariant))
-                    }
-                }
-            }
-            Spacer(Modifier.height(10.dp))
-            val time = "${offer.remainingSec / 60}:${(offer.remainingSec % 60).toString().padStart(2, '0')}"
-            val line = when {
-                offer.error != null -> ytSyncOfferErrorText(offer.error, Lang.isRu)
-                offer.sent -> tr("Отправлено, жду сохранения…", "Sent, waiting for it to be saved…")
-                showQr -> tr("Код действует $time", "The code is valid for $time")
-                else -> tr("Код истёк", "Code expired")
-            }
-            Text(line, style = t(13, color = if (offer.error != null) x.err else x.onSurfaceVariant))
-            Spacer(Modifier.height(14.dp))
-            Btn(tr("Обновить", "Refresh"), null, primary = false, onClick = onRefresh)
         }
     }
 }
@@ -1131,44 +811,8 @@ internal fun connectErrorText(error: Throwable, langRu: Boolean): String {
         "bad_token", "device_removed" -> if (langRu) "Устройство отвязано — привяжите его заново" else "This device was unlinked — link it again"
         "bad_google_token", "bad_challenge", "auth_failed" -> if (langRu) "Не удалось войти в аккаунт" else "Could not sign in to the account"
         "command_refused" -> if (langRu) "Другое устройство отклонило команду" else "The other device refused the command"
+        "denied", "pair_denied", "declined", "rejected", "pair_declined" ->
+            if (langRu) "Запрос на привязку отклонён" else "Linking request was declined"
         else -> if (langRu) "Не удалось выполнить действие ($tag)" else "Action failed ($tag)"
-    }
-}
-
-/** One-time 6-digit pairing code, its validity countdown and a QR encoding the same digits. */
-@Composable
-private fun PairCodePanel(code: String, remainingSec: Long?) {
-    val x = LocalX.current
-    val matrix = remember(code) { runCatching { qrMatrix(code) }.getOrNull() }
-    Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
-        if (matrix != null) {
-            Box(Modifier.size(168.dp).clip(RoundedCornerShape(12.dp)).background(Color.White).padding(16.dp)) {
-                Canvas(Modifier.fillMaxSize()) {
-                    val n = matrix.size
-                    val cell = size.minDimension / n
-                    val left = (size.width - cell * n) / 2f
-                    val top = (size.height - cell * n) / 2f
-                    for (r in 0 until n) {
-                        for (c in 0 until n) {
-                            if (matrix[r][c]) drawRect(Color.Black, Offset(left + c * cell, top + r * cell), Size(cell, cell))
-                        }
-                    }
-                }
-            }
-            Spacer(Modifier.height(8.dp))
-        }
-        Text(code.chunked(3).joinToString(" "), style = t(26, FontWeight.SemiBold))
-        Spacer(Modifier.height(2.dp))
-        Text(
-            when {
-                remainingSec == null -> tr("Одноразовый код для привязки другого устройства", "One-time code to link another device")
-                remainingSec <= 0L -> tr("Срок действия кода истёк — создайте новый", "The code has expired — create a new one")
-                else -> {
-                    val time = "${remainingSec / 60}:${(remainingSec % 60).toString().padStart(2, '0')}"
-                    tr("Код действует ещё $time", "The code is valid for $time")
-                }
-            },
-            style = t(12, color = x.onSurfaceVariant),
-        )
     }
 }
