@@ -1259,10 +1259,8 @@ class XMusicApp : Application() {
         }
         Telemetry.install(
             Telemetry.Config(
-                // Single-owner phase (owner decision, 24.12.2026): full detailed logs for everyone.
-                // Later remove this temporary override and go back to dev-mode-only detailed fields
-                // (`prefs.get("ui.developer_mode") == "1"`) while keeping basic action logs for all.
-                detailed = { true },
+                // Detailed diagnostics are opt-in developer mode only; release keeps basic action logs for all.
+                detailed = { prefs.get("ui.developer_mode") == "1" },
                 now = { Platform.nowMs() },
                 sessionId = { choiceTracker.currentSessionId() },
                 writer = { event -> telemetryWriter.enqueue(event) },
