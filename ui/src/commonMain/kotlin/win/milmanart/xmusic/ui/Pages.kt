@@ -1632,12 +1632,10 @@ fun QueueContent(
 @Composable
 private fun DesktopFocusSettingsControls(
     focus: DesktopFocusUi,
-    focusState: FeatureState?,
     developerMode: Boolean,
     langRu: Boolean,
 ) {
     val x = LocalX.current
-    val focusUsable = focusState == null || focusState.isUsable || focusState is FeatureState.NeedsConsent
     Spacer(Modifier.height(10.dp))
     SetRow(
         tr("Качество Focus", "Focus quality"),
@@ -1669,23 +1667,16 @@ private fun DesktopFocusSettingsControls(
             focus.device,
         ) { focus.onDevice(it) }
     }
-    SetRow(
-        tr("Щадящий режим", "Low-load mode"),
-        tr("Фоновая подготовка идёт неспешно и уступает видеокарту играм", "Background preparation is paced and yields to games"),
-    ) {
-        Switch(checked = focus.lowLoad, onCheckedChange = { focus.onLowLoad(it) })
+    if (developerMode) {
+        // Developer-only diagnostic toggle; normal users always get full-speed Focus preparation/render.
+        SetRow(
+            tr("Щадящий режим (разработка)", "Low-load mode (developer)"),
+            tr("Фоновая подготовка идёт неспешно и уступает видеокарту играм", "Background preparation is paced and yields to games"),
+        ) {
+            Switch(checked = focus.lowLoad, onCheckedChange = { focus.onLowLoad(it) })
+        }
     }
-    SetRow(
-        tr("Режим фокуса", "Focus mode"),
-        tr("Убирает вокал в реальном времени; выбор запоминается", "Removes vocals in real time; the choice is remembered"),
-    ) {
-        Switch(
-            checked = focus.instrumental,
-            enabled = focus.onInstrumentalToggle != null && (focus.instrumental || focusUsable),
-            onCheckedChange = { if (it != focus.instrumental) focus.onInstrumentalToggle?.invoke() },
-        )
-    }
-    if (focus.onHostToggle != null) {
+    if (focus.onHostToggle != null && (developerMode || focus.hostEnabled || focus.hostSupported)) {
         SetRow(
             tr("Хост Фокуса", "Focus host"),
             when {
@@ -2040,7 +2031,13 @@ fun SettingsPage(theme: String, onTheme: (String) -> Unit, quality: Quality, onQ
                                     }
                                 }
                             }
-                            desktop?.let { DesktopPlaybackControls(audio = it.audio, capabilities = capabilities) }
+                            desktop?.let {
+                                DesktopPlaybackControls(
+                                    audio = it.audio,
+                                    capabilities = capabilities,
+                                    developerMode = developerMode,
+                                )
+                            }
                             val focusState = capabilities?.get(FeatureKey.FOCUS_LOCAL)
                             val focusRecoverable = focusState == FeatureState.Unknown ||
                                 (focusState is FeatureState.Unavailable && when (focusState.reasonCode) {
@@ -2057,6 +2054,8 @@ fun SettingsPage(theme: String, onTheme: (String) -> Unit, quality: Quality, onQ
                             val showFocusRecovery = focusModuleOn && onRecheckFocusModel != null &&
                                 focusRecoverable && focusState !is FeatureState.NeedsConsent &&
                                 focusState != FeatureState.Probing && !focusHost.enabled
+                            val focusControlsAvailable = desktop?.focus != null &&
+                                (focusState == null || focusState.isUsable || focusState is FeatureState.NeedsConsent)
                             if (showNoiseCancellingToggle) {
                                 Card(tr("Шумоподавление", "Noise cancelling")) {
                                     SetRow(
@@ -2072,34 +2071,43 @@ fun SettingsPage(theme: String, onTheme: (String) -> Unit, quality: Quality, onQ
                                         Segment(listOf(false to tr("Выкл", "Off"), true to tr("Вкл", "On")),
                                             focusModuleOn) { on -> onFocusModuleToggle.invoke(on) }
                                     }
-                                    if (focusState != null && focusState !is FeatureState.Ready) {
-                                        StatusLine(capabilityStatusText(focusState, langRu))
+                                    // Raw capability reasons are developer diagnostics only; normal UI shows the control.
+                                    if (developerMode && focusState != null && focusState !is FeatureState.Ready) {
+                                        StatusLine(
+                                            capabilityStatusText(localizedFocusCapabilityState(focusState, langRu), langRu),
+                                        )
                                     }
                                 }
                             }
-                            if (capabilities != null) {
-                                // Focus placement as reported by the registry without duplicating FOCUS_LOCAL.
-                                val focusKeys = buildList {
-                                    if (!showNoiseCancellingToggle) add(FeatureKey.FOCUS_LOCAL)
-                                    add(FeatureKey.FOCUS_NPU)
-                                    add(FeatureKey.FOCUS_GPU)
-                                    add(FeatureKey.FOCUS_HOST)
-                                }
+                            val showFocusCard = capabilities != null && (
+                                developerMode || focusControlsAvailable || showFocusRecovery
+                            )
+                            if (showFocusCard) {
                                 Card(tr("Focus", "Focus")) {
-                                    for (key in focusKeys) {
-                                        CapabilityStatusRow(
-                                            focusCapabilityTitle(key, langRu),
-                                            capabilities[key],
-                                            testTag = "capability-${key.name}",
-                                        )
+                                    if (developerMode) {
+                                        // Technical Focus capability rows are diagnostics only; localized summaries.
+                                        val focusKeys = buildList {
+                                            if (!showNoiseCancellingToggle) add(FeatureKey.FOCUS_LOCAL)
+                                            add(FeatureKey.FOCUS_NPU)
+                                            add(FeatureKey.FOCUS_GPU)
+                                            add(FeatureKey.FOCUS_HOST)
+                                        }
+                                        for (key in focusKeys) {
+                                            CapabilityStatusRow(
+                                                focusCapabilityTitle(key, langRu),
+                                                localizedFocusCapabilityState(capabilities[key], langRu),
+                                                testTag = "capability-${key.name}",
+                                            )
+                                        }
                                     }
                                     desktop?.focus?.let { focusUi ->
-                                        DesktopFocusSettingsControls(
-                                            focus = focusUi,
-                                            focusState = focusState,
-                                            developerMode = developerMode,
-                                            langRu = langRu,
-                                        )
+                                        if (developerMode || focusControlsAvailable) {
+                                            DesktopFocusSettingsControls(
+                                                focus = focusUi,
+                                                developerMode = developerMode,
+                                                langRu = langRu,
+                                            )
+                                        }
                                     }
                                     if (showFocusRecovery) {
                                         Spacer(Modifier.height(10.dp))
@@ -2107,6 +2115,8 @@ fun SettingsPage(theme: String, onTheme: (String) -> Unit, quality: Quality, onQ
                                             primary = false, onClick = onRecheckFocusModel)
                                     }
                                 }
+                            }
+                            if (capabilities != null) {
                                 if (desktop == null) {
                                     val eqState = capabilities[FeatureKey.EQUALIZER]
                                     Card(tr("Эквалайзер", "Equalizer")) {

@@ -21,6 +21,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class DesktopLocalFocusTest {
@@ -186,18 +187,20 @@ class DesktopLocalFocusTest {
 
     @Test
     fun configLoadsLegacyKeysPersistsAndPolicyPacesOnlyNonUrgentLowLoadWindows() {
+        assertFalse(DesktopFocusConfig().lowLoad, "full-speed non-gentle Focus must be the default")
         val legacy = FocusTestPrefs(
             mapOf(
                 "quality" to "light",
                 "device" to "gpu",
-                "low_load" to "0",
+                "low_load" to "1",
                 "instrumental" to "1",
             ),
         )
         val loaded = DesktopFocusConfigStore.load(legacy)
         assertEquals(DesktopFocusPreset.LIGHT, loaded.preset)
         assertEquals(DesktopFocusDevice.DML, loaded.device)
-        assertFalse(loaded.lowLoad)
+        assertFalse(loaded.lowLoad, "legacy low-load preference must be ignored (full-speed default)")
+        assertNull(legacy.get("low_load"), "legacy low-load preference must be cleared")
         assertTrue(loaded.instrumental)
         assertEquals(1_250L, loaded.offGraceMs)
         assertTrue(DesktopFocusConfigStore.loadInstrumental(legacy))
@@ -213,11 +216,11 @@ class DesktopLocalFocusTest {
         val roundTrip = DesktopFocusConfigStore.load(prefs)
         assertEquals(DesktopFocusPreset.MAX, roundTrip.preset)
         assertEquals(DesktopFocusDevice.CPU, roundTrip.device)
-        assertTrue(roundTrip.lowLoad)
+        assertFalse(roundTrip.lowLoad, "low-load is developer-session-only and never restored on launch")
         assertTrue(roundTrip.instrumental)
         assertEquals("max", prefs.get(DesktopFocusConfigStore.PREF_PRESET))
         assertEquals("cpu", prefs.get(DesktopFocusConfigStore.PREF_DEVICE))
-        assertEquals("1", prefs.get(DesktopFocusConfigStore.PREF_LOW_LOAD))
+        assertNull(prefs.get(DesktopFocusConfigStore.PREF_LOW_LOAD))
 
         assertEquals(200L, DesktopFocusPolicy.pacingDelayMs(lowLoad = true, urgent = false, lastWindowMs = 100L))
         assertEquals(0L, DesktopFocusPolicy.pacingDelayMs(lowLoad = true, urgent = true, lastWindowMs = 100L))
@@ -243,6 +246,8 @@ class DesktopLocalFocusTest {
                 stft = FakeFocusStft(),
                 runLoop = false,
             )
+            assertFalse(local.config.lowLoad, "default Focus preparation must run full speed")
+            // Explicit developer-mode low-load toggle still exercises pacing in-session.
             local.config = local.config.copy(lowLoad = true)
             local.refreshCapability()
             val track = FakeFocusTrack()

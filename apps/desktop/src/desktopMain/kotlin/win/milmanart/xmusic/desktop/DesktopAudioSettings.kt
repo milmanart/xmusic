@@ -40,7 +40,10 @@ internal data class DesktopAudioState(
 )
 
 /**
- * Serialized owner of desktop output-device selection and the 10-band equalizer (P6.3 / P8).
+ * Serialized owner of desktop output-device diagnostics and the 10-band equalizer (P6.3 / P8).
+ *
+ * Playback always starts on the OS/WASAPI default output device: any saved `audio.device` preference is ignored
+ * and cleared during restore. Device enumeration/switching remains only for developer-mode diagnostics and tests.
  *
  * One worker coroutine owns every engine call, FIR design, preferences write and device enumeration, so nothing
  * runs on the EDT and operations never interleave. Every user EQ edit carries a sequence number; stale results
@@ -129,9 +132,6 @@ internal class DesktopAudioSettings(
             reason.contains("ABI", ignoreCase = true)
     }
 
-    private fun savedDeviceUnavailableMessage(): String =
-        tr("Сохранённое устройство недоступно. Используется системное", "Saved device unavailable. Using the system default")
-
     private fun switchFailedMessage(): String =
         tr("Не удалось переключить устройство", "Could not switch output device")
 
@@ -189,35 +189,24 @@ internal class DesktopAudioSettings(
     }
 
     private fun restoreDevice() {
+        // The app always uses the OS/WASAPI default output device. Any previously saved device preference is
+        // ignored and reset so older profiles cannot keep a non-default route.
+        if (prefs.get(PREF_DEVICE) != null) {
+            runCatching { prefs.put(PREF_DEVICE, null) }
+        }
+        confirmedDeviceId = null
         if (engine is UnavailableAudioEngine) {
             devices = emptyList()
-            confirmedDeviceId = null
-            _state.update { it.copy(outputDevices = emptyList(), selectedOutputDeviceId = null, deviceNotice = null) }
+            _state.update { it.copy(outputDevices = emptyList(), selectedOutputDeviceId = null, deviceNotice = null, deviceBusy = false) }
             return
         }
-        val rawSavedId = prefs.get(PREF_DEVICE)
-        val savedId = if (rawSavedId.isNullOrBlank()) null else rawSavedId
         val fresh = listDevicesSafe()
         devices = fresh
-        var notice: String? = null
-        if (savedId == null) {
-            confirmedDeviceId = null
-        } else if (fresh.none { it.id == savedId }) {
-            // Keep the saved preference; use the system default route without overwriting audio.device.
-            confirmedDeviceId = null
-            notice = savedDeviceUnavailableMessage()
-        } else if (setDeviceSafe(savedId)) {
-            confirmedDeviceId = savedId
-        } else {
-            confirmedDeviceId = null
-            runCatching { setDeviceSafe(null) }
-            notice = switchFailedMessage()
-        }
         _state.update {
             it.copy(
                 outputDevices = fresh,
-                selectedOutputDeviceId = confirmedDeviceId,
-                deviceNotice = notice,
+                selectedOutputDeviceId = null,
+                deviceNotice = null,
                 deviceBusy = false,
             )
         }
@@ -265,6 +254,7 @@ internal class DesktopAudioSettings(
         if (!sent) _state.update { it.copy(deviceBusy = false) }
     }
 
+    /** Developer/diagnostic in-session device switch; startup always resets back to the system default. */
     private fun doSelectDevice(id: String?) {
         if (engine is UnavailableAudioEngine) {
             _state.update { it.copy(selectedOutputDeviceId = null, deviceNotice = switchFailedMessage()) }

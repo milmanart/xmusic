@@ -456,10 +456,10 @@ fun ConnectSettingsCard(
 }
 
 /**
- * Shared Focus-host switch/status row for both the legacy null snapshot and registry branches.
- * With a wired callback an enabled host keeps a checked operable off switch (with the non-ready
- * reason beside it) even after losing support, module, network or developer mode; without a
- * callback it stays status-only. Enabling is gated by [canToggleFocusHost].
+ * Shared Focus-host switch for both the legacy null snapshot and registry branches.
+ * A wired enabled host keeps a checked operable off switch even after losing support, module,
+ * network or developer mode. Detailed host capability statuses are developer-mode diagnostics only.
+ * Enabling is gated by [canToggleFocusHost].
  */
 @Composable
 internal fun FocusHostControl(
@@ -501,19 +501,17 @@ internal fun FocusHostControl(
                 colors = monochromeSwitchColors(),
             )
         }
-        if (!legacy && state != null && state !is FeatureState.Ready) {
-            StatusLine(capabilityStatusText(state, langRu))
+        if (developerMode && !legacy && state != null && state !is FeatureState.Ready) {
+            StatusLine(
+                capabilityStatusText(localizedFocusCapabilityState(state, langRu), langRu),
+            )
         }
-    } else if (legacy) {
-        if (host.enabled || host.supported || developerMode) {
-            Spacer(Modifier.height(4.dp))
-            StatusLine(tr("Хост Фокуса", "Focus host"))
-        }
-    } else {
+    } else if (developerMode) {
+        // Technical host status is developer diagnostics only; normal users see either a useful switch or nothing.
         Spacer(Modifier.height(4.dp))
         CapabilityStatusRow(
             tr("Хост Фокуса", "Focus host"),
-            state ?: FeatureState.Unknown,
+            localizedFocusCapabilityState(state ?: FeatureState.Unknown, langRu),
             testTag = "capability-FOCUS_HOST",
         )
     }

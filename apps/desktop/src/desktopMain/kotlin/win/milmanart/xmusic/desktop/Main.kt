@@ -965,7 +965,6 @@ private fun DesktopApplicationContent(
                 preset = focusConfig.preset.value,
                 device = focusConfig.device.value,
                 lowLoad = focusConfig.lowLoad,
-                instrumental = playerUi.vocalOff,
                 hostEnabled = focusHostUi.enabled,
                 hostSupported = focusHostUi.supported,
                 hostBusy = focusHostCaps.busy,
@@ -986,7 +985,6 @@ private fun DesktopApplicationContent(
                     focusConfig = next
                     graph.updateFocusConfig(next)
                 },
-                onInstrumentalToggle = { graph.setInstrumentalPreference(!graph.player.ui.value.vocalOff) },
                 onHostToggle = if (!smoke) ({ on -> graph.setFocusHostEnabled(on) }) else null,
             ),
         )

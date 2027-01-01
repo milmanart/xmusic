@@ -40,8 +40,7 @@ data class DesktopUiBindings(
 data class DesktopFocusUi(
     val preset: String = "balanced",
     val device: String = "auto",
-    val lowLoad: Boolean = true,
-    val instrumental: Boolean = false,
+    val lowLoad: Boolean = false,
     val hostEnabled: Boolean = false,
     val hostSupported: Boolean = false,
     val hostBusy: Boolean = false,
@@ -50,7 +49,6 @@ data class DesktopFocusUi(
     val onPreset: (String) -> Unit = {},
     val onDevice: (String) -> Unit = {},
     val onLowLoad: (Boolean) -> Unit = {},
-    val onInstrumentalToggle: (() -> Unit)? = null,
     val onHostToggle: ((Boolean) -> Unit)? = null,
 )
 

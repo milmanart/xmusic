@@ -797,6 +797,7 @@ fun App(
                                 key = shortcutKeyOf(event),
                                 ctrlMeta = event.isCtrlPressed || event.isMetaPressed,
                                 textInputFocused = shortcuts.textInputFocused,
+                                arrowInputFocused = shortcuts.arrowInputFocused,
                                 alt = event.isAltPressed,
                                 shift = event.isShiftPressed,
                                 modalOpen = modalOpen,

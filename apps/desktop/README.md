@@ -151,6 +151,20 @@ thread-safe, atomic, with corrupt-file quarantine. Keys that look like secrets
   environment-override notice, and tray/hotkeys/SMTC/sleep capability rows. The broker URL field registers with
   `trackTextInputFocus` so window shortcuts (Space, arrows, `m`) never steal typing; prefs writes run on
   `Dispatchers.IO`, and states derive from the live capability snapshot.
+- **Settings cleanup (owner, release UX):** normal users see no audio output-device picker: playback always
+  starts on the OS/WASAPI default output, and legacy `audio.device` selections are ignored and cleared on
+  restore. Device selection/enumeration remains a developer-mode diagnostic (`DesktopPlaybackControls`), as do
+  Focus capability status rows and the legacy low-load switch. The duplicate Focus-mode switch was removed from
+  Settings (Focus is controlled from the player/Now Playing); Focus render/preparation defaults to full speed
+  (`lowLoad=false`, old `focus.low_load` cleared/ignored). Normal Focus UI keeps only useful controls when Focus
+  is usable and hides raw host reasons; developer mode shows localized Focus diagnostics.
+- **10-band equalizer UI** (`EqualizerUi.kt`, design consulted with Neon): compact vertical faders with a smooth
+  response curve, dashed 0 dB line, +12/+6/0/−6/−12 dB axis, frequency labels, one-line scrollable preset chips
+  (`[Выкл] [Свой] | presets`), Reset in the header (keeps the remembered Custom curve), hover/focus/keyboard
+  arrows/Home/End/0/PageUp/PageDown and pointer/touch dragging. Wide cards fit all 10 bands; narrow `<380 dp`
+  layouts pin the dB axis and horizontally scroll accessible 42 dp touch targets. Existing test tags and the
+  host coalescing/awaiting-echo drag barrier are preserved; `ShortcutState.arrowInputFocused` keeps window
+  volume/seek shortcuts from stealing fader arrows.
 - **Capability registry**: every `FeatureKey` has an explicit state. `AUDIO_ENGINE`, `CONNECT_SYNC`,
   `OFFLINE_DOWNLOADS`, `SYSTEM_TRAY`, `GLOBAL_HOTKEYS`, `SLEEP_INHIBIT` follow live runtime state; language
   switches recompute localized messages without resetting dynamic states.
@@ -227,6 +241,11 @@ thread-safe, atomic, with corrupt-file quarantine. Keys that look like secrets
 - `DesktopSettingsCardTest` - Compose UI tests: technical Connect broker, tray and capability rows are absent
   from the normal UI; developer mode reveals diagnostics and the broker URL field still marks text-input focus so
   window shortcuts stay suppressed.
+- `DesktopSettingsUiParityTest` / `AdaptiveUiTest` also cover hidden normal output-device/Focus/low-load controls,
+  developer-mode diagnostics, the redesigned equalizer (presets, vertical drag, semantics SetProgress, narrow
+  340 dp layout and keyboard arrows).
+- `DesktopAudioSettingsTest` covers ignoring/clearing legacy saved output devices on restore;
+  `DesktopLocalFocusTest` covers the full-speed default and ignored legacy `low_load` preference.
 - `DesktopWindowBindingsTest` / `DesktopIntegrationOsTest` cover automatic close-to-tray with an installed tray,
   missing-tray quit, smoke isolation and release Connect defaults.
 - `:connect` tests: lifecycle/teardown/superseded auth/real loopback WebSocket (pair/create/approve/transfer/

@@ -205,26 +205,21 @@ class DesktopAudioSettingsTest {
     }
 
     @Test
-    fun missingDeviceFallsBackWithoutOverwritingId() = runBlocking {
+    fun savedDeviceIsIgnoredAndResetToSystemDefault() = runBlocking {
         withLang("en") {
             val dir = tempDir()
             val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
             try {
                 val prefs = FilePrefs(dir.resolve("prefs.json"))
-                prefs.put(DesktopAudioSettings.PREF_DEVICE, "saved-device")
-                val engine = FakeAudioEngine().apply {
-                    devices = listOf(AudioOutputDevice("other-device", "Other", isDefault = true))
-                }
+                prefs.put(DesktopAudioSettings.PREF_DEVICE, "dev-a")
+                val engine = FakeAudioEngine()
                 val settings = DesktopAudioSettings(engine, prefs, scope)
                 settings.restore()
                 val state = settings.state.value
-                assertNull(state.selectedOutputDeviceId, "missing saved device must use the system route")
-                assertEquals(
-                    "Saved device unavailable. Using the system default",
-                    state.deviceNotice,
-                )
-                assertEquals("saved-device", prefs.get(DesktopAudioSettings.PREF_DEVICE), "missing saved id must not be overwritten")
-                assertTrue(engine.setDeviceCalls.none { it == "saved-device" }, "missing saved device must not be applied")
+                assertNull(state.selectedOutputDeviceId, "startup must always use the system default")
+                assertNull(state.deviceNotice)
+                assertNull(prefs.get(DesktopAudioSettings.PREF_DEVICE), "legacy saved device must be reset")
+                assertTrue(engine.setDeviceCalls.isEmpty(), "startup must never apply a saved device")
                 assertEquals(1, engine.listCalls.get())
                 settings.closeAndDrain()
             } finally {
@@ -235,7 +230,7 @@ class DesktopAudioSettingsTest {
     }
 
     @Test
-    fun reopenFailureRestoresPriorChoice() = runBlocking {
+    fun developerSelectionRollsBackAndRestartResetsToSystemDefault() = runBlocking {
         withLang("en") {
             val dir = tempDir()
             val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -245,8 +240,15 @@ class DesktopAudioSettingsTest {
                 val engine = FakeAudioEngine()
                 val settings = DesktopAudioSettings(engine, prefs, scope)
                 settings.restore()
+                assertNull(settings.state.value.selectedOutputDeviceId)
+                assertNull(prefs.get(DesktopAudioSettings.PREF_DEVICE))
+                assertTrue(engine.setDeviceCalls.isEmpty())
+
+                // Explicit in-session developer/diagnostic selection works; startup ignored the legacy pref.
+                settings.selectDevice("dev-a")
+                assertTrue(awaitTrue { engine.setDeviceCalls == listOf("dev-a") && !settings.state.value.deviceBusy })
                 assertEquals("dev-a", settings.state.value.selectedOutputDeviceId)
-                assertEquals(listOf("dev-a"), engine.setDeviceCalls.toList())
+                assertEquals("dev-a", prefs.get(DesktopAudioSettings.PREF_DEVICE))
 
                 engine.setDeviceCalls.clear()
                 engine.acceptSet = { id -> id == "dev-a" || id == null }
@@ -257,7 +259,7 @@ class DesktopAudioSettingsTest {
                 assertEquals("dev-a", prefs.get(DesktopAudioSettings.PREF_DEVICE), "failed selection must not overwrite prefs")
                 assertEquals("Could not switch output device", settings.state.value.deviceNotice)
 
-                // Explicit system choice is accepted and stored as an empty string.
+                // Explicit system choice is accepted.
                 engine.setDeviceCalls.clear()
                 engine.acceptSet = { true }
                 settings.selectDevice(null)
@@ -265,6 +267,15 @@ class DesktopAudioSettingsTest {
                 assertNull(settings.state.value.selectedOutputDeviceId)
                 assertEquals("", prefs.get(DesktopAudioSettings.PREF_DEVICE))
                 settings.closeAndDrain()
+
+                // Even a developer selection is not restored on the next launch: system default wins and pref clears.
+                val engine2 = FakeAudioEngine()
+                val settings2 = DesktopAudioSettings(engine2, FilePrefs(dir.resolve("prefs.json")), scope)
+                settings2.restore()
+                assertNull(settings2.state.value.selectedOutputDeviceId)
+                assertNull(FilePrefs(dir.resolve("prefs.json")).get(DesktopAudioSettings.PREF_DEVICE))
+                assertTrue(engine2.setDeviceCalls.isEmpty())
+                settings2.closeAndDrain()
             } finally {
                 scope.cancel()
                 delete(dir)
@@ -283,10 +294,14 @@ class DesktopAudioSettingsTest {
                 val engine = FakeAudioEngine()
                 val settings = DesktopAudioSettings(engine, prefs, scope)
                 settings.restore()
-                assertEquals(listOf("dev-a"), engine.setDeviceCalls.toList())
-                val listBefore = engine.listCalls.get()
+                assertNull(settings.state.value.selectedOutputDeviceId)
+                assertNull(prefs.get(DesktopAudioSettings.PREF_DEVICE))
+                assertTrue(engine.setDeviceCalls.isEmpty())
 
-                // Refresh/resume enumerates only: no device switch and no play/pause side effects.
+                // Developer-mode explicit in-session selection, then refresh/resume enumerates only.
+                settings.selectDevice("dev-a")
+                assertTrue(awaitTrue { engine.setDeviceCalls == listOf("dev-a") && !settings.state.value.deviceBusy })
+                val listBefore = engine.listCalls.get()
                 settings.refreshDevices()
                 assertTrue(awaitTrue { engine.listCalls.get() > listBefore })
                 assertEquals(listOf("dev-a"), engine.setDeviceCalls.toList(), "refresh must not switch the device")

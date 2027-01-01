@@ -212,6 +212,7 @@ class AdaptiveUiTest {
             ))
             // Previously saved DOWNLOADS tab: must be redirected to GENERAL because downloads are unavailable.
             var tab by mutableStateOf(SettingsTab.DOWNLOADS)
+            var developerMode by mutableStateOf(false)
             val reportedTabs = mutableListOf<SettingsTab>()
             val chrome = ChromeState()
             val shortcuts = ShortcutState()
@@ -233,7 +234,7 @@ class AdaptiveUiTest {
                             version = "0.3.30-test",
                             onCheckUpdate = {},
                             onAutoCheckUpdate = {},
-                            developerMode = false,
+                            developerMode = developerMode,
                             onDeveloperMode = {},
                             onFocusModuleToggle = {},
                             tab = tab,
@@ -260,23 +261,34 @@ class AdaptiveUiTest {
             // Guest-mode hint instead of sign-in controls.
             onNodeWithText("Гостевой режим · ", substring = true).assertIsDisplayed()
 
-            // Sound tab: Focus module toggle is replaced by a single honest status row (no duplicate FOCUS_LOCAL).
+            // Sound tab in normal mode: technical Focus rows and raw English/desktop reasons are hidden.
             onNodeWithText("Звук").performClick()
             waitForIdle()
             assertEquals(SettingsTab.PLAYBACK, tab)
-            onAllNodesWithText("xcore DLL не найден", substring = true).assertCountEquals(1)
+            onNodeWithTag("capability-FOCUS_LOCAL").assertDoesNotExist()
+            onNodeWithTag("capability-FOCUS_NPU").assertDoesNotExist()
+            onNodeWithTag("capability-FOCUS_GPU").assertDoesNotExist()
+            onNodeWithTag("capability-FOCUS_HOST").assertDoesNotExist()
+            onAllNodesWithText("xcore DLL не найден", substring = true).assertCountEquals(0)
+            onAllNodesWithText("NPU не найден", substring = true).assertCountEquals(0)
             onAllNodesWithText("Вкл").assertCountEquals(0)
             onAllNodesWithText("Выкл").assertCountEquals(0)
-
-            // Focus placement rows report real states.
-            onNodeWithTag("capability-FOCUS_NPU").assertIsDisplayed()
-            onNodeWithText("NPU не найден", substring = true).assertIsDisplayed()
-            onNodeWithTag("capability-FOCUS_GPU").assertIsDisplayed()
-            onNodeWithTag("capability-FOCUS_HOST").assertIsDisplayed()
 
             // Equalizer: profile may exist, DSP is not active — status and note, no sliders.
             onNodeWithTag("capability-EQUALIZER").assertIsDisplayed()
             onNodeWithText("DSP-фильтр xcore в разработке", substring = true).assertIsDisplayed()
+
+            // Developer mode reveals localized Focus diagnostics without raw desktop host messages.
+            runOnUiThread { developerMode = true }
+            waitForIdle()
+            onNodeWithTag("capability-FOCUS_LOCAL").assertIsDisplayed()
+            onNodeWithTag("capability-FOCUS_NPU").assertIsDisplayed()
+            onNodeWithTag("capability-FOCUS_GPU").assertIsDisplayed()
+            onNodeWithTag("capability-FOCUS_HOST").assertIsDisplayed()
+            onAllNodesWithText("xcore DLL не найден", substring = true).assertCountEquals(0)
+            onAllNodesWithText("NPU не найден", substring = true).assertCountEquals(0)
+            onAllNodesWithText("не хватает компонента среды выполнения", substring = true).assertCountEquals(2)
+            onAllNodesWithText("нужное оборудование не найдено", substring = true).assertCountEquals(2)
         }
 
     @Test
@@ -735,9 +747,10 @@ class AdaptiveUiTest {
     fun enabledHostCanBeStoppedWhileWarmingFailedOrDisconnected() =
         runDesktopComposeUiTest(width = 900, height = 1800) {
             var hostState by mutableStateOf<FeatureState>(
-                FeatureState.Unavailable(ReasonCode.SERVICE_UNAVAILABLE),
+                FeatureState.Unavailable(ReasonCode.SERVICE_UNAVAILABLE, "Focus host is turned off"),
             )
             var hostEnabled by mutableStateOf(true)
+            var developerMode by mutableStateOf(false)
             val changes = mutableListOf<Boolean>()
             var tab by mutableStateOf(SettingsTab.GENERAL)
             setContent {
@@ -755,7 +768,7 @@ class AdaptiveUiTest {
                         version = "0.3.30-test",
                         onCheckUpdate = {},
                         onAutoCheckUpdate = {},
-                        developerMode = false,
+                        developerMode = developerMode,
                         onDeveloperMode = {},
                         focusHost = FocusHostUi(supported = false, enabled = hostEnabled),
                         onFocusHostToggle = { on ->
@@ -770,17 +783,30 @@ class AdaptiveUiTest {
             }
             waitForIdle()
 
-            // Enabled + wired host is shown checked and operable even unsupported, module off and not ready.
+            // Normal UI shows the operable switch but no raw technical status/reason text.
             onNodeWithTag("focus-host-switch").assertIsDisplayed().assertIsOn()
-            onNodeWithText(capabilityStatusText(hostState, langRu = true), substring = true).assertIsDisplayed()
+            onAllNodesWithText("Focus host is turned off", substring = true).assertCountEquals(0)
+            onNodeWithTag("capability-FOCUS_HOST").assertDoesNotExist()
 
-            runOnUiThread { hostState = FeatureState.Unavailable(ReasonCode.MODEL_MISSING) }
+            // Developer mode shows the localized diagnostic status too.
+            runOnUiThread { developerMode = true }
             waitForIdle()
             onNodeWithTag("focus-host-switch").assertIsDisplayed().assertIsOn()
-            onNodeWithText(capabilityStatusText(hostState, langRu = true), substring = true).assertIsDisplayed()
+            onAllNodesWithText("Focus host is turned off", substring = true).assertCountEquals(0)
+            onNodeWithText(capabilityStatusText(localizedFocusCapabilityState(hostState, langRu = true), langRu = true), substring = true).assertIsDisplayed()
 
-            runOnUiThread { hostState = FeatureState.Unavailable(ReasonCode.SERVICE_UNAVAILABLE) }
+            runOnUiThread { hostState = FeatureState.Unavailable(ReasonCode.MODEL_MISSING, "Focus host needs a verified Focus model") }
             waitForIdle()
+            onNodeWithTag("focus-host-switch").assertIsDisplayed().assertIsOn()
+            onAllNodesWithText("Focus host needs a verified Focus model", substring = true).assertCountEquals(0)
+            onNodeWithText(capabilityStatusText(localizedFocusCapabilityState(hostState, langRu = true), langRu = true), substring = true).assertIsDisplayed()
+
+            runOnUiThread {
+                developerMode = false
+                hostState = FeatureState.Unavailable(ReasonCode.SERVICE_UNAVAILABLE)
+            }
+            waitForIdle()
+            onAllNodesWithText(capabilityStatusText(hostState, langRu = true), substring = true).assertCountEquals(0)
             onNodeWithTag("focus-host-switch").assertIsDisplayed().assertIsOn().performClick()
             waitForIdle()
             assertEquals(listOf(false), changes)
@@ -791,6 +817,7 @@ class AdaptiveUiTest {
     fun nullModuleToggleCallbackDoesNotFabricateDesktopControl() =
         runDesktopComposeUiTest(width = 900, height = 1800) {
             var capabilities by mutableStateOf<CapabilitySnapshot?>(null)
+            var developerMode by mutableStateOf(false)
             var tab by mutableStateOf(SettingsTab.PLAYBACK)
             setContent {
                 TestTheme {
@@ -802,7 +829,7 @@ class AdaptiveUiTest {
                         version = "0.3.30-test",
                         onCheckUpdate = {},
                         onAutoCheckUpdate = {},
-                        developerMode = false,
+                        developerMode = developerMode,
                         onDeveloperMode = {},
                         onFocusModuleToggle = null,
                         tab = tab,
@@ -826,6 +853,10 @@ class AdaptiveUiTest {
             waitForIdle()
             onAllNodesWithText("Вкл").assertCountEquals(0)
             onAllNodesWithText("Выкл").assertCountEquals(0)
+            // No fabricated control; technical rows stay hidden in normal UI.
+            onNodeWithTag("capability-FOCUS_LOCAL").assertDoesNotExist()
+            runOnUiThread { developerMode = true }
+            waitForIdle()
             onNodeWithTag("capability-FOCUS_LOCAL").assertIsDisplayed()
         }
 }

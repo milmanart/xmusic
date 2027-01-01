@@ -92,7 +92,7 @@ enum class DesktopFocusDevice(val value: String) {
 data class DesktopFocusConfig(
     val preset: DesktopFocusPreset = DesktopFocusPreset.BALANCED,
     val device: DesktopFocusDevice = DesktopFocusDevice.AUTO,
-    val lowLoad: Boolean = true,
+    val lowLoad: Boolean = false,
     val instrumental: Boolean = false,
     val offGraceMs: Long = DEFAULT_OFF_GRACE_MS,
 ) {
@@ -119,18 +119,27 @@ object DesktopFocusConfigStore {
     fun load(prefs: Prefs): DesktopFocusConfig {
         val preset = DesktopFocusPreset.from(prefs.get(PREF_PRESET) ?: prefs.get(LEGACY_PRESET))
         val device = DesktopFocusDevice.from(prefs.get(PREF_DEVICE) ?: prefs.get(LEGACY_DEVICE))
-        val rawLowLoad = prefs.get(PREF_LOW_LOAD) ?: prefs.get(LEGACY_LOW_LOAD)
-        val lowLoad = rawLowLoad?.trim()?.lowercase()?.let { it == "1" || it == "true" } ?: true
+        // Focus preparation/render always runs at full speed by default. Older persisted low-load values came
+        // from the previous gentle default and must not throttle users; clear them and ignore any dev toggle on
+        // the next launch. Developer mode may still exercise low-load pacing in-session.
+        if (prefs.get(PREF_LOW_LOAD) != null || prefs.get(LEGACY_LOW_LOAD) != null) {
+            runCatching {
+                prefs.put(PREF_LOW_LOAD, null)
+                prefs.put(LEGACY_LOW_LOAD, null)
+            }
+        }
         val instrumental = parseBool(
             prefs.get(PREF_INSTRUMENTAL) ?: prefs.get(LEGACY_FOCUS_ON) ?: prefs.get(LEGACY_INSTRUMENTAL),
         )
-        return DesktopFocusConfig(preset = preset, device = device, lowLoad = lowLoad, instrumental = instrumental)
+        return DesktopFocusConfig(preset = preset, device = device, lowLoad = false, instrumental = instrumental)
     }
 
     fun save(prefs: Prefs, config: DesktopFocusConfig) {
         prefs.put(PREF_PRESET, config.preset.value)
         prefs.put(PREF_DEVICE, config.device.value)
-        prefs.put(PREF_LOW_LOAD, if (config.lowLoad) "1" else "0")
+        // low-load is a developer/diagnostic in-session option only, never persisted as a user preference.
+        prefs.put(PREF_LOW_LOAD, null)
+        prefs.put(LEGACY_LOW_LOAD, null)
         prefs.put(PREF_INSTRUMENTAL, if (config.instrumental) "1" else "0")
     }
 
@@ -166,7 +175,7 @@ data class DesktopFocusDiagnostics(
     val backend: String = "",
     val preset: String = DesktopFocusPreset.BALANCED.value,
     val devicePreference: String = DesktopFocusDevice.AUTO.value,
-    val lowLoad: Boolean = true,
+    val lowLoad: Boolean = false,
     val modelId: String = "",
     val modelVersion: String = "",
     val modelVerified: Boolean = false,

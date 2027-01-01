@@ -252,6 +252,17 @@ fun focusCapabilityTitle(key: FeatureKey, langRu: Boolean): String = when (key) 
 }
 
 /**
+ * Localized display copy of a Focus capability state for developer diagnostics. Raw desktop host messages are
+ * English-only internal details, so the visible summary comes from the stable [ReasonCode] instead.
+ */
+fun localizedFocusCapabilityState(state: FeatureState, langRu: Boolean): FeatureState = when (state) {
+    is FeatureState.Unavailable -> state.copy(message = capabilityReasonText(state.reasonCode, langRu))
+    is FeatureState.Degraded -> state.copy(message = capabilityReasonText(state.reasonCode, langRu))
+    is FeatureState.NeedsConsent -> state.copy(summary = capabilityReasonText(ReasonCode.CONSENT_REQUIRED, langRu))
+    else -> state
+}
+
+/**
  * Read-only status row: a title and the localized state/reason. Never clickable — an unavailable feature gets a
  * reason here instead of a fake switch.
  */

@@ -95,6 +95,7 @@ fun shortcutFor(
     key: ShortcutKey,
     ctrlMeta: Boolean = false,
     textInputFocused: Boolean = false,
+    arrowInputFocused: Boolean = false,
     alt: Boolean = false,
     shift: Boolean = false,
     modalOpen: Boolean = false,
@@ -104,7 +105,7 @@ fun shortcutFor(
     if (key == ShortcutKey.ESCAPE) {
         return when {
             topLayerOpen -> ShortcutAction.DISMISS_TOP
-            textInputFocused -> ShortcutAction.BLUR_INPUT
+            textInputFocused || arrowInputFocused -> ShortcutAction.BLUR_INPUT
             canGoBack -> ShortcutAction.BACK
             else -> ShortcutAction.NONE
         }
@@ -114,6 +115,12 @@ fun shortcutFor(
     // Ctrl/Meta + F jumps to Search even when another text field (e.g. device name) owns focus.
     if (key == ShortcutKey.F && ctrlMeta && !shift) return ShortcutAction.FOCUS_SEARCH
     if (textInputFocused) return ShortcutAction.NONE
+    if (arrowInputFocused &&
+        (key == ShortcutKey.ARROW_LEFT || key == ShortcutKey.ARROW_RIGHT ||
+            key == ShortcutKey.ARROW_UP || key == ShortcutKey.ARROW_DOWN)
+    ) {
+        return ShortcutAction.NONE
+    }
     return when (key) {
         ShortcutKey.SPACE -> if (!ctrlMeta && !shift) ShortcutAction.TOGGLE_PLAY else ShortcutAction.NONE
         ShortcutKey.M -> if (!ctrlMeta && !shift) ShortcutAction.TOGGLE_MUTE else ShortcutAction.NONE
@@ -144,14 +151,21 @@ fun shortcutFor(
 @Stable
 class ShortcutState {
     private val focusedTextInputs = mutableStateMapOf<String, Boolean>()
+    private val focusedArrowInputs = mutableStateMapOf<String, Boolean>()
 
     var searchFocusRequest by mutableIntStateOf(0)
         private set
 
     val textInputFocused: Boolean get() = focusedTextInputs.isNotEmpty()
+    /** True while a custom control that uses arrow keys (EQ faders, sliders) owns keyboard focus. */
+    val arrowInputFocused: Boolean get() = focusedArrowInputs.isNotEmpty()
 
     fun setTextInputFocused(id: String, focused: Boolean) {
         if (focused) focusedTextInputs[id] = true else focusedTextInputs.remove(id)
+    }
+
+    fun setArrowInputFocused(id: String, focused: Boolean) {
+        if (focused) focusedArrowInputs[id] = true else focusedArrowInputs.remove(id)
     }
 
     fun requestSearchFocus() {
@@ -184,4 +198,14 @@ fun Modifier.trackTextInputFocus(id: String, state: ShortcutState?): Modifier {
         onDispose { state.setTextInputFocused(id, false) }
     }
     return this.onFocusChanged { state.setTextInputFocused(id, it.isFocused) }
+}
+
+/** Marks a custom arrow-key control as focused so window shortcuts do not steal its arrows. */
+@Composable
+fun Modifier.trackArrowInputFocus(id: String, state: ShortcutState?): Modifier {
+    if (state == null) return this
+    DisposableEffect(state, id) {
+        onDispose { state.setArrowInputFocused(id, false) }
+    }
+    return this.onFocusChanged { state.setArrowInputFocused(id, it.isFocused) }
 }

@@ -2,6 +2,7 @@ package win.milmanart.xmusic.ui
 
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.width
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
@@ -11,6 +12,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.UriHandler
 import androidx.compose.ui.semantics.SemanticsActions
@@ -25,13 +27,17 @@ import androidx.compose.ui.test.assertIsNotSelected
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performKeyInput
 import androidx.compose.ui.test.performMouseInput
 import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.test.pressKey
 import androidx.compose.ui.test.runDesktopComposeUiTest
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.unit.dp
 import io.ktor.client.HttpClient
 import win.milmanart.xmusic.Lang
 import win.milmanart.xmusic.audio.AudioEngine
@@ -139,10 +145,11 @@ class DesktopSettingsUiParityTest {
     }
 
     @Test
-    fun deviceDefaultIsNullAndDuplicateNamesStayDistinct() = runDesktopComposeUiTest(width = 900, height = 1800) {
+    fun outputDevicePickerHiddenNormallyAndShownInDeveloperMode() = runDesktopComposeUiTest(width = 900, height = 1800) {
         val previous = Lang.current
         Lang.set("ru")
         try {
+            var developerMode by mutableStateOf(false)
             var refreshCalls = 0
             val selected = mutableListOf<String?>()
             val audioState = mutableStateOf(
@@ -185,7 +192,7 @@ class DesktopSettingsUiParityTest {
                             quality = Quality.AUTO,
                             onQuality = {},
                             version = "test",
-                            developerMode = false,
+                            developerMode = developerMode,
                             onDeveloperMode = {},
                             tab = SettingsTab.PLAYBACK,
                             onTab = {},
@@ -197,7 +204,15 @@ class DesktopSettingsUiParityTest {
             }
             waitForIdle()
 
-            // Entering the tab refreshes once; blank ids and duplicate ids collapse to one row per stable id.
+            // Normal UI never shows an output-device picker or enumerates devices.
+            assertEquals(0, refreshCalls)
+            onAllNodesWithText("Устройство вывода").assertCountEquals(0)
+            onAllNodesWithTag("desktop-device").assertCountEquals(0)
+            onNodeWithTag("desktop-device-refresh").assertDoesNotExist()
+
+            // Developer mode exposes the diagnostic picker and refreshes once on entry.
+            runOnUiThread { developerMode = true }
+            waitForIdle()
             assertEquals(1, refreshCalls)
             onAllNodesWithTag("desktop-device").assertCountEquals(3)
             onAllNodesWithText("Speakers").assertCountEquals(2)
@@ -248,6 +263,135 @@ class DesktopSettingsUiParityTest {
             onAllNodesWithTag("desktop-device")[0].assertIsSelected().performClick()
             waitForIdle()
             assertEquals(null, selected.last())
+
+            // Turning developer mode back off hides the technical picker again.
+            runOnUiThread { developerMode = false }
+            waitForIdle()
+            onAllNodesWithText("Устройство вывода").assertCountEquals(0)
+            onAllNodesWithTag("desktop-device").assertCountEquals(0)
+        } finally {
+            Lang.set(previous)
+        }
+    }
+
+    @Test
+    fun equalizerNarrowLayoutKeepsTenBandsAndKeyboardControls() = runDesktopComposeUiTest(width = 380, height = 1600) {
+        val previous = Lang.current
+        Lang.set("ru")
+        try {
+            val calls = mutableListOf<EqProfile>()
+            val audio = DesktopAudioUi(
+                eqProfile = EqProfile.preset(EqPresets.BASS),
+                onEqProfileChange = { next -> calls.add(next) },
+            )
+            val capabilities = CapabilitySnapshot(
+                mapOf(
+                    FeatureKey.AUDIO_ENGINE to FeatureState.Ready("xcore"),
+                    FeatureKey.EQUALIZER to FeatureState.Ready("xcore-fir-4096"),
+                ),
+            )
+            setContent {
+                SettingsParityTheme {
+                    Box(Modifier.width(340.dp)) {
+                        DesktopPlaybackControls(audio = audio, capabilities = capabilities)
+                    }
+                }
+            }
+            waitForIdle()
+            // All ten vertical faders are present in the scrollable narrow deck; frequency labels are visible.
+            for (i in 0 until 10) onNodeWithTag("eq-band-$i").assertExists()
+            onNodeWithContentDescription("31 Гц").assertExists()
+            onNodeWithContentDescription("16 кГц").assertExists()
+            onNodeWithTag("eq-preset-flat").assertExists()
+            onNodeWithTag("eq-preset-custom").assertExists()
+            onNodeWithTag("eq-preset-electronic").assertExists()
+            onNodeWithTag("eq-reset").assertExists()
+
+            // Keyboard arrows adjust the focused band by 0.5 dB without leaking to window volume/seek shortcuts.
+            val band0 = onNodeWithTag("eq-band-0")
+            band0.performSemanticsAction(SemanticsActions.RequestFocus)
+            waitForIdle()
+            band0.performKeyInput { pressKey(Key.DirectionUp) }
+            waitForIdle()
+            assertEquals(1, calls.size)
+            assertEquals(EqPresets.CUSTOM, calls.last().effectivePresetId)
+            assertEquals(6.5, calls.last().gainsDb[0])
+            assertEquals(EqPresets.bass.gains.drop(1), calls.last().gainsDb.drop(1))
+        } finally {
+            Lang.set(previous)
+        }
+    }
+
+    @Test
+    fun focusModeDuplicateAndLowLoadStayOutOfNormalSettings() = runDesktopComposeUiTest(width = 900, height = 1800) {
+        val previous = Lang.current
+        Lang.set("ru")
+        try {
+            var developerMode by mutableStateOf(false)
+            val capabilities = CapabilitySnapshot(
+                mapOf(
+                    FeatureKey.AUDIO_ENGINE to FeatureState.Ready("xcore"),
+                    FeatureKey.EQUALIZER to FeatureState.Unavailable(ReasonCode.RUNTIME_MISSING),
+                    FeatureKey.FOCUS_LOCAL to FeatureState.Ready("CPU"),
+                    FeatureKey.FOCUS_NPU to FeatureState.Unavailable(ReasonCode.HARDWARE_MISSING, "NPU is not part of DirectML"),
+                    FeatureKey.FOCUS_GPU to FeatureState.Unavailable(ReasonCode.HARDWARE_MISSING, "No DirectML GPU device"),
+                    FeatureKey.FOCUS_HOST to FeatureState.Unavailable(ReasonCode.DISABLED_BY_USER, "Focus host is turned off"),
+                ),
+            )
+            val focusUi = DesktopFocusUi(
+                lowLoad = false,
+                hostEnabled = false,
+                hostSupported = true,
+                onLowLoad = {},
+                onHostToggle = {},
+            )
+            val chrome = ChromeState()
+            setContent {
+                SettingsParityTheme {
+                    CompositionLocalProvider(
+                        LocalChrome provides chrome,
+                        LocalWindowLayout provides WindowLayout.EXPANDED,
+                        LocalUriHandler provides object : UriHandler {
+                            override fun openUri(uri: String) = Unit
+                        },
+                    ) {
+                        SettingsPage(
+                            theme = "dark",
+                            onTheme = {},
+                            quality = Quality.AUTO,
+                            onQuality = {},
+                            version = "test",
+                            developerMode = developerMode,
+                            onDeveloperMode = {},
+                            tab = SettingsTab.PLAYBACK,
+                            onTab = {},
+                            capabilities = capabilities,
+                            desktop = settingsBindings(focus = focusUi),
+                        )
+                    }
+                }
+            }
+            waitForIdle()
+
+            // Normal UI: Focus exists, but no duplicate Focus-mode switch, no low-load toggle, no raw statuses.
+            onNodeWithText("Качество Focus").assertIsDisplayed()
+            onAllNodesWithText("Режим фокуса").assertCountEquals(0)
+            onAllNodesWithText("Убирает вокал в реальном времени; выбор запоминается").assertCountEquals(0)
+            onAllNodesWithText("Щадящий режим", substring = true).assertCountEquals(0)
+            onNodeWithTag("capability-FOCUS_LOCAL").assertDoesNotExist()
+            onNodeWithTag("capability-FOCUS_NPU").assertDoesNotExist()
+            onAllNodesWithText("NPU is not part of DirectML", substring = true).assertCountEquals(0)
+            onAllNodesWithText("Focus host is turned off", substring = true).assertCountEquals(0)
+
+            // Developer mode exposes diagnostics/localized rows and the low-load diagnostic toggle only.
+            runOnUiThread { developerMode = true }
+            waitForIdle()
+            onNodeWithTag("capability-FOCUS_LOCAL").assertIsDisplayed()
+            onNodeWithTag("capability-FOCUS_NPU").assertIsDisplayed()
+            onAllNodesWithText("NPU is not part of DirectML", substring = true).assertCountEquals(0)
+            onAllNodesWithText("Focus host is turned off", substring = true).assertCountEquals(0)
+            onAllNodesWithText("Щадящий режим (разработка)").assertCountEquals(1)
+            onAllNodesWithText("Режим фокуса").assertCountEquals(0)
         } finally {
             Lang.set(previous)
         }
@@ -439,7 +583,7 @@ class DesktopSettingsUiParityTest {
             setContent {
                 SettingsParityTheme {
                     Box(Modifier.fillMaxSize()) {
-                        DesktopPlaybackControls(audio = audio, capabilities = capabilities)
+                        DesktopPlaybackControls(audio = audio, capabilities = capabilities, developerMode = true)
                     }
                 }
             }
@@ -521,7 +665,7 @@ class DesktopSettingsUiParityTest {
             slider.performMouseInput {
                 moveTo(center)
                 press(MouseButton.Primary)
-                moveTo(Offset(center.x + 120f, center.y))
+                moveTo(Offset(center.x, center.y - 50f))
             }
             waitForIdle()
             assertTrue(calls.isNotEmpty(), "drag must report profile changes")
@@ -674,6 +818,7 @@ private fun settingsBindings(
     hotkeys: DesktopKeysUi? = null,
     quality: Quality = Quality.AUTO,
     onQualityChange: (Quality) -> Unit = {},
+    focus: DesktopFocusUi? = null,
 ): DesktopUiBindings = DesktopUiBindings(
     audio = audio,
     account = account,
@@ -682,6 +827,7 @@ private fun settingsBindings(
     onQualityChange = onQualityChange,
     onOpenExternalLink = {},
     onThemeChanged = {},
+    focus = focus,
 )
 
 @Composable

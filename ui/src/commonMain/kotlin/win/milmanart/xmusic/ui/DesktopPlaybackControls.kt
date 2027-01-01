@@ -48,16 +48,22 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /**
- * Desktop playback settings: output device and the 10-band FIR equalizer as independent blocks.
+ * Desktop playback settings: the 10-band FIR equalizer, plus output-device selection only in developer mode.
+ * Playback always uses the OS/WASAPI system default output; normal users see no device picker.
  * Played only when a desktop host supplied [DesktopAudioUi] (never for the legacy null-desktop UI).
  */
 @Composable
-internal fun DesktopPlaybackControls(audio: DesktopAudioUi, capabilities: CapabilitySnapshot?) {
+internal fun DesktopPlaybackControls(
+    audio: DesktopAudioUi,
+    capabilities: CapabilitySnapshot?,
+    developerMode: Boolean = false,
+) {
     val engineAvailable = capabilities == null || capabilityIsUsable(capabilities, FeatureKey.AUDIO_ENGINE)
     var refreshedOnce by remember { mutableStateOf(false) }
     // On a cold start AUDIO_ENGINE may still be Probing when the tab opens; refresh once it becomes usable.
-    LaunchedEffect(engineAvailable) {
-        if (engineAvailable && !refreshedOnce) {
+    // The device picker is a developer diagnostic, so normal mode never enumerates or shows it.
+    LaunchedEffect(engineAvailable, developerMode) {
+        if (engineAvailable && developerMode && !refreshedOnce) {
             refreshedOnce = true
             audio.onRefreshDevices?.invoke()
         }
@@ -72,7 +78,7 @@ internal fun DesktopPlaybackControls(audio: DesktopAudioUi, capabilities: Capabi
         }
         return
     }
-    DesktopOutputDeviceCard(audio)
+    if (developerMode) DesktopOutputDeviceCard(audio)
     DesktopEqualizerCard(audio, capabilities)
 }
 
@@ -173,145 +179,4 @@ private fun DesktopDeviceRow(
             }
         }
     }
-}
-
-@Composable
-private fun DesktopEqualizerCard(audio: DesktopAudioUi, capabilities: CapabilitySnapshot?) {
-    val x = LocalX.current
-    val langRu = Lang.isRu
-    val eqState = capabilities?.get(FeatureKey.EQUALIZER) ?: FeatureState.Unknown
-    val eqActive = audio.onEqProfileChange != null &&
-        capabilities != null &&
-        equalizerDspActive(capabilities) &&
-        capabilityIsUsable(capabilities, FeatureKey.AUDIO_ENGINE)
-    Card(tr("Эквалайзер", "Equalizer")) {
-        if (!eqActive) {
-            CapabilityStatusRow(
-                title = tr("10-полосный эквалайзер", "10-band equalizer"),
-                state = eqState,
-                testTag = "capability-EQUALIZER",
-            )
-            audio.onRetryEq?.let { retry ->
-                Spacer(Modifier.height(8.dp))
-                Btn(
-                    text = tr("Повторить проверку", "Retry check"),
-                    icon = null,
-                    primary = false,
-                    modifier = Modifier.testTag("eq-retry"),
-                    onClick = retry,
-                )
-            }
-            return@Card
-        }
-        // Draft profile shows slider moves immediately; the host coalesces/persists (up to 120 ms) and may emit
-        // an older profile while the drag is still in progress. Ignore external updates during the drag and
-        // while waiting for the host to echo back our own last local value, otherwise the thumb jumps back.
-        var draft by remember { mutableStateOf(audio.eqProfile) }
-        var dragging by remember { mutableStateOf(false) }
-        var awaitingHost by remember { mutableStateOf<EqProfile?>(null) }
-        LaunchedEffect(audio.eqProfile, dragging) {
-            val expected = awaitingHost
-            when {
-                dragging -> Unit
-                expected != null && audio.eqProfile == expected -> {
-                    awaitingHost = null
-                    draft = audio.eqProfile
-                }
-                expected != null -> Unit
-                else -> draft = audio.eqProfile
-            }
-        }
-        fun applyLocal(next: EqProfile) {
-            draft = next
-            awaitingHost = next
-            audio.onEqProfileChange?.invoke(next)
-        }
-        val sliderColors = SliderDefaults.colors(
-            thumbColor = x.primary,
-            activeTrackColor = x.primary,
-            inactiveTrackColor = x.surfaceContainerHigh,
-            disabledThumbColor = x.outline,
-            disabledActiveTrackColor = x.outline,
-            disabledInactiveTrackColor = x.surfaceContainerHigh,
-        )
-        FlowRow(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            EqPresets.all.forEach { preset ->
-                val selected = draft.effectivePresetId == preset.id
-                Btn(
-                    text = preset.title(langRu),
-                    icon = null,
-                    primary = selected,
-                    modifier = Modifier.testTag("eq-preset-${preset.id}"),
-                ) { applyLocal(draft.withPreset(preset.id)) }
-            }
-            Btn(
-                text = tr("Свой", "Custom"),
-                icon = null,
-                primary = draft.isCustom,
-                modifier = Modifier.testTag("eq-preset-${EqPresets.CUSTOM}"),
-            ) { applyLocal(draft.withPreset(EqPresets.CUSTOM)) }
-        }
-        Spacer(Modifier.height(8.dp))
-        Btn(
-            text = tr("Сбросить", "Reset"),
-            icon = null,
-            primary = false,
-            modifier = Modifier.testTag("eq-reset"),
-        ) {
-            // Flat bypasses the sound but keeps the remembered Custom curve in the same profile value.
-            applyLocal(draft.withPreset(EqPresets.FLAT))
-        }
-        Spacer(Modifier.height(8.dp))
-        EqBands.bands.forEach { band ->
-            val index = band.index
-            val gain = draft.gainsDb.getOrElse(index) { 0.0 }.coerceIn(-EqBands.MAX_DB, EqBands.MAX_DB)
-            Column(Modifier.fillMaxWidth().padding(vertical = 2.dp)) {
-                Row(
-                    Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Text(
-                        EqBands.label(index, langRu),
-                        style = t(12, FontWeight.SemiBold),
-                        modifier = Modifier.width(34.dp),
-                    )
-                    Slider(
-                        value = gain.toFloat(),
-                        onValueChange = { raw ->
-                            val stepped = ((raw * 10f).roundToInt() / 10f).toDouble()
-                                .coerceIn(-EqBands.MAX_DB, EqBands.MAX_DB)
-                            if (!dragging) dragging = true
-                            val current = draft.gainsDb.getOrElse(index) { 0.0 }
-                                .coerceIn(-EqBands.MAX_DB, EqBands.MAX_DB)
-                            // No-op contact at the current stepped value must not turn a preset into Custom.
-                            if (stepped != current) {
-                                applyLocal(draft.withBandGain(index, stepped))
-                            }
-                        },
-                        onValueChangeFinished = { dragging = false },
-                        valueRange = (-EqBands.MAX_DB.toFloat())..EqBands.MAX_DB.toFloat(),
-                        colors = sliderColors,
-                        modifier = Modifier.weight(1f).testTag("eq-band-$index"),
-                    )
-                    Text(
-                        formatEqDb(gain, langRu),
-                        style = t(12, color = x.onSurfaceVariant),
-                        modifier = Modifier.width(58.dp),
-                    )
-                }
-            }
-        }
-    }
-}
-
-private fun formatEqDb(value: Double, langRu: Boolean): String {
-    val tenths = (value * 10.0).roundToInt()
-    val sign = if (tenths > 0) "+" else if (tenths < 0) "-" else ""
-    val absTenths = abs(tenths)
-    val unit = if (langRu) "дБ" else "dB"
-    return "$sign${absTenths / 10}.${absTenths % 10} $unit"
 }
