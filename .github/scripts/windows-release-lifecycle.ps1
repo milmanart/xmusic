@@ -42,6 +42,18 @@ function Read-Current([string]$Root) {
     return (Get-Content -LiteralPath $path -Raw | ConvertFrom-Json)
 }
 
+function Invoke-GuiWait([string]$FilePath, [string[]]$Arguments) {
+    # The shipped setup/uninstaller is a Windows GUI-subsystem executable (WinExe). PowerShell's call operator
+    # returns before a GUI process exits, so use Start-Process -Wait and expose its real exit code.
+    $quoted = @()
+    foreach ($a in $Arguments) {
+        if ($a -match '[\s"]') { $quoted += '"' + ($a -replace '"', '\"') + '"' } else { $quoted += $a }
+    }
+    $p = Start-Process -FilePath $FilePath -ArgumentList $quoted -Wait -PassThru
+    if ($null -eq $p -or $null -eq $p.ExitCode) { Fail "could not launch $FilePath" }
+    $global:LASTEXITCODE = $p.ExitCode
+}
+
 function Invoke-VerifyImage([string]$ImageDir, [bool]$ExpectOk) {
     $verify = Join-Path $repoRoot ".github\scripts\verify-image.ps1"
     $output = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $verify -ImageDir $ImageDir 2>&1 | Out-String
@@ -101,9 +113,9 @@ $legacySource = Join-Path $workRoot "legacy-xMusic"
 $migratedProfile = Join-Path $workRoot "migrated-profile"
 New-Item -ItemType Directory -Force -Path $legacySource | Out-Null
 [System.IO.File]::WriteAllText((Join-Path $legacySource "prefs.json"), '{"theme":"legacy"}')
-& $setupExe --install $image1 --root $installRoot --version $FirstVersion --shortcuts startmenu `
-    --migrate-legacy $legacySource --profile $migratedProfile --consent `
-    --wipe-legacy --confirm-wipe-legacy --backup-id lifecycle-backup
+Invoke-GuiWait -FilePath $setupExe -Arguments @("--install", $image1, "--root", $installRoot, "--version", $FirstVersion,
+    "--shortcuts", "startmenu", "--migrate-legacy", $legacySource, "--profile", $migratedProfile,
+    "--consent", "--wipe-legacy", "--confirm-wipe-legacy", "--backup-id", "lifecycle-backup")
 Assert-True ($LASTEXITCODE -eq 0) "xMusicSetup.exe install failed"
 $backupManifest = Join-Path $migratedProfile "legacy-backup\lifecycle-backup\legacy-backup-manifest.json"
 $backupPrefs = Join-Path $migratedProfile "legacy-backup\lifecycle-backup\prefs.json"
@@ -128,7 +140,7 @@ Assert-True ($reg.InstallLocation -ieq $installRoot) "registered InstallLocation
 Assert-True ($LASTEXITCODE -eq 0) "installed xMusic.exe smoke failed"
 
 # 3. Upgrade through xMusicSetup.exe (pending upgrade preserves last confirmed version).
-& $setupExe --install $image2 --root $installRoot --version $SecondVersion --shortcuts startmenu
+Invoke-GuiWait -FilePath $setupExe -Arguments @("--install", $image2, "--root", $installRoot, "--version", $SecondVersion, "--shortcuts", "startmenu")
 Assert-True ($LASTEXITCODE -eq 0) "xMusicSetup.exe upgrade failed"
 $state2 = Read-Current $installRoot
 Assert-True ($state2.version -eq $SecondVersion) "upgrade state version mismatch: $($state2.version)"
@@ -165,7 +177,7 @@ Assert-True ($null -ne $firstJar) "release app has no classpath jar fixture"
 Remove-Item -LiteralPath $firstJar.FullName -Force
 Invoke-VerifyImage $badImage $false
 $badRoot = Join-Path $workRoot "bad-install"
-& $setupExe --install $badImage --root $badRoot --version $FirstVersion --shortcuts startmenu
+Invoke-GuiWait -FilePath $setupExe -Arguments @("--install", $badImage, "--root", $badRoot, "--version", $FirstVersion, "--shortcuts", "startmenu")
 Assert-True ($LASTEXITCODE -ne 0) "installer accepted a partial release image missing a classpath jar"
 Assert-True (-not (Test-Path -LiteralPath (Join-Path $badRoot "current.json"))) "failed partial install activated current.json"
 $badManifest = Join-Path $workRoot "bad-manifest-image"
@@ -173,13 +185,13 @@ New-Item -ItemType Directory -Force -Path $badManifest | Out-Null
 Copy-Item -Path (Join-Path $image1 "*") -Destination $badManifest -Recurse -Force
 Set-Content -LiteralPath (Join-Path $badManifest "manifest.json") -Value "null" -Encoding Ascii
 Invoke-VerifyImage $badManifest $false
-& $setupExe --install $badManifest --root $badRoot --version $FirstVersion --shortcuts startmenu
+Invoke-GuiWait -FilePath $setupExe -Arguments @("--install", $badManifest, "--root", $badRoot, "--version", $FirstVersion, "--shortcuts", "startmenu")
 Assert-True ($LASTEXITCODE -ne 0) "installer accepted a malformed null manifest"
 
 # 6. Quiet uninstall through shipped Uninstall xMusic.exe (self-removal helper outside the running uninstaller).
 $uninstaller = Join-Path $installRoot "Uninstall xMusic.exe"
 $startMenuLnk = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\xMusic.lnk"
-& $uninstaller --uninstall --quiet --root $installRoot --shortcuts startmenu
+Invoke-GuiWait -FilePath $uninstaller -Arguments @("--uninstall", "--quiet", "--root", $installRoot, "--shortcuts", "startmenu")
 Assert-True ($LASTEXITCODE -eq 0) "silent uninstall wrapper launch failed"
 Wait-For { -not (Test-Path -LiteralPath $installRoot) } 90 "install root removal by self-removal helper"
 Wait-For { -not (Test-Path -LiteralPath $uninstallKey) } 30 "HKCU uninstall key removal"
@@ -187,7 +199,7 @@ Wait-For { -not (Test-Path -LiteralPath $startMenuLnk) } 15 "start menu shortcut
 
 # 7. Confirmed wipe through shipped Uninstall xMusic.exe limited to a recognized profile directory.
 $installRoot2 = Join-Path $workRoot "installed-wipe"
-& $setupExe --install $image1 --root $installRoot2 --version $FirstVersion --shortcuts startmenu
+Invoke-GuiWait -FilePath $setupExe -Arguments @("--install", $image1, "--root", $installRoot2, "--version", $FirstVersion, "--shortcuts", "startmenu")
 Assert-True ($LASTEXITCODE -eq 0) "second install for wipe lifecycle failed"
 $profileRoot = Join-Path $env:LOCALAPPDATA "xMusic-Unified"
 if (Test-Path -LiteralPath $profileRoot) {
@@ -196,8 +208,9 @@ if (Test-Path -LiteralPath $profileRoot) {
 New-Item -ItemType Directory -Force -Path $profileRoot | Out-Null
 $probe = Join-Path $profileRoot "wipe-lifecycle-probe.txt"
 [System.IO.File]::WriteAllText($probe, "probe")
-& (Join-Path $installRoot2 "Uninstall xMusic.exe") --uninstall --quiet --root $installRoot2 `
-    --wipe --confirm-wipe --user-data $profileRoot --shortcuts startmenu
+$uninstaller2 = Join-Path $installRoot2 "Uninstall xMusic.exe"
+Invoke-GuiWait -FilePath $uninstaller2 -Arguments @("--uninstall", "--quiet", "--root", $installRoot2,
+    "--wipe", "--confirm-wipe", "--user-data", $profileRoot, "--shortcuts", "startmenu")
 Assert-True ($LASTEXITCODE -eq 0) "confirmed wipe uninstall wrapper launch failed"
 Wait-For { -not (Test-Path -LiteralPath $installRoot2) } 90 "wipe install root removal"
 Wait-For { -not (Test-Path -LiteralPath $profileRoot) } 30 "confirmed profile wipe"
@@ -206,13 +219,14 @@ Wait-For { -not (Test-Path -LiteralPath $uninstallKey) } 30 "HKCU uninstall key 
 # 8. Double-click/self-contained installer path: no --install argument; embedded ZIP installs and stays
 #    installed. --no-launch is test-only so CI does not start a GUI app; default user flow launches xMusic.exe.
 $selfRoot = Join-Path $workRoot "self-embedded-install"
-& $setupExe --root $selfRoot --shortcuts startmenu --no-launch
+Invoke-GuiWait -FilePath $setupExe -Arguments @("--root", $selfRoot, "--shortcuts", "startmenu", "--no-launch")
 Assert-True ($LASTEXITCODE -eq 0) "self-extracting xMusicSetup.exe install failed"
 $stateSelf = Read-Current $selfRoot
 Assert-True ($stateSelf.version -eq $SecondVersion) "self-extracting install version mismatch: $($stateSelf.version)"
 Assert-True (Test-Path -LiteralPath (Join-Path $selfRoot "xMusic.exe") -PathType Leaf) "self-extracting install lacks xMusic.exe"
 Assert-True (Test-Path -LiteralPath (Join-Path $selfRoot ("versions\" + $SecondVersion + "\app\jvmArgs.txt")) -PathType Leaf) "self-extracting install lacks app image"
-& (Join-Path $selfRoot "Uninstall xMusic.exe") --uninstall --quiet --root $selfRoot --shortcuts startmenu
+$uninstallerSelf = Join-Path $selfRoot "Uninstall xMusic.exe"
+Invoke-GuiWait -FilePath $uninstallerSelf -Arguments @("--uninstall", "--quiet", "--root", $selfRoot, "--shortcuts", "startmenu")
 Assert-True ($LASTEXITCODE -eq 0) "self-extracting test uninstall failed"
 Wait-For { -not (Test-Path -LiteralPath $selfRoot) } 90 "self-extracting test install root removal"
 Wait-For { -not (Test-Path -LiteralPath $uninstallKey) } 30 "HKCU uninstall key removal after self-extracting test"
