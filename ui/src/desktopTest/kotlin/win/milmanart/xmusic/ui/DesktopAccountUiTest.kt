@@ -141,6 +141,77 @@ class DesktopAccountUiTest {
     }
 
     @Test
+    fun linkDeviceButtonOpensScannerDialogAndManualCodeEntry() = runDesktopComposeUiTest(width = 900, height = 1600) {
+        val previous = Lang.current
+        Lang.set("ru")
+        val http = HttpClient()
+        val connect = testConnectClient(http, AccountPrefs())
+        try {
+            setContent {
+                AccountTestTheme {
+                    ConnectSettingsCard(
+                        ui = ConnectUi(),
+                        connect = connect,
+                        onGoogleSignIn = null,
+                        onToast = {},
+                        desktopAccount = DesktopAccountUi(),
+                    )
+                }
+            }
+            waitForIdle()
+            onNodeWithText("Привязать это устройство").assertExists().performClick()
+            waitForIdle()
+            onNodeWithText("Привязать устройство").assertExists()
+            onNodeWithText("Ввести код").assertExists().performClick()
+            waitForIdle()
+            onNodeWithTag("link-device-code").assertExists().performTextInput("123")
+            waitForIdle()
+            onNodeWithText("Привязать").assertIsNotEnabled()
+            onNodeWithTag("link-device-code").performTextInput("456")
+            waitForIdle()
+            onNodeWithText("Привязать").assertIsEnabled()
+            onNodeWithText("Сканировать QR").assertExists()
+        } finally {
+            connect.close()
+            http.close()
+            Lang.set(previous)
+        }
+    }
+
+    @Test
+    fun pairCodeDialogCopiesCodeOnDesktopClick() = runDesktopComposeUiTest(width = 900, height = 1600) {
+        val previous = Lang.current
+        Lang.set("ru")
+        val http = HttpClient()
+        val connect = testConnectClient(http, AccountPrefs())
+        try {
+            val copied = mutableListOf<String>()
+            setContent {
+                AccountTestTheme {
+                    ConnectSettingsCard(
+                        ui = ConnectUi(linked = true, ready = true, deviceId = "pc-1", pairCode = "123456"),
+                        connect = connect,
+                        onGoogleSignIn = null,
+                        onToast = {},
+                        onCopyText = { copied.add(it) },
+                        desktopAccount = DesktopAccountUi(),
+                    )
+                }
+            }
+            waitForIdle()
+            onNodeWithTag("pair-qr").assertExists()
+            onNodeWithText("123 456").assertExists()
+            onNodeWithTag("pair-code").performClick()
+            waitForIdle()
+            assertEquals(listOf("123456"), copied)
+        } finally {
+            connect.close()
+            http.close()
+            Lang.set(previous)
+        }
+    }
+
+    @Test
     fun googleNoticeShownWhenOAuthMissing() = runDesktopComposeUiTest(width = 900, height = 1600) {
         val previous = Lang.current
         Lang.set("ru")

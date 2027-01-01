@@ -4,6 +4,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -43,6 +44,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -64,6 +66,8 @@ import win.milmanart.xmusic.connect.HistoryEntry
 import win.milmanart.xmusic.connect.PairConfirmRequest
 import win.milmanart.xmusic.personalization.Telemetry
 import win.milmanart.xmusic.player.Player
+import win.milmanart.xmusic.qr.QrScannerPreview
+import win.milmanart.xmusic.qr.parsePairLinkCode
 import win.milmanart.xmusic.qr.qrMatrix
 import win.milmanart.xmusic.tr
 
@@ -86,6 +90,7 @@ fun ConnectSettingsCard(
     onDeviceNameSave: ((String) -> Unit)? = null,
     onPlayHistory: ((String, String) -> Unit)? = null,
     onOpenYtSyncQr: (() -> Unit)? = null,
+    onCopyText: ((String) -> Unit)? = null,
     capabilities: CapabilitySnapshot? = null,
     focusModuleOn: Boolean = true,
     desktopAccount: DesktopAccountUi? = null,
@@ -106,15 +111,42 @@ fun ConnectSettingsCard(
     var showHistory by remember { mutableStateOf(false) }
     var historyItems by remember { mutableStateOf<List<HistoryEntry>?>(null) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
-    var pairCodeInput by remember { mutableStateOf("") }
-    var pairError by remember { mutableStateOf<String?>(null) }
+    var showLinkDialog by remember { mutableStateOf(false) }
+    var showPairDialog by remember { mutableStateOf(false) }
     var inviteBusy by remember { mutableStateOf(false) }
     var pairNowMs by remember { mutableStateOf(connect.serverNowMs()) }
+    LaunchedEffect(ui.pairCode) {
+        if (ui.pairCode != null) showPairDialog = true else showPairDialog = false
+    }
     LaunchedEffect(ui.pairCode, ui.pairExpiresTs) {
-        if (ui.pairCode != null) {
+        if (ui.pairCode != null && ui.pairExpiresTs != null) {
             while (true) {
                 pairNowMs = connect.serverNowMs()
                 delay(1_000)
+            }
+        }
+    }
+
+    fun requestPairCode() {
+        if (inviteBusy) return
+        inviteBusy = true
+        scope.launch {
+            try {
+                Telemetry.log("connect_pair_create", source = "CONNECT", label = "attempt")
+                connect.createPairCode().fold(
+                    onSuccess = {
+                        Telemetry.log("connect_pair_create", source = "CONNECT", label = "ok")
+                        showPairDialog = true
+                    },
+                    onFailure = { err ->
+                        Telemetry.log("connect_pair_create", source = "CONNECT", label = "failed", payload = buildJsonObject {
+                            put("code", connectErrorTag(err))
+                        })
+                        onToast(connectErrorText(err, langRu))
+                    },
+                )
+            } finally {
+                inviteBusy = false
             }
         }
     }
@@ -213,89 +245,21 @@ fun ConnectSettingsCard(
             }
             if (!ui.linked) {
                 Spacer(Modifier.height(12.dp))
-                Text(tr("Привязать это устройство", "Link this device"), style = t(14, FontWeight.SemiBold))
+                Btn(tr("Привязать это устройство", "Link this device"), null, primary = true, enabled = !busy) {
+                    showLinkDialog = true
+                }
                 Spacer(Modifier.height(4.dp))
                 Text(
                     tr(
-                        "Введите 6-значный код из раздела «Аккаунт» на уже привязанном устройстве.",
-                        "Enter the 6-digit code from Account on a device that is already linked.",
+                        "Отсканируйте QR-код на устройстве, где уже выполнен вход, или введите 6-значный код.",
+                        "Scan the QR code on a device that is already linked, or enter the 6-digit code.",
                     ),
                     style = t(12, color = x.onSurfaceVariant),
                 )
-                Spacer(Modifier.height(8.dp))
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Box(
-                        Modifier.weight(1f).clip(RoundedCornerShape(12.dp)).background(x.surfaceContainer)
-                            .border(1.dp, x.outlineVariant, RoundedCornerShape(12.dp)).padding(horizontal = 12.dp, vertical = 10.dp),
-                    ) {
-                        if (pairCodeInput.isEmpty()) Text(tr("6 цифр", "6 digits"), style = t(14, color = x.outline))
-                        BasicTextField(
-                            value = pairCodeInput,
-                            onValueChange = { v -> pairCodeInput = v.filter { it.isDigit() }.take(6); pairError = null },
-                            singleLine = true,
-                            textStyle = t(14),
-                            cursorBrush = SolidColor(x.primary),
-                            modifier = Modifier.fillMaxWidth().trackTextInputFocus("connect-pair-code", shortcuts),
-                        )
-                    }
-                    Btn(tr("Привязать", "Link"), null, primary = true, enabled = !busy && pairCodeInput.length == 6) {
-                        busy = true
-                        pairError = null
-                        scope.launch {
-                            try {
-                                Telemetry.log("connect_pair", source = "CONNECT", label = "attempt")
-                                connect.pair(pairCodeInput).fold(
-                                    onSuccess = {
-                                        Telemetry.log("connect_pair", source = "CONNECT", label = "ok")
-                                        pairCodeInput = ""
-                                        pairError = null
-                                        onToast(tr("Устройство привязано", "Device linked"))
-                                    },
-                                    onFailure = { err ->
-                                        Telemetry.log("connect_pair", source = "CONNECT", label = "failed", payload = buildJsonObject {
-                                            put("code", connectErrorTag(err))
-                                        })
-                                        pairError = connectErrorText(err, langRu)
-                                    },
-                                )
-                            } finally {
-                                busy = false
-                            }
-                        }
-                    }
-                }
-                pairError?.let { errText ->
-                    Spacer(Modifier.height(6.dp))
-                    Text(errText, style = t(12, color = x.err))
-                }
             } else if (ui.ready) {
                 Spacer(Modifier.height(12.dp))
                 Btn(tr("Пригласить другое устройство", "Link another device"), null, primary = false, enabled = !busy && !inviteBusy) {
-                    inviteBusy = true
-                    scope.launch {
-                        try {
-                            Telemetry.log("connect_pair_create", source = "CONNECT", label = "attempt")
-                            connect.createPairCode().fold(
-                                onSuccess = { Telemetry.log("connect_pair_create", source = "CONNECT", label = "ok") },
-                                onFailure = { err ->
-                                    Telemetry.log("connect_pair_create", source = "CONNECT", label = "failed", payload = buildJsonObject {
-                                        put("code", connectErrorTag(err))
-                                    })
-                                    onToast(connectErrorText(err, langRu))
-                                },
-                            )
-                        } finally {
-                            inviteBusy = false
-                        }
-                    }
-                }
-                ui.pairCode?.let { shownCode ->
-                    Spacer(Modifier.height(10.dp))
-                    val expiresAt = ui.pairExpiresTs
-                    val remainingSec = if (expiresAt != null && expiresAt > 0L) {
-                        ((expiresAt - pairNowMs).coerceAtLeast(0L) / 1000L)
-                    } else null
-                    PairCodePanel(code = shownCode, remainingSec = remainingSec)
+                    requestPairCode()
                 }
             } else {
                 Spacer(Modifier.height(6.dp))
@@ -571,6 +535,33 @@ fun ConnectSettingsCard(
                         }
                     }
                 }
+            }
+        }
+        if (showLinkDialog && !ui.linked) {
+            LinkDeviceDialog(
+                connect = connect,
+                onDismiss = { showLinkDialog = false },
+                onLinked = {
+                    showLinkDialog = false
+                    onToast(tr("Устройство привязано", "Device linked"))
+                },
+            )
+        }
+        if (showPairDialog && ui.linked) {
+            val shownCode = ui.pairCode
+            if (shownCode != null) {
+                val expiresAt = ui.pairExpiresTs
+                val remainingSec = if (expiresAt != null && expiresAt > 0L) {
+                    ((expiresAt - pairNowMs).coerceAtLeast(0L) / 1000L)
+                } else null
+                PairCodeDialog(
+                    code = shownCode,
+                    remainingSec = remainingSec,
+                    desktopMode = desktopMode,
+                    onCopyText = onCopyText,
+                    onRefresh = { requestPairCode() },
+                    onClose = { showPairDialog = false },
+                )
             }
         }
         // The phone can compute the account's Focus for other devices (spec B4); only NPU phones show it, unless the
@@ -1137,12 +1128,28 @@ internal fun connectErrorText(error: Throwable, langRu: Boolean): String {
 
 /** One-time 6-digit pairing code, its validity countdown and a QR encoding the same digits. */
 @Composable
-private fun PairCodePanel(code: String, remainingSec: Long?) {
+private fun PairCodePanel(
+    code: String,
+    remainingSec: Long?,
+    desktopMode: Boolean,
+    onCopy: (() -> Unit)? = null,
+) {
     val x = LocalX.current
     val matrix = remember(code) { runCatching { qrMatrix(code) }.getOrNull() }
+    val copyInteraction = if (onCopy != null) {
+        Modifier.pointerInput(code, desktopMode) {
+            detectTapGestures(
+                onTap = { if (desktopMode) onCopy() },
+                onLongPress = { if (!desktopMode) onCopy() },
+            )
+        }
+    } else Modifier
     Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
         if (matrix != null) {
-            Box(Modifier.size(168.dp).clip(RoundedCornerShape(12.dp)).background(Color.White).padding(16.dp)) {
+            Box(
+                Modifier.size(220.dp).clip(RoundedCornerShape(12.dp)).background(Color.White).padding(18.dp)
+                    .testTag("pair-qr"),
+            ) {
                 Canvas(Modifier.fillMaxSize()) {
                     val n = matrix.size
                     val cell = size.minDimension / n
@@ -1155,9 +1162,23 @@ private fun PairCodePanel(code: String, remainingSec: Long?) {
                     }
                 }
             }
-            Spacer(Modifier.height(8.dp))
+            Spacer(Modifier.height(10.dp))
         }
-        Text(code.chunked(3).joinToString(" "), style = t(26, FontWeight.SemiBold))
+        Box(
+            Modifier.clip(RoundedCornerShape(14.dp)).background(x.surfaceContainer)
+                .then(copyInteraction).padding(horizontal = 18.dp, vertical = 10.dp)
+                .testTag("pair-code"),
+        ) {
+            Text(code.chunked(3).joinToString(" "), style = t(28, FontWeight.SemiBold))
+        }
+        Spacer(Modifier.height(4.dp))
+        if (onCopy != null) {
+            Text(
+                if (desktopMode) tr("Нажмите на код, чтобы скопировать", "Tap the code to copy")
+                else tr("Нажмите и удерживайте код, чтобы скопировать", "Press and hold the code to copy"),
+                style = t(11, color = x.onSurfaceVariant),
+            )
+        }
         Spacer(Modifier.height(2.dp))
         Text(
             when {
@@ -1170,5 +1191,191 @@ private fun PairCodePanel(code: String, remainingSec: Long?) {
             },
             style = t(12, color = x.onSurfaceVariant),
         )
+    }
+}
+
+/** Popup shown on a linked device: QR + one-time code, tap (desktop) / long-press (Android) copies the digits. */
+@Composable
+private fun PairCodeDialog(
+    code: String,
+    remainingSec: Long?,
+    desktopMode: Boolean,
+    onCopyText: ((String) -> Unit)?,
+    onRefresh: () -> Unit,
+    onClose: () -> Unit,
+) {
+    val x = LocalX.current
+    Dialog(onDismissRequest = onClose) {
+        Column(
+            Modifier.widthIn(max = 420.dp).fillMaxWidth().glass(RoundedCornerShape(22.dp), x.glassFillStrong).padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    tr("Пригласить другое устройство", "Link another device"),
+                    style = t(18, FontWeight.SemiBold),
+                    modifier = Modifier.weight(1f),
+                )
+                IconBtn(XIcons.Close, tr("Закрыть", "Close"), size = 36.dp, iconSize = 18.dp, onClick = onClose)
+            }
+            Text(
+                tr(
+                    "Отсканируйте QR-код на новом устройстве в разделе «Аккаунт» или введите код вручную.",
+                    "Scan this QR code on the new device in Account, or enter the code manually.",
+                ),
+                style = t(12, color = x.onSurfaceVariant),
+            )
+            PairCodePanel(
+                code = code,
+                remainingSec = remainingSec,
+                desktopMode = desktopMode,
+                onCopy = onCopyText?.let { copy -> { copy(code) } },
+            )
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Box(Modifier.weight(1f)) {
+                    Btn(tr("Обновить код", "Refresh code"), null, primary = false) { onRefresh() }
+                }
+                Box(Modifier.weight(1f)) {
+                    Btn(tr("Готово", "Done"), null, primary = true) { onClose() }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Single entry point for linking a new device: live camera QR scanner (Android; neutral placeholder where no
+ * camera implementation exists) with an "Enter code" button that opens the 6-digit field right over the preview.
+ */
+@Composable
+private fun LinkDeviceDialog(
+    connect: ConnectClient,
+    onDismiss: () -> Unit,
+    onLinked: () -> Unit,
+) {
+    val x = LocalX.current
+    val scope = rememberCoroutineScope()
+    val langRu = Lang.isRu
+    val shortcuts = LocalShortcutState.current
+    var showCodeEntry by remember { mutableStateOf(false) }
+    var codeInput by remember { mutableStateOf("") }
+    var busy by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var lastScan by remember { mutableStateOf<String?>(null) }
+
+    fun pairWithCode(raw: String) {
+        if (busy) return
+        val code = parsePairLinkCode(raw)
+        if (code == null) {
+            error = tr("Это не код привязки xMusic", "This is not an xMusic link code")
+            return
+        }
+        error = null
+        busy = true
+        scope.launch {
+            try {
+                Telemetry.log("connect_pair", source = "CONNECT", label = "attempt")
+                connect.pair(code).fold(
+                    onSuccess = {
+                        Telemetry.log("connect_pair", source = "CONNECT", label = "ok")
+                        onLinked()
+                    },
+                    onFailure = { err ->
+                        Telemetry.log("connect_pair", source = "CONNECT", label = "failed", payload = buildJsonObject {
+                            put("code", connectErrorTag(err))
+                        })
+                        error = connectErrorText(err, langRu)
+                    },
+                )
+            } finally {
+                busy = false
+            }
+        }
+    }
+
+    Dialog(onDismissRequest = { if (!busy) onDismiss() }) {
+        Column(
+            Modifier.widthIn(max = 440.dp).fillMaxWidth().glass(RoundedCornerShape(22.dp), x.glassFillStrong).padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    tr("Привязать устройство", "Link device"),
+                    style = t(18, FontWeight.SemiBold),
+                    modifier = Modifier.weight(1f),
+                )
+                IconBtn(XIcons.Close, tr("Закрыть", "Close"), size = 36.dp, iconSize = 18.dp, onClick = { if (!busy) onDismiss() })
+            }
+            Text(
+                tr(
+                    "Наведите камеру на QR-код в разделе «Аккаунт» на уже привязанном устройстве или введите 6-значный код.",
+                    "Point the camera at the QR code in Account on a device that is already linked, or enter the 6-digit code.",
+                ),
+                style = t(12, color = x.onSurfaceVariant),
+            )
+            Box(Modifier.fillMaxWidth().height(300.dp).clip(RoundedCornerShape(16.dp)).background(Color.Black)) {
+                QrScannerPreview(
+                    onCodeScanned = { raw ->
+                        if (!showCodeEntry && !busy && raw != lastScan) {
+                            lastScan = raw
+                            pairWithCode(raw)
+                        }
+                    },
+                    modifier = Modifier.fillMaxSize(),
+                    active = !showCodeEntry && !busy,
+                )
+                Column(
+                    Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(10.dp)
+                        .glass(RoundedCornerShape(14.dp), x.surfaceContainerHigh).padding(10.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    if (!showCodeEntry) {
+                        Btn(tr("Ввести код", "Enter code"), null, primary = true, enabled = !busy) {
+                            showCodeEntry = true
+                            error = null
+                        }
+                    } else {
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Box(
+                                Modifier.weight(1f).clip(RoundedCornerShape(12.dp)).background(x.surfaceContainer)
+                                    .border(1.dp, x.outlineVariant, RoundedCornerShape(12.dp))
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                            ) {
+                                if (codeInput.isEmpty()) Text(tr("6 цифр", "6 digits"), style = t(14, color = x.outline))
+                                BasicTextField(
+                                    value = codeInput,
+                                    onValueChange = { v -> codeInput = v.filter { it.isDigit() }.take(6); error = null },
+                                    singleLine = true,
+                                    textStyle = t(14),
+                                    cursorBrush = SolidColor(x.primary),
+                                    modifier = Modifier.fillMaxWidth().testTag("link-device-code")
+                                        .trackTextInputFocus("link-device-code", shortcuts),
+                                )
+                            }
+                            Btn(tr("Привязать", "Link"), null, primary = true, enabled = !busy && codeInput.length == 6) {
+                                pairWithCode(codeInput)
+                            }
+                        }
+                        Text(
+                            tr("Сканировать QR", "Scan QR"),
+                            style = t(12, color = x.primary),
+                            modifier = Modifier.clickable(enabled = !busy) {
+                                showCodeEntry = false
+                                error = null
+                            }.testTag("link-device-scan-instead"),
+                        )
+                    }
+                }
+            }
+            error?.let { errText ->
+                Text(errText, style = t(12, color = x.err), modifier = Modifier.testTag("link-device-error"))
+            }
+            Btn(tr("Отмена", "Cancel"), null, primary = false, enabled = !busy) { onDismiss() }
+        }
     }
 }

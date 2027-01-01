@@ -966,6 +966,7 @@ fun App(
                                         { qrAutoLaunch = true; showQrSyncSheet = true }
                                     } else null,
                                     onToast = { msg -> pushToast(msg) },
+                                    onCopyText = copyText,
                                     developerMode = developerMode,
                                     onDeveloperMode = {
                                         Telemetry.log("setting_developer_mode", source = "SETTINGS", label = if (it) "on" else "off", payload = buildJsonObject {

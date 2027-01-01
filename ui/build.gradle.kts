@@ -50,6 +50,11 @@ kotlin {
             implementation(libs.kotlinx.coroutines.play.services)
             implementation(libs.mlkit.translate)
             implementation(libs.mlkit.language.id)
+            implementation(libs.camera.core)
+            implementation(libs.camera.camera2)
+            implementation(libs.camera.lifecycle)
+            implementation(libs.camera.view)
+            implementation(libs.mlkit.barcode)
         }
         iosMain.dependencies {
             implementation(libs.ktor.client.darwin)
