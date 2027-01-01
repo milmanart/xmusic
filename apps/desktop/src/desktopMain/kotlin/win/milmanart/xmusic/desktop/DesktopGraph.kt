@@ -227,17 +227,11 @@ class DesktopGraph private constructor(
     /** Broker endpoint fingerprint of the configured Connect URL, or null when Connect is not configured. */
     val connectEndpointId: String? get() = (connectConfig as? DesktopConnectConfig.Configured)?.endpointId
 
-    /** Effective close-to-tray preference shown by the settings card (release default, explicit prefs override). */
-    internal fun isCloseToTrayEnabled(): Boolean =
-        closeToTraySetting(prefs, releaseMode = releaseMode, smokeMode = smoke)
-
     /** True only when the window close button must hide to the tray and keep playback alive. */
     internal fun shouldHideWindowToTray(trayInstalled: Boolean, windowAvailable: Boolean): Boolean =
         shouldHideWindowToTray(
-            prefs = prefs,
             trayInstalled = trayInstalled,
             windowAvailable = windowAvailable,
-            releaseMode = releaseMode,
             smokeMode = smoke,
         )
 
@@ -1944,7 +1938,7 @@ class DesktopGraph private constructor(
          * @param connectConfig explicit Connect configuration override (tests, smoke mode); null resolves prefs/env.
          * @param connectHttpFactory WebSocket HTTP client factory for Connect; injectable for tests.
          * @param connectSecretsFactory endpoint-scoped secret store factory for Connect; injectable for tests.
-         * @param releaseMode Windows release defaults (production broker and close-to-tray); false for dev/tests.
+         * @param releaseMode Windows release default (production Connect broker); false for dev/tests/smoke.
          */
         internal fun create(
             profileDir: Path = DesktopProfile.resolveProfileDir(),

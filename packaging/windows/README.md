@@ -262,9 +262,8 @@ returns 4 rather than guessing.
   - `jvmArgs.txt` with **relative** classpath entries (`;`-separated `lib/...jar`), relative native dirs
     (`-Dxmusic.xcore.dir=.` / `-Dxmusic.smtc.dir=.` / `-Dxmusic.focus.worker.dir=.` /
     `-Dxmusic.rtc.worker.dir=.` / `-Dxmusic.video.dir=.` when copied), the release-defaults flag
-    `-Dxmusic.release=1` (production Connect broker `wss://xmusic.milmanart.win/v1/ws`, close-to-tray on),
-    trust-store/encoding flags, and `win.milmanart.xmusic.desktop.MainKt`. Dev `stageDesktopRuntime` never
-    adds the release flag.
+    `-Dxmusic.release=1` (production Connect broker `wss://xmusic.milmanart.win/v1/ws`), trust-store/encoding
+    flags, and `win.milmanart.xmusic.desktop.MainKt`. Dev `stageDesktopRuntime` never adds the release flag.
   - `releaseVersion` default `0.5.0-unified` (override `-PreleaseVersion=...`), validated as a safe single path
     component (same rules as `current.json`).
 - `verifyReleaseAppImage` validates size/whitespace of `jvmArgs.txt`, rejects absolute/repo/build paths and

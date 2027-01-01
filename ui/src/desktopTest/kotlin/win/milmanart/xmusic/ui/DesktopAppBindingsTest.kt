@@ -459,7 +459,7 @@ class DesktopAppBindingsTest {
                     capabilities = null,
                     windowKeyDispatcher = WindowKeyDispatcher(),
                     initialPage = Page.SETTINGS,
-                    desktopSettingsCard = {
+                    desktopSettingsCard = { _ ->
                         Text("legacy-settings-card", Modifier.testTag("legacy-settings-card"))
                     },
                     personalizationCard = {
@@ -516,7 +516,7 @@ class DesktopAppBindingsTest {
                     version = "0.3.test",
                     capabilities = null,
                     initialPage = Page.SETTINGS,
-                    desktopSettingsCard = {
+                    desktopSettingsCard = { _ ->
                         Text(
                             if (LocalX.current.dark) "dark-theme" else "light-theme",
                             Modifier.testTag("theme-probe"),

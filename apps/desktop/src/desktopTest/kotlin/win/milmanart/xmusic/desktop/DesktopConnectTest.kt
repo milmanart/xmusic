@@ -389,6 +389,16 @@ class DesktopConnectTest {
                 assertTrue(state.message.isNotBlank())
                 assertFalse(state.message.contains("выключена", ignoreCase = true))
                 assertFalse(state.message.contains("turned off", ignoreCase = true))
+                // Dev/smoke disabled diagnostics must never advertise broker URLs or env/profile knobs in the UI.
+                val disabled = assertIs<FeatureState.Unavailable>(
+                    connectCapabilityState(DesktopConnectConfig.Disabled, null, false),
+                )
+                assertEquals(ReasonCode.DISABLED_BY_USER, disabled.reasonCode)
+                assertFalse(disabled.message.contains("XMUSIC_CONNECT_URL"))
+                assertFalse(disabled.message.contains("брокер", ignoreCase = true))
+                assertFalse(disabled.message.contains("broker", ignoreCase = true))
+                assertFalse(disabled.message.contains("профил", ignoreCase = true))
+                assertFalse(disabled.message.contains("profile", ignoreCase = true))
             }
         } finally {
             Lang.set(prevLang)

@@ -65,7 +65,7 @@ class DesktopSettingsCardTest {
 
     @OptIn(ExperimentalTestApi::class)
     @Test
-    fun brokerUrlFieldTracksTextInputFocusSoWindowShortcutsAreSuppressed() {
+    fun technicalConnectTrayAndCapabilitySettingsAreHiddenInNormalUi() {
         val dir = Files.createTempDirectory("xmusic-settings-card-test-")
         val graph = DesktopGraph.create(
             profileDir = dir,
@@ -73,25 +73,32 @@ class DesktopSettingsCardTest {
             connectConfig = DesktopConnectConfig.Disabled,
         )
         try {
-            val shortcuts = ShortcutState()
-            runDesktopComposeUiTest(width = 900, height = 760) {
-                setContent {
-                    XTheme("dark") {
-                        CompositionLocalProvider(LocalShortcutState provides shortcuts) {
-                            DesktopSettingsCard(graph)
+            withLang("ru") {
+                runDesktopComposeUiTest(width = 900, height = 760) {
+                    setContent {
+                        XTheme("dark") {
+                            CompositionLocalProvider(LocalShortcutState provides ShortcutState()) {
+                                DesktopSettingsCard(graph, developerMode = false)
+                            }
                         }
                     }
+                    waitForIdle()
+                    // Technical broker/tray/capability controls are hidden from the normal user UI.
+                    onNodeWithTag("desktop-connect-url").assertDoesNotExist()
+                    onNodeWithTag("desktop-connect-override").assertDoesNotExist()
+                    onNodeWithTag("desktop-capability-CONNECT_SYNC").assertDoesNotExist()
+                    onNodeWithTag("desktop-capability-SYSTEM_TRAY").assertDoesNotExist()
+                    onNodeWithTag("desktop-capability-GLOBAL_HOTKEYS").assertDoesNotExist()
+                    onNodeWithTag("desktop-capability-MEDIA_SESSION").assertDoesNotExist()
+                    onNodeWithTag("desktop-capability-SLEEP_INHIBIT").assertDoesNotExist()
+                    onNodeWithText("Компьютер (режим разработчика)").assertDoesNotExist()
+                    onNodeWithText("Адрес брокера Connect (wss://; изменения применяются после перезапуска)").assertDoesNotExist()
+                    onNodeWithText("Сворачивать в трей при закрытии").assertDoesNotExist()
+                    onNodeWithText("Окно скрывается, музыка продолжает играть").assertDoesNotExist()
+                    onNodeWithText("Медиасессия ОС (SMTC)").assertDoesNotExist()
+                    onNodeWithText("Удержание сна при воспроизведении").assertDoesNotExist()
+                    onNodeWithText("Переменная окружения XMUSIC_CONNECT_URL задана и переопределяет адрес из профиля.").assertDoesNotExist()
                 }
-                waitForIdle()
-                assertFalse(shortcuts.textInputFocused, "no text field is focused initially")
-                onNodeWithTag("desktop-connect-url").performClick()
-                waitForIdle()
-                assertTrue(shortcuts.textInputFocused, "focusing the broker URL field must mark text input focus")
-                onNodeWithTag("desktop-connect-url").performTextInput("wss://example.test/v1/ws")
-                waitForIdle()
-                assertTrue(shortcuts.textInputFocused, "typing in the URL field keeps shortcuts suppressed")
-                onNodeWithTag("desktop-capability-MEDIA_SESSION").assertExists()
-                onNodeWithTag("desktop-capability-SLEEP_INHIBIT").assertExists()
             }
         } finally {
             graph.shutdownBlocking()
@@ -101,29 +108,41 @@ class DesktopSettingsCardTest {
 
     @OptIn(ExperimentalTestApi::class)
     @Test
-    fun configuredConnectShowsCompactBrokerSummaryAndRevealsOptionalOverride() {
-        val dir = Files.createTempDirectory("xmusic-settings-card-connect-test-")
-        val url = "ws://127.0.0.1:1/ws"
+    fun developerModeShowsBrokerOverrideAndCapabilityDiagnostics() {
+        val dir = Files.createTempDirectory("xmusic-settings-card-dev-test-")
         val graph = DesktopGraph.create(
             profileDir = dir,
             audioEngineFactory = { NullEngine() },
-            connectConfig = DesktopConnectConfig.Configured(url, DpapiSecretStore.endpointId(url)),
+            connectConfig = DesktopConnectConfig.Disabled,
         )
         try {
-            runDesktopComposeUiTest(width = 900, height = 760) {
-                setContent {
-                    XTheme("dark") {
-                        CompositionLocalProvider(LocalShortcutState provides ShortcutState()) {
-                            DesktopSettingsCard(graph)
+            withLang("ru") {
+                val shortcuts = ShortcutState()
+                runDesktopComposeUiTest(width = 900, height = 900) {
+                    setContent {
+                        XTheme("dark") {
+                            CompositionLocalProvider(LocalShortcutState provides shortcuts) {
+                                DesktopSettingsCard(graph, developerMode = true)
+                            }
                         }
                     }
+                    waitForIdle()
+                    onNodeWithText("Компьютер (режим разработчика)").assertIsDisplayed()
+                    onNodeWithTag("desktop-capability-CONNECT_SYNC").assertExists()
+                    onNodeWithTag("desktop-capability-MEDIA_SESSION").assertExists()
+                    onNodeWithTag("desktop-capability-SLEEP_INHIBIT").assertExists()
+                    onNodeWithTag("desktop-connect-url").assertExists()
+                    // The field still suppresses window shortcuts while typing.
+                    assertFalse(shortcuts.textInputFocused)
+                    onNodeWithTag("desktop-connect-url").performClick()
+                    waitForIdle()
+                    assertTrue(shortcuts.textInputFocused)
+                    onNodeWithTag("desktop-connect-url").performTextInput("wss://example.test/v1/ws")
+                    waitForIdle()
+                    assertTrue(shortcuts.textInputFocused)
+                    // Close-to-tray is automatic now, so even developer diagnostics expose no toggle.
+                    onNodeWithText("Сворачивать в трей при закрытии").assertDoesNotExist()
                 }
-                waitForIdle()
-                // A configured Connect (release default or custom) does not present a required broker field.
-                onNodeWithTag("desktop-connect-url").assertDoesNotExist()
-                onNodeWithTag("desktop-connect-override").performClick()
-                waitForIdle()
-                onNodeWithTag("desktop-connect-url").assertExists()
             }
         } finally {
             graph.shutdownBlocking()

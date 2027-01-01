@@ -224,8 +224,8 @@ fun connectCapabilityState(
         DesktopConnectConfig.Disabled -> FeatureState.Unavailable(
             ReasonCode.DISABLED_BY_USER,
             msg(
-                "Синхронизация устройств выключена. Включите её в разделе «Компьютер» настроек",
-                "Device sync is turned off. Enable it in the Desktop section of Settings",
+                "Синхронизация устройств недоступна",
+                "Device sync is unavailable",
             ),
         )
         is DesktopConnectConfig.Invalid -> FeatureState.Unavailable(

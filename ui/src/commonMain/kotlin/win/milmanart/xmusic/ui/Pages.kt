@@ -1759,7 +1759,7 @@ fun SettingsPage(theme: String, onTheme: (String) -> Unit, quality: Quality, onQ
                  downloadBudgetState: DesktopDownloadBudgetState? = null,
                  personalizationCard: (@Composable () -> Unit)? = null,
                  modelsDevCard: (@Composable () -> Unit)? = null,
-                 desktopSettingsCard: (@Composable () -> Unit)? = null,
+                 desktopSettingsCard: (@Composable (Boolean) -> Unit)? = null,
                  capabilities: CapabilitySnapshot? = null,
                  desktop: DesktopUiBindings? = null) {
     val x = LocalX.current
@@ -1915,7 +1915,7 @@ fun SettingsPage(theme: String, onTheme: (String) -> Unit, quality: Quality, onQ
                                     }
                                 }
                             }
-                            desktopSettingsCard?.invoke()
+                            desktopSettingsCard?.invoke(developerMode)
                             Card(tr("Оформление", "Appearance")) {
                                 SetRow(tr("Тема", "Theme"), null) {
                                     Segment(listOf("system" to tr("Как в системе", "System"), "light" to tr("Светлая", "Light"),

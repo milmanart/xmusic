@@ -338,8 +338,8 @@ val stageReleaseAppImage by tasks.registering(Sync::class) {
         if (releaseFocusWorker != null) args += "\"-Dxmusic.focus.worker.dir=.\""
         if (releaseRtcWorker != null) args += "\"-Dxmusic.rtc.worker.dir=.\""
         if (releaseVideoExe != null) args += "\"-Dxmusic.video.dir=.\""
-        // Release-only defaults: Connect uses the production broker and close-to-tray defaults on. Dev staging,
-        // tests and smoke images never carry this flag, so they stay isolated and opt-in.
+        // Release-only default: Connect uses the production broker. Dev staging, tests and smoke images never carry
+        // this flag, so they stay isolated and opt-in.
         args += "-Dxmusic.release=1"
         if (isWindowsHost) args += "-Djavax.net.ssl.trustStoreType=Windows-ROOT"
         args += "-Dfile.encoding=UTF-8"

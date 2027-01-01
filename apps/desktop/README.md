@@ -104,9 +104,11 @@ thread-safe, atomic, with corrupt-file quarantine. Keys that look like secrets
   Keychain/Secret Service adapters exist; `isPersistent=false` makes that visible to callers.
 - **Connect** (`DesktopConnectConfig`, `DesktopConnectSession`): the Windows release app image
   (`-Dxmusic.release=1` in `jvmArgs.txt`) defaults to `wss://xmusic.milmanart.win/v1/ws`; dev/test runs without
-  that flag stay disabled by default with no production broker. Explicit enable/override works through
-  `connect.enabled=1` + `connect.url` in `prefs.json` or the `XMUSIC_CONNECT_URL` environment override; explicit
-  `connect.enabled=0` disables the release default, and `XMUSIC_CONNECT_URL` still wins. URLs must be `wss://`
+  that flag stay disabled by default with no production broker. The broker address is not a user setting: release
+  works by account out of the box. Dev/diagnostic overrides remain through `connect.enabled=1` + `connect.url` in
+  `prefs.json` or the `XMUSIC_CONNECT_URL` environment override (and are surfaced only in developer-mode
+  diagnostics); explicit `connect.enabled=0` disables the release default, and `XMUSIC_CONNECT_URL` still wins.
+  URLs must be `wss://`
   (plain `ws://` only for loopback development), without embedded credentials, fragments, `..` path segments or
   sensitive query parameters. A fresh unconfigured dev profile opens no socket; the client is created only for a
   validated configuration, uses a separate WebSocket HTTP client, advertises real capabilities (`playback` only
@@ -136,20 +138,19 @@ thread-safe, atomic, with corrupt-file quarantine. Keys that look like secrets
     ES_SYSTEM_REQUIRED`, never display); native self-test during construction; graph acquires only while
     local audio is actually playing without Connect mirror/device error/loading and releases on
     pause/error/takeover/shutdown.
-  - Close-to-tray defaults on in the Windows release image (`ui.closeToTray` absent) and off in dev/test runs;
-    explicit `ui.closeToTray=0`/`1` always wins, and the window is hidden only when the tray icon is really
-    installed. Without a tray (or in smoke) closing quits with bounded shutdown; tray menu Quit is the explicit
-    exit. Window focus calls `graph.onForeground()` (network preload reset + Connect probe).
+  - Close-to-tray is always active whenever the tray icon is really installed (no user setting): the window close
+    button hides the window and playback continues; explicit exit is the tray menu's Quit item. Without a tray
+    (or in smoke) closing quits with bounded shutdown. Window focus calls `graph.onForeground()` (network preload
+    reset + Connect probe).
   - SMTC (`MEDIA_SESSION`) and `WM_POWERBROADCAST` (`PowerEventMonitor`) intentionally remain honest no-ops
     (`ADAPTER_NOT_WIRED`); a verified WinRT/COM bridge is future work.
-- **Desktop settings card** (`DesktopSettingsCard` inside shared Settings): when Connect is already configured
-  (release default or custom) it shows the current broker and keeps the custom/local address editor behind an
-  optional «Другой адрес брокера» action; disabled dev profiles show the address field directly. Save/disable
-  applies after restart and the environment override is surfaced. Also global-hotkeys status, close-to-tray
-  switch (release default on, only offered when the tray is installed) and capability rows that explain
-  unavailable surfaces instead of showing dead controls. The broker URL field registers with
-  `trackTextInputFocus` so window shortcuts (Space, arrows, `m`) never steal typing; prefs writes and native
-  hotkey registration run on `Dispatchers.IO`, and switch states derive from the live capability snapshot.
+- **Desktop settings card** (`DesktopSettingsCard` inside shared Settings): the normal user UI shows no technical
+  Connect broker/tray/SMTC/sleep-inhibit settings or status rows — those behaviors are automatic (and the desktop
+  card keeps only user-facing Discord controls). When developer mode (`ui.developer_mode`, existing Settings
+  toggle) is enabled, the card additionally exposes the Connect broker override/save/disable diagnostics, the
+  environment-override notice, and tray/hotkeys/SMTC/sleep capability rows. The broker URL field registers with
+  `trackTextInputFocus` so window shortcuts (Space, arrows, `m`) never steal typing; prefs writes run on
+  `Dispatchers.IO`, and states derive from the live capability snapshot.
 - **Capability registry**: every `FeatureKey` has an explicit state. `AUDIO_ENGINE`, `CONNECT_SYNC`,
   `OFFLINE_DOWNLOADS`, `SYSTEM_TRAY`, `GLOBAL_HOTKEYS`, `SLEEP_INHIBIT` follow live runtime state; language
   switches recompute localized messages without resetting dynamic states.
@@ -223,10 +224,11 @@ thread-safe, atomic, with corrupt-file quarantine. Keys that look like secrets
   releases, graph refresh after install, real Windows `SetThreadExecutionState` acquire/release, hotkey parser,
   real `RegisterHotKey` registration/callback dispatch/conflict rollback, real tray install/uninstall when a
   desktop tray exists.
-- `DesktopSettingsCardTest` - Compose UI tests: focusing/typing in the broker URL field marks text-input focus
-  so window shortcuts stay suppressed; a configured Connect hides the field behind the optional override action.
-- `DesktopWindowBindingsTest` / `DesktopIntegrationOsTest` cover release close-to-tray defaults, explicit
-  opt-out, missing-tray quit and smoke/release Connect isolation.
+- `DesktopSettingsCardTest` - Compose UI tests: technical Connect broker, tray and capability rows are absent
+  from the normal UI; developer mode reveals diagnostics and the broker URL field still marks text-input focus so
+  window shortcuts stay suppressed.
+- `DesktopWindowBindingsTest` / `DesktopIntegrationOsTest` cover automatic close-to-tray with an installed tray,
+  missing-tray quit, smoke isolation and release Connect defaults.
 - `:connect` tests: lifecycle/teardown/superseded auth/real loopback WebSocket (pair/create/approve/transfer/
   rename/revoke/bad-code sanitization), failed durable sign-out pending/auto-restore suppression, endpoint-scoped
   pending keys and constructor failure listener.

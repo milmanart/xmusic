@@ -63,34 +63,16 @@ class DesktopWindowBindingsTest {
     }
 
     @Test
-    fun closeToTrayDefaultsOnOnlyInReleaseAndKeepsExplicitOverride() {
-        val empty = UpdateMapPrefs()
-        // Dev/test default: close quits unless the user opted in.
-        assertFalse(closeToTraySetting(empty, releaseMode = false, smokeMode = false))
-        assertFalse(
-            shouldHideWindowToTray(empty, trayInstalled = true, windowAvailable = true, releaseMode = false),
-        )
-        // Windows release default: the close button hides to the tray while playback continues.
-        assertTrue(closeToTraySetting(empty, releaseMode = true, smokeMode = false))
-        assertTrue(
-            shouldHideWindowToTray(empty, trayInstalled = true, windowAvailable = true, releaseMode = true),
-        )
+    fun closeToTrayAlwaysHidesWhenTrayAvailableAndSmokeStaysIsolated() {
+        // Close-to-tray is automatic whenever a real tray icon is installed (release and dev alike).
+        assertTrue(shouldHideWindowToTray(trayInstalled = true, windowAvailable = true))
         // Missing tray, missing window and smoke mode always exit through the normal cleanup path.
         assertFalse(
-            shouldHideWindowToTray(empty, trayInstalled = false, windowAvailable = true, releaseMode = true),
+            shouldHideWindowToTray(trayInstalled = false, windowAvailable = true),
             "without an installed tray the close button must quit",
         )
-        assertFalse(shouldHideWindowToTray(empty, trayInstalled = true, windowAvailable = false, releaseMode = true))
-        assertFalse(closeToTraySetting(empty, releaseMode = true, smokeMode = true))
-        assertFalse(shouldHideWindowToTray(empty, trayInstalled = true, windowAvailable = true, releaseMode = true, smokeMode = true))
-
-        // Explicit opt-out persists in release; explicit opt-in still works in dev.
-        val disabled = UpdateMapPrefs(mapOf(DesktopReleaseDefaults.PREF_CLOSE_TO_TRAY to "0"))
-        assertFalse(closeToTraySetting(disabled, releaseMode = true, smokeMode = false))
-        assertFalse(shouldHideWindowToTray(disabled, trayInstalled = true, windowAvailable = true, releaseMode = true))
-        val enabled = UpdateMapPrefs(mapOf(DesktopReleaseDefaults.PREF_CLOSE_TO_TRAY to "1"))
-        assertTrue(closeToTraySetting(enabled, releaseMode = false, smokeMode = false))
-        assertTrue(shouldHideWindowToTray(enabled, trayInstalled = true, windowAvailable = true, releaseMode = false))
+        assertFalse(shouldHideWindowToTray(trayInstalled = true, windowAvailable = false))
+        assertFalse(shouldHideWindowToTray(trayInstalled = true, windowAvailable = true, smokeMode = true))
 
         assertTrue(DesktopReleaseDefaults.isEnabledProperty("1"))
         assertFalse(DesktopReleaseDefaults.isEnabledProperty("0"))

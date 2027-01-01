@@ -196,7 +196,7 @@ class DesktopIntegrationOsTest {
     }
 
     @Test
-    fun releaseModeGraphDefaultsCloseToTrayUntilDisabledAndSmokeStaysIsolated() {
+    fun closeToTrayFollowsInstalledTrayAndReleaseSmokeStaysIsolated() {
         val dir = Files.createTempDirectory("xmusic-release-tray-graph-test-")
         val smokeDir = Files.createTempDirectory("xmusic-release-smoke-graph-test-")
         try {
@@ -210,17 +210,14 @@ class DesktopIntegrationOsTest {
             )
             try {
                 assertTrue(graph.releaseMode)
-                assertTrue(graph.isCloseToTrayEnabled())
                 assertTrue(tray.install({}, {}, {}, {}))
                 assertTrue(graph.shouldHideWindowToTray(trayInstalled = true, windowAvailable = true))
                 assertFalse(
                     graph.shouldHideWindowToTray(trayInstalled = false, windowAvailable = true),
                     "without an installed tray the window close must quit",
                 )
-                graph.prefs.put(DesktopReleaseDefaults.PREF_CLOSE_TO_TRAY, "0")
-                assertFalse(graph.isCloseToTrayEnabled())
-                assertFalse(graph.shouldHideWindowToTray(trayInstalled = true, windowAvailable = true))
-                graph.prefs.put(DesktopReleaseDefaults.PREF_CLOSE_TO_TRAY, "1")
+                // Legacy/technical preference keys never disable automatic close-to-tray.
+                graph.prefs.put("ui.closeToTray", "0")
                 assertTrue(graph.shouldHideWindowToTray(trayInstalled = true, windowAvailable = true))
             } finally {
                 graph.shutdownBlocking()
@@ -237,7 +234,6 @@ class DesktopIntegrationOsTest {
             try {
                 assertIs<DesktopConnectConfig.Disabled>(smoke.connectConfig)
                 assertNull(smoke.connect)
-                assertFalse(smoke.isCloseToTrayEnabled())
                 assertFalse(smoke.shouldHideWindowToTray(trayInstalled = true, windowAvailable = true))
             } finally {
                 smoke.shutdownBlocking()

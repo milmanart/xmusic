@@ -246,8 +246,9 @@ fun App(
     windowKeyDispatcher: WindowKeyDispatcher? = null,
     // Optional initial page; desktop smoke runs start on SEARCH (empty query) so no catalog request is fired at boot.
     initialPage: Page = Page.HOME,
-    // Optional desktop-only settings card (Connect broker URL, global hotkeys, close-to-tray).
-    desktopSettingsCard: (@Composable () -> Unit)? = null,
+    // Optional desktop-only settings card; receives the live developer-mode flag so technical diagnostics are
+    // rendered only in developer mode.
+    desktopSettingsCard: (@Composable (Boolean) -> Unit)? = null,
     // Typed desktop host contract (Wave 2a). Null keeps the legacy UI (Android and old desktop Main) untouched.
     desktop: DesktopUiBindings? = null,
 ) {

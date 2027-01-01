@@ -454,8 +454,8 @@ private fun DesktopApplicationContent(
     val effectiveDark = desktopEffectiveDark(themePref, sampledSystemDark ?: true)
 
     fun requestClose() {
-        // Close-to-tray needs a really installed tray icon and the effective preference (release default on,
-        // explicit ui.closeToTray=0 off, dev/smoke opt-in only); otherwise closing exits through bounded cleanup.
+        // Close-to-tray is always active when the tray icon is really installed (no user setting); otherwise
+        // closing exits through the normal bounded cleanup path. Explicit quit stays in the tray menu.
         val win = awtWindowRef.get()
         val hideToTray = graph.shouldHideWindowToTray(
             trayInstalled = graph.integration.tray.isInstalled,
@@ -1026,7 +1026,7 @@ private fun DesktopApplicationContent(
                     windowKeyDispatcher = keyDispatcher,
                     // Smoke runs open Search (empty query) so no catalog request fires on boot.
                     initialPage = if (smoke) Page.SEARCH else Page.HOME,
-                    desktopSettingsCard = { DesktopSettingsCard(graph) },
+                    desktopSettingsCard = { developerMode -> DesktopSettingsCard(graph, developerMode) },
                     focusHost = focusHostUi,
                     onFocusHostToggle = if (!smoke) ({ on -> graph.setFocusHostEnabled(on) }) else null,
                     focusModelOffer = focusModelOffer,
