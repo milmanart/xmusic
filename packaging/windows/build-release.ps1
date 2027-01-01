@@ -225,6 +225,20 @@ if ($null -eq $setupExe -or -not (Test-Path -LiteralPath $setupExe -PathType Lea
     Fail "xMusicSetup.exe was not produced under $launcherBuild"
 }
 
+# ---- 1b. C# WebView2 wizard host (embeds UI, WebView2 assets and the native engine as the setup/uninstaller) ----
+$wizardProj = Join-Path $scriptDir "wizard\XMusicSetup.csproj"
+if (-not (Test-Path -LiteralPath $wizardProj -PathType Leaf)) { Fail "wizard project missing: $wizardProj" }
+$dotnet = (Get-Command dotnet.exe -ErrorAction SilentlyContinue | Select-Object -First 1)
+if ($null -eq $dotnet) { $dotnet = Get-Command dotnet -ErrorAction SilentlyContinue | Select-Object -First 1 }
+if ($null -eq $dotnet) { Fail "dotnet was not found in PATH (required for the Windows setup/uninstaller wizard)" }
+$wizardOutDir = Join-Path $scriptDir ("wizard\bin\" + $Configuration + "\net48")
+& $dotnet.Source build $wizardProj -c $Configuration -nologo -v:q "-p:EngineExe=$setupExe"
+if ($LASTEXITCODE -ne 0) { Fail "dotnet build of the setup wizard failed" }
+$wizardHostExe = Join-Path $wizardOutDir "xMusicSetup.exe"
+if (-not (Test-Path -LiteralPath $wizardHostExe -PathType Leaf)) {
+    Fail "wizard host was not produced at $wizardHostExe"
+}
+
 # ---- 2. Relocatable app image + dedicated jlink runtime (Gradle) ----
 $requireNative = -not $AllowMissingNative
 $gradlew = Join-Path $repoRoot "gradlew.bat"
@@ -301,7 +315,17 @@ try {
     Copy-PlainTree $appSource (Join-Path $stagingDir ("versions\" + $Version + "\app"))
     Copy-PlainTree $runtimeSource (Join-Path $stagingDir "runtime")
     [System.IO.File]::Copy($launcherExe, (Join-Path $stagingDir "xMusic.exe"), $false)
-    [System.IO.File]::Copy($uninstallerExe, (Join-Path $stagingDir "Uninstall xMusic.exe"), $false)
+    # Shipped uninstaller: the same wizard host without payload plus the XMUNIN01 trailer marker.
+    $uninstallerPath = Join-Path $stagingDir "Uninstall xMusic.exe"
+    [System.IO.File]::Copy($wizardHostExe, $uninstallerPath, $false)
+    $uninstallerWriter = [System.IO.File]::Open($uninstallerPath, [System.IO.FileMode]::Append, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+    try {
+        $markerBytes = [System.Text.Encoding]::ASCII.GetBytes("XMUNIN01")
+        $uninstallerWriter.Write($markerBytes, 0, $markerBytes.Length)
+        $uninstallerWriter.Flush($true)
+    } finally {
+        $uninstallerWriter.Dispose()
+    }
     $optionalIcon = Join-Path $scriptDir "xmusic.ico"
     if (Test-Path -LiteralPath $optionalIcon -PathType Leaf) {
         if (Test-IsReparse $optionalIcon) { Fail "xmusic.ico is a link/reparse point" }
@@ -423,6 +447,10 @@ try {
     }
     $manifestJson = ($manifest | ConvertTo-Json -Depth 12) + "`n"
     [System.IO.File]::WriteAllText((Join-Path $stagingDir "manifest.json"), $manifestJson, $utf8NoBom)
+    [long]$unpackedBytes = 0
+    foreach ($entry in $fileEntries) { $unpackedBytes += [long]$entry.size }
+    $unpackedBytes += [long][System.Text.Encoding]::UTF8.GetByteCount($manifestJson)
+    $unpackedMb = [long][System.Math]::Ceiling($unpackedBytes / 1000000.0)
 
     # ---- 5. Validate assembled staging image before publishing anything ----
     $verifier = Join-Path $repoRoot ".github\scripts\verify-image.ps1"
@@ -469,17 +497,21 @@ try {
     Publish-PlainFile $handoffStagingPath $handoffPath "Wave 5b handoff metadata"
     $setupDest = Join-Path $outRoot "xMusicSetup.exe"
     $setupStagingPath = Join-Path $outRoot ("." + $imageName + "." + $runId + ".xMusicSetup.exe")
-    # Self-extracting installer: the CLI wrapper stays unchanged, with the release ZIP appended as an overlay
-    # followed by a 16-byte trailer (little-endian ZIP length + "XMSELF01"). Double-click installs this image to
-    # %LOCALAPPDATA%\Programs\xMusic and launches it; explicit --install/--uninstall arguments work as before.
-    $stubBytes = [System.IO.File]::ReadAllBytes($setupExe)
+    # Self-extracting WebView2 wizard: host exe + release ZIP + manifest JSON + trailing sizes/magic XMSETUP1
+    # (read in place without unpacking to %TEMP% first). Double-click opens the interactive wizard; explicit
+    # --install/--uninstall/--root arguments serve the release lifecycle gate and advanced/headless use.
+    $stubBytes = [System.IO.File]::ReadAllBytes($wizardHostExe)
+    $payloadManifest = '{"version":"' + $Version + '","sha256":"' + $zipHash + '","unpacked_mb":' + [string]$unpackedMb + '}'
+    $payloadManifestBytes = $utf8NoBom.GetBytes($payloadManifest)
     $zipReader = [System.IO.File]::OpenRead($zipPath)
     $setupWriter = [System.IO.File]::Open($setupStagingPath, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
     try {
         $setupWriter.Write($stubBytes, 0, $stubBytes.Length)
         $zipReader.CopyTo($setupWriter)
+        $setupWriter.Write($payloadManifestBytes, 0, $payloadManifestBytes.Length)
+        $setupWriter.Write([System.BitConverter]::GetBytes([int64]$payloadManifestBytes.Length), 0, 8)
         $setupWriter.Write([System.BitConverter]::GetBytes([int64]$zipSize), 0, 8)
-        $setupWriter.Write([System.Text.Encoding]::ASCII.GetBytes("XMSELF01"), 0, 8)
+        $setupWriter.Write([System.Text.Encoding]::ASCII.GetBytes("XMSETUP1"), 0, 8)
         $setupWriter.Flush($true)
     } finally {
         $setupWriter.Dispose()

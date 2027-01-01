@@ -217,4 +217,63 @@ class LauncherPackagingTest {
         assertTrue(workflow.contains("windows-release-lifecycle.ps1"))
         assertTrue(workflow.contains("ctest"))
     }
+    @Test
+    fun windowsWizardHostRestoresDesignAndUsesUnifiedEngine() {
+        val root = repoRoot()
+        for (file in listOf(
+            "packaging/windows/wizard/XMusicSetup.csproj",
+            "packaging/windows/wizard/Program.cs",
+            "packaging/windows/wizard/Bridge.cs",
+            "packaging/windows/wizard/Payload.cs",
+            "packaging/windows/wizard/FolderPicker.cs",
+            "packaging/windows/wizard/app.manifest",
+            "packaging/windows/wizard/setup_ui.html",
+            "packaging/windows/wizard/assets/xmusic.ico",
+            "packaging/windows/wizard/assets/fonts/Onest-Regular.ttf",
+            "packaging/windows/wizard/assets/fonts/Onest-SemiBold.ttf",
+            "packaging/windows/wizard/assets/fonts/Onest-Bold.ttf",
+            "packaging/windows/wizard/vendor/Microsoft.Web.WebView2.Core.dll",
+            "packaging/windows/wizard/vendor/Microsoft.Web.WebView2.WinForms.dll",
+            "packaging/windows/wizard/vendor/WebView2Loader.dll",
+            "packaging/windows/xmusic.ico",
+        )) {
+            assertTrue(Files.isRegularFile(root.resolve(file)), "missing Windows wizard asset: $file")
+        }
+        val html = read(root, "packaging/windows/wizard/setup_ui.html")
+        for (token in listOf(
+            ":root.dark", "themeBtn", "pywebviewready", "s-where", "s-progress", "s-done",
+            "s-confirm", "s-removed", "s-fail", "unNote", "unWipe", "needAdmin", "noWindows",
+            "s_check", "s_unpack", "s_install", "s_stop", "s_files", "browse", "desktop",
+        )) {
+            assertTrue(html.contains(token), "wizard UI must preserve legacy design/flow: $token")
+        }
+        val ruBlock = Regex("ru:\\s*\\{(.*?)\\},\\s*\n\\s*en:", RegexOption.DOT_MATCHES_ALL).find(html)?.groupValues?.get(1)
+            ?: error("RU text block missing")
+        val enBlock = Regex("en:\\s*\\{(.*?)\\},\\s*\n\\};", RegexOption.DOT_MATCHES_ALL).find(html)?.groupValues?.get(1)
+            ?: error("EN text block missing")
+        fun keys(block: String) = Regex("(\\w+):\\s*\"").findAll(block).map { it.groupValues[1] }.toSet()
+        assertEquals(keys(ruBlock), keys(enBlock), "RU and EN wizard text keys must match")
+        assertTrue(keys(ruBlock).containsAll(listOf("toLight", "toDark", "s_install", "unNote", "unAll")))
+
+        val program = read(root, "packaging/windows/wizard/Program.cs")
+        for (token in listOf("--prepare", "--from-temp", "--quiet", "Payload.Open", "ExtractResources", "RunEmbeddedHeadless", "RunEngineForward")) {
+            assertTrue(program.contains(token), "wizard Program.cs must handle $token")
+        }
+        val bridge = read(root, "packaging/windows/wizard/Bridge.cs")
+        assertTrue(program.contains("Payload.Open") && program.contains("ExtractResources") && program.contains("--from-temp"))
+        assertTrue(program.contains("RunEmbeddedHeadless") && program.contains("RunEngineForward"))
+        assertTrue(bridge.contains("xmusic-engine.exe") && bridge.contains("--install") && bridge.contains("--uninstall"))
+        assertTrue(bridge.contains("--confirm-wipe") && bridge.contains("xMusic-Unified"))
+        assertTrue(bridge.contains("Shortcut") || bridge.contains("--shortcuts"))
+        assertTrue(bridge.contains("IsProgramFiles") && bridge.contains("Prepare("))
+        val buildRelease = read(root, "packaging/windows/build-release.ps1")
+        for (token in listOf("wizard\\XMusicSetup.csproj", "dotnet", "XMSETUP1", "XMUNIN01", "wizardHostExe", "payloadManifest")) {
+            assertTrue(buildRelease.contains(token), "build-release.ps1 must build/embed the wizard host: $token")
+        }
+        val csproj = read(root, "packaging/windows/wizard/XMusicSetup.csproj")
+        for (token in listOf("net48", "UseWindowsForms", "WebView2", "EmbeddedResource", "engine/xmusic-engine.exe", "setup_ui.html", "Microsoft.NETFramework.ReferenceAssemblies")) {
+            assertTrue(csproj.contains(token), "wizard csproj must preserve host contract: $token")
+        }
+    }
+
 }

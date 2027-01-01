@@ -1,0 +1,53 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- xMusic setup / uninstaller: a small .NET Framework 4.8 WinForms host for the HTML wizard (setup_ui.html) in
+       WebView2. The embedded native engine (EngineExe, built from native/win_launcher/installer_main.cpp) performs
+       the unified installer transaction and shell hooks; build-release.ps1 appends the release ZIP payload. -->
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net48</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <LangVersion>latest</LangVersion>
+    <Nullable>disable</Nullable>
+    <AssemblyName>xMusicSetup</AssemblyName>
+    <RootNamespace>XMusicSetup</RootNamespace>
+    <PlatformTarget>x64</PlatformTarget>
+    <ApplicationIcon>assets\xmusic.ico</ApplicationIcon>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <GenerateAssemblyInfo>true</GenerateAssemblyInfo>
+    <Product>xMusic</Product>
+    <Company>xMusic</Company>
+    <AssemblyTitle>xMusic</AssemblyTitle>
+    <DebugType>none</DebugType>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+    <EngineExe Condition="'$(EngineExe)' == ''">..\..\..\native\win_launcher\build\Release\xMusicSetup.exe</EngineExe>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="Microsoft.Web.WebView2.Core">
+      <HintPath>vendor\Microsoft.Web.WebView2.Core.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="Microsoft.Web.WebView2.WinForms">
+      <HintPath>vendor\Microsoft.Web.WebView2.WinForms.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies" Version="1.0.3" PrivateAssets="all" />
+    <Reference Include="System.IO.Compression" />
+    <Reference Include="System.IO.Compression.FileSystem" />
+    <Reference Include="System.Web.Extensions" />
+    <Reference Include="Microsoft.CSharp" />
+  </ItemGroup>
+  <ItemGroup>
+    <EmbeddedResource Include="vendor\Microsoft.Web.WebView2.Core.dll" LogicalName="lib/Microsoft.Web.WebView2.Core.dll" />
+    <EmbeddedResource Include="vendor\Microsoft.Web.WebView2.WinForms.dll" LogicalName="lib/Microsoft.Web.WebView2.WinForms.dll" />
+    <EmbeddedResource Include="vendor\WebView2Loader.dll" LogicalName="lib/WebView2Loader.dll" />
+    <EmbeddedResource Include="setup_ui.html" LogicalName="ui/setup_ui.html" />
+    <EmbeddedResource Include="assets\fonts\Onest-Regular.ttf" LogicalName="ui/fonts/Onest-Regular.ttf" />
+    <EmbeddedResource Include="assets\fonts\Onest-SemiBold.ttf" LogicalName="ui/fonts/Onest-SemiBold.ttf" />
+    <EmbeddedResource Include="assets\fonts\Onest-Bold.ttf" LogicalName="ui/fonts/Onest-Bold.ttf" />
+    <EmbeddedResource Include="assets\xmusic.ico" LogicalName="ui/xmusic.ico" />
+    <EmbeddedResource Include="$(EngineExe)" LogicalName="engine/xmusic-engine.exe" Condition="Exists('$(EngineExe)')" />
+  </ItemGroup>
+  <Target Name="RequireEngine" BeforeTargets="BeforeBuild">
+    <Error Condition="!Exists('$(EngineExe)')" Text="Embedded installer engine missing: $(EngineExe) (build native/win_launcher first or pass -p:EngineExe=...)" />
+  </Target>
+</Project>

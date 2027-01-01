@@ -19,3 +19,6 @@ apps/android/dev-ca/
 **/android-release.properties
 *.onnx
 *.tflite
+
+packaging/windows/wizard/bin/
+packaging/windows/wizard/obj/

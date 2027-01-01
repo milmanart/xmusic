@@ -91,7 +91,11 @@ Files:
 - `launcher_tests.cpp` — portable tests using an injected fake filesystem and fake runner (no JVM launched) plus
   real temp-dir tests including Windows junction coverage where available.
 - `installer_core.h/.cpp`, `installer_tests.cpp` — portable install/upgrade/uninstall transaction core + tests.
-- `installer_main.cpp` — Windows production wrapper building `xMusicSetup.exe` and `Uninstall xMusic.exe`.
+- `installer_main.cpp` — native installer engine (`xmusic-engine.exe`, embedded inside the wizard host) that
+  performs install/upgrade/uninstall transactions and invokes the desktop shell hooks. The shipped interactive
+  `xMusicSetup.exe` / `Uninstall xMusic.exe` are built from `packaging/windows/wizard/` (C# .NET Framework 4.8 +
+  WebView2 host, preserving the legacy wizard design, RU/EN, dark/light themes, folder picker, desktop shortcut
+  option, progress and confirmed-wipe uninstall); the native CMake targets remain the headless engine helpers.
 - `sha256.h/.cpp`, `release_manifest.h/.cpp` — portable SHA-256 and strict release manifest parser/validator.
 - `CMakeLists.txt` — builds `xmusic_launcher_core` and `xmusic_installer_core` everywhere, `xMusic.exe`,
   `xMusicSetup.exe`, `Uninstall xMusic.exe` on Windows, and CTest targets `launcher_tests` / `installer_tests`.
@@ -473,9 +477,13 @@ Handoff contract to Wave 5b (publisher, not run in Wave 5a):
    (`xmusic.ico`) and whether executables carry a Win32 manifest for DPI/long paths. **Default used now:**
    `DisplayName = "xMusic"`, placeholder `Publisher = "xMusic"` (configurable in `UninstallRegistration`), no
    embedded icon/version resource; optional owner-provided `xmusic.ico` is copied if present.
-3. **Installer technology and scope**: native wrapper is now implemented (`xMusicSetup.exe` / `Uninstall
-   xMusic.exe`, per-user HKCU, no elevation), replacing the earlier planned C# WebView2 installer; per-machine/
-   elevation flow and interactive UI remain owner decisions.
+3. **Installer technology and scope**: the shipped `xMusicSetup.exe` / `Uninstall xMusic.exe` are the C# WebView2
+   wizard host (legacy design restored: folder choice, desktop shortcut option, progress/done screens, uninstall
+   confirmation and optional settings/sign-in wipe) with the unified native installer engine embedded. The default
+   install folder follows the existing HKCU `InstallLocation` when present (upgrades) and otherwise the unified
+   per-user `%LOCALAPPDATA%\Programs\xMusic`; Program Files remains selectable via Browse and uses the legacy
+   one-time `--prepare` UAC ACL grant, while files/shortcuts/HKCU registration remain per-user. Per-machine-wide
+   installs and Authenticode signing remain owner decisions.
 4. **Legacy migration**: exact import mapping from legacy `0.3.53` (`%LOCALAPPDATA%\xMusic`, legacy prefs/history)
    into `xMusic-Unified` and whether old uninstall registration is migrated/removed. **Default used now:**
    read-only detection, explicit-consent validated backup into `xMusic-Unified\legacy-backup\<id>`, legacy
