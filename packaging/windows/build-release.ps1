@@ -469,7 +469,22 @@ try {
     Publish-PlainFile $handoffStagingPath $handoffPath "Wave 5b handoff metadata"
     $setupDest = Join-Path $outRoot "xMusicSetup.exe"
     $setupStagingPath = Join-Path $outRoot ("." + $imageName + "." + $runId + ".xMusicSetup.exe")
-    [System.IO.File]::Copy($setupExe, $setupStagingPath, $false)
+    # Self-extracting installer: the CLI wrapper stays unchanged, with the release ZIP appended as an overlay
+    # followed by a 16-byte trailer (little-endian ZIP length + "XMSELF01"). Double-click installs this image to
+    # %LOCALAPPDATA%\Programs\xMusic and launches it; explicit --install/--uninstall arguments work as before.
+    $stubBytes = [System.IO.File]::ReadAllBytes($setupExe)
+    $zipReader = [System.IO.File]::OpenRead($zipPath)
+    $setupWriter = [System.IO.File]::Open($setupStagingPath, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+    try {
+        $setupWriter.Write($stubBytes, 0, $stubBytes.Length)
+        $zipReader.CopyTo($setupWriter)
+        $setupWriter.Write([System.BitConverter]::GetBytes([int64]$zipSize), 0, 8)
+        $setupWriter.Write([System.Text.Encoding]::ASCII.GetBytes("XMSELF01"), 0, 8)
+        $setupWriter.Flush($true)
+    } finally {
+        $setupWriter.Dispose()
+        $zipReader.Dispose()
+    }
     Publish-PlainFile $setupStagingPath $setupDest "setup executable"
     if (Test-Path -LiteralPath $backupImageDir) {
         Assert-PlainTreeNoReparse $backupImageDir

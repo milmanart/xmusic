@@ -1884,7 +1884,7 @@ class DesktopGraph private constructor(
 
     companion object {
         /** Display/version string of the unified desktop slice. */
-        const val APP_VERSION = "0.5.0-unified"
+        const val APP_VERSION = "0.6.0"
 
         /** Upper bound for waiting on `player.shutdown()` before continuing with the rest of cleanup. */
         const val PLAYER_SHUTDOWN_TIMEOUT_MS = 3_000L

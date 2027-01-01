@@ -246,35 +246,35 @@ jobs:
           TMP: ${{ runner.temp }}
         run: |
           powershell.exe -NoProfile -ExecutionPolicy Bypass -File packaging\windows\build-release.ps1 `
-            -Version 0.5.0-unified `
+            -Version 0.6.0 `
             -XcoreDir native\xcore\build\windows-x64 `
             -SmtcDir native\win_smtc\build\windows-x64
-          if ($LASTEXITCODE -ne 0) { throw "build-release.ps1 (0.5.0-unified) failed" }
+          if ($LASTEXITCODE -ne 0) { throw "build-release.ps1 (0.6.0) failed" }
           ctest --test-dir native\win_launcher\build -C Release --output-on-failure
           if ($LASTEXITCODE -ne 0) { throw "MSVC CTest failed" }
           New-Item -ItemType Directory -Force results\release-lifecycle | Out-Null
           $emptyNative = Join-Path $env:RUNNER_TEMP "xmusic-empty-native"
           New-Item -ItemType Directory -Force $emptyNative | Out-Null
           .\gradlew.bat --console=plain :apps:desktop:stageReleaseAppImage :apps:desktop:verifyReleaseAppImage `
-            "-PreleaseVersion=0.5.0-unified" "-PrequireReleaseNative=false" `
+            "-PreleaseVersion=0.6.0" "-PrequireReleaseNative=false" `
             "-PxcoreDir=native\xcore\build\windows-x64" "-PsmtcDir=$emptyNative"
           if ($LASTEXITCODE -ne 0) { throw "incremental staging verification failed" }
-          if (Test-Path "apps\desktop\build\release\versions\0.5.0-unified\app\win_smtc.dll") {
+          if (Test-Path "apps\desktop\build\release\versions\0.6.0\app\win_smtc.dll") {
             throw "stale win_smtc.dll remained after incremental staging without smtc"
           }
-          if (-not (Test-Path "apps\desktop\build\release\versions\0.5.0-unified\app\xcore.dll")) {
+          if (-not (Test-Path "apps\desktop\build\release\versions\0.6.0\app\xcore.dll")) {
             throw "xcore.dll missing from app root after staging"
           }
           powershell.exe -NoProfile -ExecutionPolicy Bypass -File packaging\windows\build-release.ps1 `
-            -Version 0.5.1-unified `
+            -Version 0.6.1 `
             -XcoreDir native\xcore\build\windows-x64 `
             -SmtcDir native\win_smtc\build\windows-x64 `
             -SkipLauncherBuild -SkipTests
-          if ($LASTEXITCODE -ne 0) { throw "build-release.ps1 (0.5.1-unified) failed" }
+          if ($LASTEXITCODE -ne 0) { throw "build-release.ps1 (0.6.1) failed" }
           pwsh -NoProfile -ExecutionPolicy Bypass -File .github\scripts\windows-release-lifecycle.ps1 `
             -DistDir dist\windows `
-            -FirstVersion 0.5.0-unified `
-            -SecondVersion 0.5.1-unified `
+            -FirstVersion 0.6.0 `
+            -SecondVersion 0.6.1 `
             -ResultsDir results\release-lifecycle
           if ($LASTEXITCODE -ne 0) { throw "windows release lifecycle gate failed" }
 
