@@ -117,6 +117,35 @@ jobs:
           EOF
           echo "XMUSIC_SIGNING=$sign_dir/android.properties" >> "$GITHUB_ENV"
 
+      - name: Prepare production release signing config
+        shell: bash
+        env:
+          ANDROID_RELEASE_KEYSTORE_BASE64: ${{ secrets.ANDROID_RELEASE_KEYSTORE_BASE64 }}
+          ANDROID_RELEASE_STORE_PASSWORD: ${{ secrets.ANDROID_RELEASE_STORE_PASSWORD }}
+          ANDROID_RELEASE_KEY_ALIAS: ${{ secrets.ANDROID_RELEASE_KEY_ALIAS }}
+          ANDROID_RELEASE_KEY_PASSWORD: ${{ secrets.ANDROID_RELEASE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "$ANDROID_RELEASE_KEYSTORE_BASE64" ] || [ -z "$ANDROID_RELEASE_STORE_PASSWORD" ] || \
+             [ -z "$ANDROID_RELEASE_KEY_ALIAS" ] || [ -z "$ANDROID_RELEASE_KEY_PASSWORD" ]; then
+            echo "::error::Android release signing secrets are not configured"
+            exit 1
+          fi
+          sign_dir="$RUNNER_TEMP/xmusic-release-signing"
+          rm -rf "$sign_dir"
+          mkdir -p "$sign_dir"
+          chmod 700 "$sign_dir"
+          umask 077
+          printf '%s' "$ANDROID_RELEASE_KEYSTORE_BASE64" | base64 --decode > "$sign_dir/android-release.jks"
+          {
+            printf 'storeFile=%s\n' "$sign_dir/android-release.jks"
+            printf 'storePassword=%s\n' "$ANDROID_RELEASE_STORE_PASSWORD"
+            printf 'keyAlias=%s\n' "$ANDROID_RELEASE_KEY_ALIAS"
+            printf 'keyPassword=%s\n' "$ANDROID_RELEASE_KEY_PASSWORD"
+          } > "$sign_dir/android-release.properties"
+          chmod 600 "$sign_dir/android-release.jks" "$sign_dir/android-release.properties"
+          echo "XMUSIC_RELEASE_SIGNING=$sign_dir/android-release.properties" >> "$GITHUB_ENV"
+
       - name: Build Android APK and run Android host unit tests
         shell: bash
         run: |
@@ -132,6 +161,9 @@ jobs:
             testAndroidHostTest \
             :apps:android:testDebugUnitTest \
             :apps:android:assembleDebug
+          bash ./gradlew --console=plain --stacktrace \
+            "-Pxmusic.signing=$XMUSIC_RELEASE_SIGNING" \
+            :apps:android:assembleRelease
 
       - name: Preserve test results and free disk before emulator
         shell: bash
@@ -139,12 +171,26 @@ jobs:
           set -euo pipefail
           echo "=== disk before ==="
           df -h /
-          mkdir -p results artifacts
+          mkdir -p results artifacts/emulator artifacts/release
           while IFS= read -r -d '' f; do
             mkdir -p "results/test-results/$(dirname "$f")"
             cp "$f" "results/test-results/$f"
           done < <(find . -path '*/build/test-results/*' -name '*.xml' -print0 2>/dev/null || true)
-          cp apps/android/build/outputs/apk/debug/*.apk artifacts/ 2>/dev/null || true
+          cp apps/android/build/outputs/apk/debug/*.apk artifacts/emulator/ 2>/dev/null || true
+          cp apps/android/build/outputs/apk/release/*.apk artifacts/release/ 2>/dev/null || true
+          RELEASE_APK="$(ls artifacts/release/*.apk 2>/dev/null | head -n 1 || true)"
+          if [ -z "$RELEASE_APK" ]; then
+            echo "Release-signed APK was not produced"
+            exit 1
+          fi
+          APKSIGNER="$(find "$ANDROID_HOME/build-tools" -type f -name apksigner | sort | tail -n 1)"
+          if [ -z "$APKSIGNER" ]; then
+            echo "apksigner was not found under $ANDROID_HOME/build-tools"
+            exit 1
+          fi
+          "$APKSIGNER" verify --print-certs "$RELEASE_APK" | tee results/release-apk-certs.txt
+          grep -q "certificate SHA-256 digest: 803ed5af8d5442ace1084252e6a8725198a3a3cd6afada559786ddafa1971ff8" results/release-apk-certs.txt
+          echo "Verified release APK signing certificate"
           # The APK is built and test XML is preserved; free large build/NDK/Gradle caches so the
           # emulator's ~7.3 GiB free-space check succeeds on the 72 GiB hosted runner image.
           rm -rf "$ANDROID_HOME/ndk" "$ANDROID_HOME/cmake" "$HOME/.gradle/caches" "$HOME/.gradle/daemon" "$HOME/.gradle/native"
@@ -201,7 +247,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          APK_FILE="$(ls artifacts/*.apk 2>/dev/null | head -n 1 || true)"
+          APK_FILE="$(ls artifacts/emulator/*.apk 2>/dev/null | head -n 1 || true)"
           if [ -z "$APK_FILE" ]; then
             echo "Built APK was not preserved in artifacts/"
             exit 1
@@ -242,11 +288,11 @@ jobs:
             **/build/test-results/**/*.xml
             **/build/reports/tests/**
 
-      - name: Upload debug APK
+      - name: Upload release-signed APK
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: xmusic-android-debug-apk
+          name: xmusic-android-release-apk
           if-no-files-found: warn
           retention-days: 14
-          path: artifacts/*.apk
+          path: artifacts/release/*.apk
