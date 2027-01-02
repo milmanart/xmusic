@@ -1087,6 +1087,8 @@ class XMusicApp : Application() {
                 when (mode) {
                     LOCAL_PLAYBACK_PROBE_ID -> debugLocalPlaybackProbe()
                     PROBE_MODE_SONG -> debugNetworkPlaybackProbe(PROBE_VIDEO_ID, "song", viaPlaySong = true)
+                    PROBE_MODE_MULTI -> debugMultiPlaybackProbe()
+                    PROBE_MODE_SOLVER -> debugSolverRuntimeProbe()
                     PROBE_MODE_BADCOOKIE -> {
                         // Simulates a migrated/expired YouTube session (legacy app data carried over OTA).
                         yt.setCookie(
@@ -1109,7 +1111,10 @@ class XMusicApp : Application() {
         modeLabel: String,
         viaPlaySong: Boolean,
     ) {
-        xlog("playback_probe: start mode=$modeLabel id=$videoId signed_in=${yt.signedIn.value}")
+        xlog(
+            "playback_probe: start mode=$modeLabel id=$videoId signed_in=${yt.signedIn.value} " +
+                "pref_visitor=${prefs.get("yt.visitorData")?.length ?: -1}",
+        )
         val t0 = Platform.monoMs()
         val resolved = runCatching { yt.stream(videoId, Quality.AUTO, AudioTier.NORMAL) }
         val s = resolved.getOrNull()
@@ -1150,6 +1155,68 @@ class XMusicApp : Application() {
         )
         xlog("playback_probe: diag ${yt.playbackDiagnostics().replace('\n', '|')}")
         xlog("playback_probe: done mode=$modeLabel")
+    }
+
+    private suspend fun debugMultiPlaybackProbe() {
+        val ids = listOf(
+            "kJQP7kiw5Fk", "wof_00G2M7Q", "dQw4w9WgXcQ", "9bZkp7q19f0",
+            "JGwWNGJdvx8", "OPf0YbXqDm0", "fJ9rUzIMcZQ", "hT_nvWreIhg",
+        )
+        xlog(
+            "playback_probe: multi start count=${ids.size} signed_in=${yt.signedIn.value} " +
+                "pref_visitor=${prefs.get("yt.visitorData")?.length ?: -1}",
+        )
+        for ((i, id) in ids.withIndex()) {
+            val t0 = Platform.monoMs()
+            val r = runCatching { yt.stream(id, Quality.AUTO, AudioTier.HIGH) }
+            val s = r.getOrNull()
+            if (s != null) {
+                val nParam = s.url.contains("?n=") || s.url.contains("&n=")
+                xlog(
+                    "playback_probe: multi[$i] id=$id ok ms=${Platform.monoMs() - t0} itag=${s.itag} " +
+                        "client=${s.client} n_param=$nParam len=${s.contentLength}",
+                )
+            } else {
+                val e = r.exceptionOrNull()
+                xlog(
+                    "playback_probe: multi[$i] id=$id fail ms=${Platform.monoMs() - t0} " +
+                        "type=${e?.let { it::class.simpleName }} msg=${e?.message?.take(120)}",
+                )
+            }
+        }
+        xlog("playback_probe: diag ${yt.playbackDiagnostics().replace('\n', '|')}")
+        xlog("playback_probe: done mode=multi")
+    }
+
+    private suspend fun debugSolverRuntimeProbe() {
+        xlog("playback_probe: solver start")
+        try {
+            val http = Platform.httpClient()
+            val iframe = http.get("https://www.youtube.com/iframe_api").bodyAsText()
+            val pid = Regex("""www\.youtube\.com\\?/s\\?/player\\?/([A-Za-z0-9_-]+)\\?/""")
+                .find(iframe)?.groupValues?.getOrNull(1)
+            xlog("playback_probe: solver iframe_len=${iframe.length} pid_present=${pid != null}")
+            if (pid == null) {
+                xlog("playback_probe: done mode=solver")
+                return
+            }
+            val url = "https://www.youtube.com/s/player/$pid/tv-player-ias.vflset/tv-player-ias.js"
+            val t0 = Platform.monoMs()
+            val code = http.get(url).bodyAsText()
+            xlog("playback_probe: solver player_js len=${code.length} ms=${Platform.monoMs() - t0}")
+            val t1 = Platform.monoMs()
+            val r = runCatching {
+                jsSolver.solve(url, { code }, listOf("test_challenge"), emptyList())
+            }
+            val e = r.exceptionOrNull()
+            xlog(
+                "playback_probe: solver result ms=${Platform.monoMs() - t1} ok=${r.isSuccess} " +
+                    "type=${e?.let { it::class.simpleName }} msg=${e?.message?.take(160)}",
+            )
+        } catch (t: Throwable) {
+            xlog("playback_probe: solver exception ${t::class.simpleName} ${t.message?.take(120)}")
+        }
+        xlog("playback_probe: done mode=solver")
     }
 
     private suspend fun debugLocalPlaybackProbe() {
@@ -2050,7 +2117,9 @@ class XMusicApp : Application() {
         private const val LOCAL_PLAYBACK_PROBE_ID = "local"
         private const val PROBE_MODE_SONG = "song"
         private const val PROBE_MODE_BADCOOKIE = "badcookie"
-        private const val PROBE_VIDEO_ID = "dQw4w9WgXcQ"
+        private const val PROBE_MODE_MULTI = "multi"
+        private const val PROBE_MODE_SOLVER = "solver"
+        private const val PROBE_VIDEO_ID = "kJQP7kiw5Fk"
         private const val AUTO_SAVE_TICK_MS = 30_000L
         private const val RESUME_FALLBACK_MS = 15_000L
         // The write is repeated this often even without a change, so a kill loses very little of the position.

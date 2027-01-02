@@ -523,7 +523,8 @@ class AdbTester:
             if "xmusic" not in line and "xcore" not in line:
                 continue
             if any(token in line for token in (
-                "playback_probe:", "first audio", "stream_fatal", "xcore:", "audio device error",
+                "playback_probe:", "first audio", "stream_fatal", "stream_login_required",
+                "xcore:", "audio device error",
             )):
                 keep.append(line.strip())
         return keep
@@ -565,7 +566,7 @@ class AdbTester:
         )
         self.stop_package_and_assert()
 
-    def run_network_playback_probe(self, video_id: str = "dQw4w9WgXcQ") -> None:
+    def run_network_playback_probe(self, video_id: str = "kJQP7kiw5Fk") -> None:
         """Network playback probe against YouTube for diagnostics; gates the stream/decode path when resolution works."""
         self.log(f"Playback probe (network): resolving and playing {video_id} through the production path")
         self.stop_package_and_assert()
@@ -589,7 +590,7 @@ class AdbTester:
             )
         self.stop_package_and_assert()
 
-    def run_song_playback_probe(self, video_id: str = "dQw4w9WgXcQ") -> None:
+    def run_song_playback_probe(self, video_id: str = "kJQP7kiw5Fk") -> None:
         """Exercises the phone `playSong` path (song tap -> radio context) instead of a plain queue."""
         self.log("Playback probe (song): playSong with radio context on the production path")
         self.stop_package_and_assert()
@@ -607,7 +608,7 @@ class AdbTester:
         self.log("Playback probe PASS (song): playSong rendered audio frames")
         self.stop_package_and_assert()
 
-    def run_badcookie_probe(self, video_id: str = "dQw4w9WgXcQ") -> None:
+    def run_badcookie_probe(self, video_id: str = "kJQP7kiw5Fk") -> None:
         """Diagnostic: a stale migrated YouTube cookie must not leave playback permanently silent."""
         self.log("Playback probe (badcookie): stale signed-in session fallback diagnostic")
         self.stop_package_and_assert()
@@ -622,6 +623,40 @@ class AdbTester:
             self.log("Playback probe PASS (badcookie): stale session fell back to a playable stream")
         else:
             self.log("WARNING: stale signed-in cookie left playback silent (see playback-badcookie.txt)")
+        self.stop_package_and_assert()
+
+    def run_multi_probe(self) -> None:
+        """Diagnostic: resolves several popular music tracks and logs visitor/n-param resolution."""
+        self.log("Playback probe (multi): music tracks requiring visitorData")
+        self.stop_package_and_assert()
+        self.start_playback_probe("multi")
+        logcat = self._wait_log_lines(["playback_probe: done mode=multi"], timeout_s=120, name="playback-multi")
+        self.assert_process_alive()
+        lines = [
+            line.strip()
+            for line in logcat.splitlines()
+            if ("xmusic" in line and ("playback_probe:" in line or "yt: " in line))
+        ]
+        (self.out_dir / "playback-multi.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        for line in lines:
+            self.log("  " + line)
+        self.stop_package_and_assert()
+
+    def run_solver_probe(self) -> None:
+        """Diagnostic: checks the Android WebView JS challenge runtime against the real player JS."""
+        self.log("Playback probe (solver): WebView V8 challenge runtime diagnostic")
+        self.stop_package_and_assert()
+        self.start_playback_probe("solver")
+        logcat = self._wait_log_lines(["playback_probe: done mode=solver"], timeout_s=90, name="playback-solver")
+        self.assert_process_alive()
+        lines = [
+            line.strip()
+            for line in logcat.splitlines()
+            if "xmusic" in line and ("playback_probe:" in line or "yt_solver" in line)
+        ]
+        (self.out_dir / "playback-solver.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        for line in lines:
+            self.log("  " + line)
         self.stop_package_and_assert()
 
     def run_ui_playback_smoke(self) -> None:
@@ -679,13 +714,15 @@ class AdbTester:
         last = ""
         while time.time() < deadline:
             last = self.run("logcat", "-d", "-v", "threadtime", timeout=30, check=False)
-            if "first audio " in last or "stream_fatal " in last:
+            if "first audio " in last or "stream_fatal " in last or "stream_login_required " in last:
                 break
             time.sleep(0.75)
         (self.out_dir / "logcat-playback-ui.txt").write_text(last, encoding="utf-8")
         self.assert_process_alive()
         for line in self._playback_log_lines(last):
             self.log("  " + line)
+        if "stream_login_required " in last:
+            raise RuntimeError("UI playback smoke stopped with LOGIN_REQUIRED / stream_login_required")
         if "stream_fatal " in last:
             raise RuntimeError("UI playback smoke failed with stream_fatal")
         if "first audio " not in last:
@@ -819,6 +856,8 @@ class AdbTester:
         self.run_network_playback_probe()
         self.run_song_playback_probe()
         self.run_badcookie_probe()
+        self.run_multi_probe()
+        self.run_solver_probe()
         self.verify_webview_cookie_cleanup()
         self.launch()
         self.check_focus("launch")

@@ -2524,6 +2524,7 @@ class Player(
 
     private fun stopForYouTubeSignIn() {
         val old = cur
+        xlog("stream_login_required ${old?.song?.videoId ?: _ui.value.current?.videoId ?: "-"}")
         Telemetry.log(
             "playback_stopped",
             source = "PLAYER",

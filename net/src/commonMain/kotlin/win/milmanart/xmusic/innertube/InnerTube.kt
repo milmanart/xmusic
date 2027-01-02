@@ -283,6 +283,7 @@ open class InnerTube(
             lastUnauthorizedMonoMs = -1L
         }
         if (prevSignedIn != newSignedIn) {
+            xlog("yt: visitor cleared on auth transition ($prevSignedIn -> $newSignedIn)")
             visitorData = null
             prefs?.put(KEY_VISITOR, null)
             prefs?.put(KEY_VISITOR_TS, null)
@@ -1941,6 +1942,10 @@ open class InnerTube(
         ensureAuthorized()
         // Revalidate the captured authenticated generation immediately before the wire send (also after JS fetch).
         if (useAuth && !isSessionGenerationCurrent(session.generation)) throw StreamAuthorizationRevoked()
+        xlog(
+            "yt: ${c.name} request visitor=${visitor?.length ?: -1} bodyVisitor=${!useAuth && visitor != null} " +
+                "auth=$useAuth",
+        )
         val resp = httpNoRedirect.post("$origin/youtubei/v1/player?prettyPrint=false") {
             contentType(ContentType.Application.Json)
             header("User-Agent", c.userAgent)
@@ -1973,6 +1978,7 @@ open class InnerTube(
             throw InnerTubeException("invalid_response")
         }
         val status = r["playabilityStatus"]["status"].str
+        xlog("yt: ${c.name} response http=${resp.status.value} status=${status ?: "-"} visitorSent=${visitor != null}")
         if (status != "OK" && status != "CONTENT_CHECK_REQUIRED") {
             val safeStatus = status?.let { raw ->
                 if (raw in diagnosticStatuses) raw else "UNPLAYABLE"
@@ -2571,7 +2577,10 @@ open class InnerTube(
         }
         ensureAuthorized()
         val cur = visitorData
+        val prefCur = prefs?.get(KEY_VISITOR)
         val ts = prefs?.get(KEY_VISITOR_TS)?.toLongOrNull() ?: 0L
+        val age = if (ts > 0L) Platform.nowMs() - ts else -1L
+        xlog("yt: visitor state mem=${cur?.length ?: -1} pref=${prefCur?.length ?: -1} ageMs=$age")
         if (cur != null && (ts <= 0L || Platform.nowMs() - ts <= VISITOR_TTL_MS)) {
             if (ts <= 0L) prefs?.put(KEY_VISITOR_TS, Platform.nowMs().toString())
             return cur
@@ -2581,6 +2590,7 @@ open class InnerTube(
             val now = Platform.nowMs()
             val storedTs = prefs?.get(KEY_VISITOR_TS)?.toLongOrNull() ?: 0L
             if (visitorData != null && storedTs > 0L && now - storedTs > VISITOR_TTL_MS) {
+                xlog("yt: visitor expired, refreshing")
                 visitorData = null
                 prefs?.put(KEY_VISITOR, null)
                 prefs?.put(KEY_VISITOR_TS, null)
@@ -2588,13 +2598,18 @@ open class InnerTube(
             if (visitorData == null) {
                 ensureAuthorized()
                 try {
-                    remix("music/get_search_suggestions", authorize = authorize) { put("input", "a") }
+                    val r = remix("music/get_search_suggestions", authorize = authorize) { put("input", "a") }
+                    xlog(
+                        "yt: visitor bootstrap ok result=${visitorData?.length ?: -1} " +
+                            "ctx=${r["responseContext"]["visitorData"].str?.length ?: -1}",
+                    )
                 } catch (e: StreamAuthorizationRevoked) {
                     throw e
                 } catch (e: CancellationException) {
                     throw e
-                } catch (_: Exception) {
+                } catch (e: Exception) {
                     // Visitor bootstrap is best effort; cancellation must propagate and stop the request.
+                    xlog("yt: visitor bootstrap failed ${e::class.simpleName} ${e.message?.take(80)}")
                 }
             }
         }
@@ -2683,6 +2698,7 @@ open class InnerTube(
         if (!resp.status.isSuccess()) throw InnerTubeException("$endpoint: HTTP ${resp.status.value}")
         val r = json.parseToJsonElement(resp.bodyAsText())
         if (visitorData == null) r["responseContext"]["visitorData"].str?.let {
+            xlog("yt: visitor saved from $endpoint len=${it.length}")
             visitorData = it
             prefs?.put(KEY_VISITOR, it)
             prefs?.put(KEY_VISITOR_TS, nowMs().toString())
