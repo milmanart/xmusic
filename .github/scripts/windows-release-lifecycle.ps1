@@ -186,6 +186,7 @@ Assert-True ($state3.tries -eq 0) "confirmation did not clear tries"
 # 4b. Real OTA payload applied to a copy of the installed release layout (no root launcher promotion), then
 #     confirmed and launched through the shipped launcher - this is the exact layout DesktopUpdater creates.
 $otaRoot = Join-Path $workRoot "ota-installed-copy"
+New-Item -ItemType Directory -Force -Path $otaRoot | Out-Null
 Copy-Item -Path (Join-Path $image1 "*") -Destination $otaRoot -Recurse -Force
 $otaPayloadStage = Join-Path $workRoot "ota-payload-stage"
 New-Item -ItemType Directory -Force -Path $otaPayloadStage | Out-Null
