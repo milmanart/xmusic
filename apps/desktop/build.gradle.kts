@@ -125,10 +125,14 @@ val smtcDirSupplied: Boolean = providers.gradleProperty("smtcDir").orNull != nul
 val defaultSmtcDll: File = rootProject.file("native/win_smtc/build/windows-x64/win_smtc.dll")
 val smtcRequired: Boolean = smtcDirSupplied || defaultSmtcDll.isFile
 
+val updatePayloadZipForTests: String = providers.gradleProperty("updatePayloadZip").orNull?.trim().orEmpty()
 tasks.withType<Test>().configureEach {
     systemProperty("xmusic.smtc.required", smtcRequired.toString())
     // JVM-only test hook switch read by native test hooks (fault injection/release).
     systemProperty("xmusic.smtc.tests", "true")
+    // Optional real CI artifact hook: validates the generated OTA app/** payload with SafeZipExtractor.
+    systemProperty("xmusic.updatePayloadZip", updatePayloadZipForTests)
+    inputs.property("xmusic.updatePayloadZip", updatePayloadZipForTests)
     val smtcDll = smtcDir?.let { File(it, "win_smtc.dll") }
     if (smtcDll != null && smtcDll.isFile) {
         inputs.file(smtcDll)
@@ -268,13 +272,13 @@ val verifyDesktopArgfile by tasks.registering {
 // ---------------------------------------------------------------------------------------------------------
 // Wave 5a relocatable Windows release app image (no new plugins/dependencies):
 //   .\gradlew.bat :apps:desktop:stageReleaseAppImage :apps:desktop:verifyReleaseAppImage ^
-//       -PreleaseVersion=0.6.2
+//       -PreleaseVersion=0.6.3
 // Output: build/release/versions/<releaseVersion>/app/{lib/*.jar, xcore.dll?, win_smtc.dll?, jvmArgs.txt}
 // jvmArgs.txt contains only relative classpath/native paths so the image works from any install root with cwd
 // versions/<ver>/app (launcher contract in packaging/windows/README.md). build-release.ps1 wraps this task.
 // ---------------------------------------------------------------------------------------------------------
 val releaseVersion: String = run {
-    val raw = providers.gradleProperty("releaseVersion").orNull?.trim()?.takeIf { it.isNotEmpty() } ?: "0.6.2"
+    val raw = providers.gradleProperty("releaseVersion").orNull?.trim()?.takeIf { it.isNotEmpty() } ?: "0.6.3"
     val pattern = Regex("^[A-Za-z0-9][A-Za-z0-9._+-]{0,95}$")
     check(pattern.matches(raw) && !raw.endsWith(".") && !raw.endsWith(".tmp", ignoreCase = true)) {
         "releaseVersion must be a safe single path component (got '$raw')"

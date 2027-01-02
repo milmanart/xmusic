@@ -117,6 +117,10 @@ class LauncherPackagingTest {
             "installer_tests",
             "ctest",
             "xmusic-stage-",
+            "verify-update-payload.ps1",
+            "-update",
+            "update-payload",
+            "CreateEntry",
         )) {
             assertTrue(buildRelease.contains(token), "build-release.ps1 must reference $token")
         }
@@ -216,13 +220,40 @@ class LauncherPackagingTest {
             "--uninstall",
             "--quiet",
             "javaw.exe",
+            "verify-update-payload.ps1",
+            "-win-x64-update.zip",
+            "smoke-ota-updated",
         )) {
             assertTrue(lifecycle.contains(token), "lifecycle gate must reference $token")
         }
+        val updateVerifier = read(root, ".github/scripts/verify-update-payload.ps1")
+        for (token in listOf(
+            "MaxCompressionRatio",
+            "only app/... entries",
+            "jvmArgs.txt",
+            "MainKt",
+            "AppSourceDir",
+            "SHA-256 differs from release app image",
+        )) {
+            assertTrue(updateVerifier.contains(token), "verify-update-payload.ps1 must reference $token")
+        }
+        val updateReadme = read(root, "packaging/windows/README.md")
+        assertTrue(updateReadme.contains("-update.zip"), "README must document the OTA update payload zip")
+        assertTrue(updateReadme.contains("ARCHIVE_UNSAFE"), "README must warn against publishing the full zip as OTA")
         val workflow = read(root, ".github/workflows/windows-test.yml")
         assertTrue(workflow.contains("build-release.ps1"))
         assertTrue(workflow.contains("windows-release-lifecycle.ps1"))
         assertTrue(workflow.contains("ctest"))
+        assertTrue(workflow.contains("*-win-x64-update.zip"), "CI must upload update payload artifacts explicitly")
+        assertTrue(workflow.contains("DesktopUpdatePayloadCompatibilityTest"))
+        assertTrue(workflow.contains("-PupdatePayloadZip="))
+        val updateTest = read(
+            root,
+            "apps/desktop/src/desktopTest/kotlin/win/milmanart/xmusic/desktop/DesktopUpdatePayloadCompatibilityTest.kt",
+        )
+        assertTrue(updateTest.contains("xmusic.updatePayloadZip"))
+        assertTrue(updateTest.contains("ARCHIVE_UNSAFE"))
+        assertTrue(updateTest.contains("handle.rollback()"))
     }
     @Test
     fun windowsWizardHostRestoresDesignAndUsesUnifiedEngine() {

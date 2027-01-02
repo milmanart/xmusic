@@ -1,5 +1,5 @@
 param(
-    [string]$Version = "0.6.2",
+    [string]$Version = "0.6.3",
     [string]$Configuration = "Release",
     [string]$OutputDir = "",
     [string]$XcoreDir = "",
@@ -305,6 +305,15 @@ $handoffStagingPath = Join-Path $outRoot ("." + $imageName + "." + $runId + ".re
 $zipPath = Join-Path $outRoot ($imageName + ".zip")
 $sidecarPath = $zipPath + ".sha256"
 $handoffPath = Join-Path $outRoot ($imageName + ".release.json")
+# OTA update payload: root app/** only (contents of versions/<ver>/app), forward-slash entries, no root
+# launcher/manifest/current/runtime. This is the archive the in-app DesktopUpdater/SafeZipExtractor consumes.
+$updateImageName = $imageName + "-update"
+$updateZipStagingPath = Join-Path $outRoot ("." + $updateImageName + "." + $runId + ".zip")
+$updateSidecarStagingPath = Join-Path $outRoot ("." + $updateImageName + "." + $runId + ".zip.sha256")
+$updateHandoffStagingPath = Join-Path $outRoot ("." + $updateImageName + "." + $runId + ".release.json")
+$updateZipPath = Join-Path $outRoot ($updateImageName + ".zip")
+$updateSidecarPath = $updateZipPath + ".sha256"
+$updateHandoffPath = Join-Path $outRoot ($updateImageName + ".release.json")
 $backupImageDir = Join-Path $outRoot ("." + $imageName + ".previous-" + $runId)
 
 try {
@@ -477,6 +486,69 @@ try {
     }
     [System.IO.File]::WriteAllText($handoffStagingPath, (($handoff | ConvertTo-Json) + "`n"), $utf8NoBom)
 
+    # ---- 6b. OTA update payload zip (app/** only, forward slashes) + strict installed-updater gate ----
+    Add-Type -AssemblyName System.IO.Compression
+    $updateStream = [System.IO.File]::Open(
+        $updateZipStagingPath,
+        [System.IO.FileMode]::CreateNew,
+        [System.IO.FileAccess]::ReadWrite,
+        [System.IO.FileShare]::None
+    )
+    try {
+        $updateArchive = [System.IO.Compression.ZipArchive]::new(
+            $updateStream,
+            [System.IO.Compression.ZipArchiveMode]::Create,
+            $true
+        )
+        try {
+            foreach ($rel in $stagedAppSorted) {
+                if ($rel.Contains('\')) { Fail "app image file has a backslash path: $rel" }
+                $entryName = "app/" + $rel
+                $sourceFile = Join-Path $appDirStaged ($rel -replace '/', '\')
+                $entry = $updateArchive.CreateEntry($entryName, [System.IO.Compression.CompressionLevel]::Optimal)
+                $inputStream = [System.IO.File]::OpenRead($sourceFile)
+                try {
+                    $entryStream = $entry.Open()
+                    try { $inputStream.CopyTo($entryStream) } finally { $entryStream.Dispose() }
+                } finally {
+                    $inputStream.Dispose()
+                }
+            }
+        } finally {
+            $updateArchive.Dispose()
+        }
+    } finally {
+        $updateStream.Dispose()
+    }
+    if ((Get-Item -LiteralPath $updateZipStagingPath).Length -le 0) {
+        Fail "update payload zip is empty"
+    }
+    $updateVerifier = Join-Path $repoRoot ".github\scripts\verify-update-payload.ps1"
+    if (-not (Test-Path -LiteralPath $updateVerifier -PathType Leaf)) {
+        Fail "verify-update-payload.ps1 missing: $updateVerifier"
+    }
+    & $updateVerifier -ZipPath $updateZipStagingPath -AppSourceDir $appDirStaged
+    if ($LASTEXITCODE -ne 0) { Fail "verify-update-payload.ps1 rejected the update payload zip" }
+    $updateZipHash = Get-FileSha256Hex $updateZipStagingPath
+    $updateZipSize = (Get-Item -LiteralPath $updateZipStagingPath).Length
+    [System.IO.File]::WriteAllText(
+        $updateSidecarStagingPath,
+        ($updateZipHash + "  " + (Split-Path -Leaf $updateZipPath) + "`n"),
+        $utf8NoBom
+    )
+    $updateHandoff = [ordered]@{
+        version = $Version
+        file = (Split-Path -Leaf $updateZipPath)
+        size = [long]$updateZipSize
+        sha256 = $updateZipHash
+        kind = "update-payload"
+    }
+    [System.IO.File]::WriteAllText(
+        $updateHandoffStagingPath,
+        (($updateHandoff | ConvertTo-Json) + "`n"),
+        $utf8NoBom
+    )
+
     # Publish: verify existing targets are plain, move staging into place, then remove old backup.
     if (Test-Path -LiteralPath $imageDir) {
         if (Test-IsReparse $imageDir) { Fail "refusing to replace link/reparse output: $imageDir" }
@@ -495,6 +567,9 @@ try {
     Publish-PlainFile $zipStagingPath $zipPath "release zip"
     Publish-PlainFile $sidecarStagingPath $sidecarPath "zip checksum sidecar"
     Publish-PlainFile $handoffStagingPath $handoffPath "Wave 5b handoff metadata"
+    Publish-PlainFile $updateZipStagingPath $updateZipPath "update payload zip"
+    Publish-PlainFile $updateSidecarStagingPath $updateSidecarPath "update zip checksum sidecar"
+    Publish-PlainFile $updateHandoffStagingPath $updateHandoffPath "update payload handoff metadata"
     $setupDest = Join-Path $outRoot "xMusicSetup.exe"
     $setupStagingPath = Join-Path $outRoot ("." + $imageName + "." + $runId + ".xMusicSetup.exe")
     # Self-extracting WebView2 wizard: host exe + release ZIP + manifest JSON + trailing sizes/magic XMSETUP1
@@ -526,7 +601,15 @@ try {
     if ((Test-Path -LiteralPath $stagingDir) -and -not (Test-IsReparse $stagingDir)) {
         try { Remove-Item -LiteralPath $stagingDir -Recurse -Force } catch {}
     }
-    foreach ($leftover in @($zipStagingPath, $sidecarStagingPath, $handoffStagingPath, (Join-Path $outRoot ("." + $imageName + "." + $runId + ".xMusicSetup.exe")))) {
+    foreach ($leftover in @(
+        $zipStagingPath,
+        $sidecarStagingPath,
+        $handoffStagingPath,
+        $updateZipStagingPath,
+        $updateSidecarStagingPath,
+        $updateHandoffStagingPath,
+        (Join-Path $outRoot ("." + $imageName + "." + $runId + ".xMusicSetup.exe"))
+    )) {
         if (Test-Path -LiteralPath $leftover -PathType Leaf) {
             try { [System.IO.File]::Delete($leftover) } catch {}
         }
@@ -539,6 +622,9 @@ Write-Host "  image:  $imageDir"
 Write-Host "  setup:  $(Join-Path $outRoot 'xMusicSetup.exe')"
 Write-Host "  zip:    $zipPath ($zipSize bytes)"
 Write-Host "  sha256: $zipHash"
+Write-Host "  update: $updateZipPath ($updateZipSize bytes)"
+Write-Host "  update sha256: $updateZipHash"
 Write-Host "  manifest runtime.sha256: $runtimeHash"
 Write-Host "  handoff: $handoffPath (Wave 5b signs latest.json externally; no signing performed here)"
+Write-Host "  update handoff: $updateHandoffPath (publish latest.json for the update payload, not the full release zip)"
 exit 0

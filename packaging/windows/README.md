@@ -453,19 +453,28 @@ keys/certs embedded). Signature policy and key material are out of scope for Wav
 ## 9. Wave 5b handoff (`latest.json`) — L3
 
 Wave 5a deliberately does **not** generate or sign `latest.json`. `build-release.ps1` produces:
-- `xMusic-<ver>-win-x64.zip` (full unsigned release archive),
+- `xMusic-<ver>-win-x64.zip` (full unsigned release archive for installer/portable use; **not** an OTA payload),
 - `xMusic-<ver>-win-x64.zip.sha256` (lowercase hex + two spaces + filename),
 - `xMusic-<ver>-win-x64.release.json` with `{ "version", "file", "size", "sha256" }`,
+- `xMusic-<ver>-win-x64-update.zip` — the **only** archive accepted by the in-app `DesktopUpdater`/`SafeZipExtractor`
+  as the OTA update payload: root `app/**` only (contents of `versions/<ver>/app/`), forward-slash ZIP entries,
+  no root `xMusic.exe`/`xmusic.ico`/`Uninstall xMusic.exe`, `manifest.json`, `current.json`, `runtime/` or
+  `versions/`; validated byte-for-byte against the verified app image by `.github/scripts/verify-update-payload.ps1`
+  before publishing,
+- `xMusic-<ver>-win-x64-update.zip.sha256` and `xMusic-<ver>-win-x64-update.release.json` with the same handoff
+  fields plus `"kind": "update-payload"`,
 - the extracted verified image with `manifest.json` and `xmusic-install.json`.
 
 Handoff contract to Wave 5b (publisher, not run in Wave 5a):
-1. Wave 5b's release job takes the ZIP/sidecar/handoff metadata; `latest.json` must contain Wave 5b's
-   `UpdateManifest` fields (`version`, `file`, `size`, `sha256`, optional owner-approved `notes` / `notes_en`).
+1. Wave 5b's release job takes the `-update.zip`/sidecar/handoff metadata; `latest.json` must contain Wave 5b's
+   `UpdateManifest` fields (`version`, `file`, `size`, `sha256`, optional owner-approved `notes` / `notes_en`) and
+   `file` MUST name `xMusic-<ver>-win-x64-update.zip`. Publishing the full release ZIP in `latest.json` fails on
+   installed builds with `ARCHIVE_UNSAFE` (the installed extractor rejects root `current.json`/`manifest.json`).
    Wave 5b's version regex requires a numeric dotted version (`^\d+(?:\.\d+){1,3}$`), so feed releases should use a
-   numeric `-Version` (e.g. `0.6.0`), whereas `0.5.0-unified` remains valid for the local/dev layout.
-2. `manifest.json` is the install/portable image inventory; `release.json` is the archive metadata handoff. Wave 5b
-   must not re-sign or rewrite these; it derives `latest.json` from `release.json` plus release notes and verifies
-   the ZIP size/SHA-256.
+   numeric `-Version` (e.g. `0.6.3`), whereas `0.5.0-unified` remains valid for the local/dev layout.
+2. `manifest.json` is the install/portable image inventory; `release.json` is the full archive metadata handoff and
+   `*-update.release.json` is the OTA handoff. Wave 5b must not re-sign or rewrite these; it derives `latest.json`
+   from the update handoff plus release notes and verifies the update ZIP size/SHA-256.
 3. Signing is external to this repository and to this script: Wave 5b/owner release tooling signs the exact raw
    bytes of `latest.json` with the owner-approved Ed25519 key and publishes `latest.json` + `latest.json.sig`
    (hex signature). No signing key, certificate, password or token is stored here; Authenticode signing for

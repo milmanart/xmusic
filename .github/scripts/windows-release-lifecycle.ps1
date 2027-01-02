@@ -1,7 +1,7 @@
 param(
     [string]$DistDir = "dist\windows",
     [string]$FirstVersion = "0.6.0",
-    [string]$SecondVersion = "0.6.2",
+    [string]$SecondVersion = "0.6.3",
     [string]$ResultsDir = "results\release-lifecycle"
 )
 
@@ -65,6 +65,14 @@ function Invoke-VerifyImage([string]$ImageDir, [bool]$ExpectOk) {
     }
 }
 
+function Invoke-VerifyUpdatePayload([string]$UpdateZipPath, [string]$AppSourceDir) {
+    $verify = Join-Path $repoRoot ".github\scripts\verify-update-payload.ps1"
+    Assert-True (Test-Path -LiteralPath $verify -PathType Leaf) "verify-update-payload.ps1 missing: $verify"
+    $output = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $verify -ZipPath $UpdateZipPath -AppSourceDir $AppSourceDir 2>&1 | Out-String
+    $code = $LASTEXITCODE
+    Assert-True ($code -eq 0) "verify-update-payload rejected OTA payload ${UpdateZipPath}: $output"
+}
+
 $distRoot = if ([System.IO.Path]::IsPathRooted($DistDir)) { $DistDir } else { Join-Path $repoRoot $DistDir }
 $resultsRoot = if ([System.IO.Path]::IsPathRooted($ResultsDir)) { $ResultsDir } else { Join-Path $repoRoot $ResultsDir }
 New-Item -ItemType Directory -Force -Path $resultsRoot | Out-Null
@@ -80,9 +88,13 @@ New-Item -ItemType Directory -Force -Path $workRoot | Out-Null
 
 $firstZip = Join-Path $distRoot ("xMusic-" + $FirstVersion + "-win-x64.zip")
 $secondZip = Join-Path $distRoot ("xMusic-" + $SecondVersion + "-win-x64.zip")
+$firstUpdateZip = Join-Path $distRoot ("xMusic-" + $FirstVersion + "-win-x64-update.zip")
+$secondUpdateZip = Join-Path $distRoot ("xMusic-" + $SecondVersion + "-win-x64-update.zip")
 $setupExe = Join-Path $distRoot "xMusicSetup.exe"
 Assert-True (Test-Path -LiteralPath $firstZip -PathType Leaf) "first release zip missing: $firstZip"
 Assert-True (Test-Path -LiteralPath $secondZip -PathType Leaf) "second release zip missing: $secondZip"
+Assert-True (Test-Path -LiteralPath $firstUpdateZip -PathType Leaf) "first OTA update payload zip missing: $firstUpdateZip"
+Assert-True (Test-Path -LiteralPath $secondUpdateZip -PathType Leaf) "second OTA update payload zip missing: $secondUpdateZip"
 Assert-True (Test-Path -LiteralPath $setupExe -PathType Leaf) "xMusicSetup.exe missing: $setupExe"
 
 $image1 = Join-Path $workRoot "image-first"
@@ -94,6 +106,10 @@ Assert-True (Test-Path -LiteralPath (Join-Path $image1 "Uninstall xMusic.exe") -
 Assert-True (Test-Path -LiteralPath (Join-Path $image1 "xmusic-install.json") -PathType Leaf) "extracted release lacks ownership marker"
 Invoke-VerifyImage $image1 $true
 Invoke-VerifyImage $image2 $true
+# OTA compatibility gate (installed 0.6.1 SafeZipExtractor rules): only app/**, forward slashes, relative
+# jvmArgs with all classpath jars/natives, no root manifest/current/runtime/versions, exact app-image match.
+Invoke-VerifyUpdatePayload $firstUpdateZip (Join-Path $image1 ("versions\" + $FirstVersion + "\app"))
+Invoke-VerifyUpdatePayload $secondUpdateZip (Join-Path $image2 ("versions\" + $SecondVersion + "\app"))
 
 # 1. Launcher smoke through the shipped xMusic.exe (verifies explicit std handle forwarding / stdout metrics).
 # Use a separate extracted copy: launching creates the lock file, while install source validation expects the
@@ -167,6 +183,45 @@ $state3 = Read-Current $installRoot
 Assert-True (-not $state3.pending) "confirmation did not clear pending"
 Assert-True ($state3.tries -eq 0) "confirmation did not clear tries"
 
+# 4b. Real OTA payload applied to a copy of the installed release layout (no root launcher promotion), then
+#     confirmed and launched through the shipped launcher - this is the exact layout DesktopUpdater creates.
+$otaRoot = Join-Path $workRoot "ota-installed-copy"
+Copy-Item -Path (Join-Path $image1 "*") -Destination $otaRoot -Recurse -Force
+$otaPayloadStage = Join-Path $workRoot "ota-payload-stage"
+New-Item -ItemType Directory -Force -Path $otaPayloadStage | Out-Null
+Expand-Archive -LiteralPath $secondUpdateZip -DestinationPath $otaPayloadStage -Force
+Assert-True (Test-Path -LiteralPath (Join-Path $otaPayloadStage "app\jvmArgs.txt") -PathType Leaf) "OTA update payload lacks app/jvmArgs.txt after extraction"
+Assert-True (-not (Test-Path -LiteralPath (Join-Path $otaPayloadStage "manifest.json"))) "OTA update payload must not contain root manifest.json"
+Assert-True (-not (Test-Path -LiteralPath (Join-Path $otaPayloadStage "current.json"))) "OTA update payload must not contain root current.json"
+Assert-True (-not (Test-Path -LiteralPath (Join-Path $otaPayloadStage "xMusic.exe"))) "OTA update payload must not contain root xMusic.exe"
+$otaVersionDir = Join-Path $otaRoot ("versions\" + $SecondVersion)
+New-Item -ItemType Directory -Force -Path $otaVersionDir | Out-Null
+Move-Item -LiteralPath (Join-Path $otaPayloadStage "app") -Destination (Join-Path $otaVersionDir "app")
+$otaCurrentJson = '{"version":"' + $SecondVersion + '","previous":"' + $FirstVersion +
+    '","pending":true,"tries":0,"started_at":0,"rolledBackFrom":""}' + "`n"
+[System.IO.File]::WriteAllText((Join-Path $otaRoot "current.json"), $otaCurrentJson, (New-Object System.Text.UTF8Encoding($false)))
+$otaConfirmOut = Join-Path $resultsRoot "ota-confirm-stdout.log"
+$otaConfirmErr = Join-Path $resultsRoot "ota-confirm-stderr.log"
+$otaConfirm = Start-Process -FilePath (Join-Path $otaRoot "xMusic.exe") `
+    -ArgumentList @("--xmusic-confirm-and-exit", "--expect-version", $SecondVersion) `
+    -WorkingDirectory $otaRoot `
+    -RedirectStandardOutput $otaConfirmOut `
+    -RedirectStandardError $otaConfirmErr `
+    -PassThru
+if (-not $otaConfirm.WaitForExit(30000)) {
+    try { $otaConfirm.Kill($true) } catch {}
+    Fail "OTA payload launcher confirmation command timed out"
+}
+Assert-True ($otaConfirm.ExitCode -eq 0) "OTA payload launcher confirmation exited with $($otaConfirm.ExitCode): $(Get-Content -LiteralPath $otaConfirmErr -Raw -ErrorAction SilentlyContinue)"
+$stateOta = Read-Current $otaRoot
+Assert-True ($stateOta.version -eq $SecondVersion) "OTA payload version mismatch: $($stateOta.version)"
+Assert-True (-not $stateOta.pending) "OTA payload confirmation did not clear pending"
+& $smokeHost.Source -NoProfile -ExecutionPolicy Bypass -File $smokeScript `
+    -ExePath (Join-Path $otaRoot "xMusic.exe") `
+    -OutDir (Join-Path $resultsRoot "smoke-ota-updated") `
+    -SmokeMs 3000
+Assert-True ($LASTEXITCODE -eq 0) "smoke launch of OTA-updated installed layout failed"
+
 # 5. Malformed/partial activation fixtures are rejected fail-closed.
 $badImage = Join-Path $workRoot "bad-image"
 New-Item -ItemType Directory -Force -Path $badImage | Out-Null
@@ -231,5 +286,5 @@ Assert-True ($LASTEXITCODE -eq 0) "self-extracting test uninstall failed"
 Wait-For { -not (Test-Path -LiteralPath $selfRoot) } 90 "self-extracting test install root removal"
 Wait-For { -not (Test-Path -LiteralPath $uninstallKey) } 30 "HKCU uninstall key removal after self-extracting test"
 
-Write-Host "release-lifecycle: OK (install, launch smoke, upgrade, confirmation, malformed/partial fixtures, quiet uninstall, confirmed wipe, self-extracting installer)"
+Write-Host "release-lifecycle: OK (install, launch smoke, upgrade, confirmation, OTA payload confirm+smoke, malformed/partial fixtures, quiet uninstall, confirmed wipe, self-extracting installer)"
 exit 0

@@ -266,17 +266,27 @@ jobs:
             throw "xcore.dll missing from app root after staging"
           }
           powershell.exe -NoProfile -ExecutionPolicy Bypass -File packaging\windows\build-release.ps1 `
-            -Version 0.6.2 `
+            -Version 0.6.3 `
             -XcoreDir native\xcore\build\windows-x64 `
             -SmtcDir native\win_smtc\build\windows-x64 `
             -SkipLauncherBuild -SkipTests
-          if ($LASTEXITCODE -ne 0) { throw "build-release.ps1 (0.6.2) failed" }
+          if ($LASTEXITCODE -ne 0) { throw "build-release.ps1 (0.6.3) failed" }
           pwsh -NoProfile -ExecutionPolicy Bypass -File .github\scripts\windows-release-lifecycle.ps1 `
             -DistDir dist\windows `
             -FirstVersion 0.6.0 `
-            -SecondVersion 0.6.2 `
+            -SecondVersion 0.6.3 `
             -ResultsDir results\release-lifecycle
           if ($LASTEXITCODE -ne 0) { throw "windows release lifecycle gate failed" }
+
+      - name: Verify real OTA update payload with installed updater extractor
+        shell: pwsh
+        run: |
+          $payload = "dist\windows\xMusic-0.6.3-win-x64-update.zip"
+          if (-not (Test-Path -LiteralPath $payload -PathType Leaf)) { throw "OTA update payload zip missing: $payload" }
+          .\gradlew.bat --console=plain :apps:desktop:desktopTest `
+            --tests "win.milmanart.xmusic.desktop.DesktopUpdatePayloadCompatibilityTest" `
+            "-PupdatePayloadZip=$payload"
+          if ($LASTEXITCODE -ne 0) { throw "real OTA update payload compatibility test failed" }
 
       - name: Upload test results, screenshots and logs
         if: always()
@@ -307,7 +317,8 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
           path: |
-            dist/windows/*.zip
+            dist/windows/*-win-x64.zip
+            dist/windows/*-win-x64-update.zip
             dist/windows/*.sha256
             dist/windows/*.release.json
             dist/windows/xMusicSetup.exe
