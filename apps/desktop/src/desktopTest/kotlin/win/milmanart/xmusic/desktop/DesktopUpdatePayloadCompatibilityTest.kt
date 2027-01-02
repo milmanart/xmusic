@@ -119,7 +119,14 @@ class DesktopUpdatePayloadCompatibilityTest {
     fun realReleaseUpdatePayloadPassesInstalledUpdaterExtractorAndRollback() {
         val configured = System.getProperty("xmusic.updatePayloadZip")?.trim().orEmpty()
         if (configured.isEmpty()) return // Local runs use synthetic payload gates; CI passes the real built artifact.
-        val zipPath = Paths.get(configured).toAbsolutePath().normalize()
+        val configuredPath = Paths.get(configured)
+        val zipPath = (if (configuredPath.isAbsolute) {
+            configuredPath
+        } else {
+            var repo = Paths.get("").toAbsolutePath().normalize()
+            while (repo != null && !Files.isRegularFile(repo.resolve("settings.gradle.kts"))) repo = repo.parent
+            (repo ?: Paths.get("").toAbsolutePath()).resolve(configuredPath)
+        }).toAbsolutePath().normalize()
         assertTrue(Files.isRegularFile(zipPath), "configured real update payload missing: $zipPath")
         val dir = tempDir()
         try {

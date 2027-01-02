@@ -283,9 +283,10 @@ jobs:
         run: |
           $payload = "dist\windows\xMusic-0.6.3-win-x64-update.zip"
           if (-not (Test-Path -LiteralPath $payload -PathType Leaf)) { throw "OTA update payload zip missing: $payload" }
+          $payloadPath = (Resolve-Path -LiteralPath $payload).Path
           .\gradlew.bat --console=plain :apps:desktop:desktopTest `
             --tests "win.milmanart.xmusic.desktop.DesktopUpdatePayloadCompatibilityTest" `
-            "-PupdatePayloadZip=$payload"
+            "-PupdatePayloadZip=$payloadPath"
           if ($LASTEXITCODE -ne 0) { throw "real OTA update payload compatibility test failed" }
 
       - name: Upload test results, screenshots and logs
