@@ -864,6 +864,14 @@ class Player(
     /** Current playback position in ms for incremental PCM reading. */
     fun currentCursorMs(): Long = (engine.status().cursor / 48L).coerceAtLeast(0L)
 
+    /** Safe diagnostic snapshot of the current loader/track for host playback probes (no URLs or tokens). */
+    suspend fun debugPlaybackStats(): String = withContext(serial) {
+        val slot = cur ?: return@withContext "no_slot"
+        val info = slot.track.info()
+        "loader_bytes=${slot.loader.bytes} loader_requests=${slot.loader.requests} " +
+            "resident=${info.bytesResident} content=${info.contentLength} decoded_until=${info.decodedUntil}"
+    }
+
     // measurements for the logcat checks
     private var openedAt = 0L
     private var firstAudioPending = false

@@ -2645,32 +2645,52 @@ open class InnerTube(
         fun ensureAuthorized() {
             if (authorize != null && !authorize()) throw StreamAuthorizationRevoked()
         }
+        var previous: String? = null
+        var next: String? = null
         visitorMutex.withLock {
             ensureAuthorized()
+            previous = visitorData ?: prefs?.get(KEY_VISITOR)
             visitorData = null
             prefs?.put(KEY_VISITOR, null)
             prefs?.put(KEY_VISITOR_TS, null)
-            visitorData = bootstrapVisitor(authorize)
+            next = bootstrapVisitor(authorize, exclude = previous)
+            visitorData = next
+            if (next != null) {
+                prefs?.put(KEY_VISITOR, next)
+                prefs?.put(KEY_VISITOR_TS, nowMs().toString())
+            }
         }
         ensureAuthorized()
-        return visitorData
+        return next?.takeIf { it != previous }
     }
 
     /**
      * Bootstraps a guest visitorData (required by VISIONOS/ANDROID_VR to pass YouTube's "not a bot" check).
-     * Tries the lightweight suggestions endpoint first, then the dedicated visitor_id endpoint; cancellation
+     * Tries the lightweight suggestions endpoint first, then the dedicated visitor_id endpoint; if the first
+     * endpoint only returns the same refused value ([exclude]) the next endpoint is still tried. Cancellation
      * still propagates. Returns the new visitorData or null when every bootstrap failed.
      */
-    private suspend fun bootstrapVisitor(authorize: (() -> Boolean)? = null): String? {
+    private suspend fun bootstrapVisitor(
+        authorize: (() -> Boolean)? = null,
+        exclude: String? = null,
+    ): String? {
+        var candidate: String? = null
         suspend fun attempt(endpoint: String, fill: kotlinx.serialization.json.JsonObjectBuilder.() -> Unit) {
-            if (visitorData != null) return
+            if (candidate != null && candidate != exclude) return
             if (authorize != null && !authorize()) throw StreamAuthorizationRevoked()
+            visitorData = null
             try {
                 val r = remix(endpoint, authorize = authorize, fill = fill)
-                xlog(
-                    "yt: visitor bootstrap $endpoint ok result=${visitorData?.length ?: -1} " +
-                        "ctx=${r["responseContext"]["visitorData"].str?.length ?: -1}",
-                )
+                val fresh = visitorData ?: r["responseContext"]["visitorData"].str
+                if (fresh != null && fresh.isNotBlank()) {
+                    candidate = fresh
+                    xlog(
+                        "yt: visitor bootstrap $endpoint ok len=${fresh.length} " +
+                            "sameAsExcluded=${fresh == exclude}",
+                    )
+                } else {
+                    xlog("yt: visitor bootstrap $endpoint empty")
+                }
             } catch (e: StreamAuthorizationRevoked) {
                 throw e
             } catch (e: CancellationException) {
@@ -2681,9 +2701,7 @@ open class InnerTube(
         }
         attempt("music/get_search_suggestions") { put("input", "a") }
         attempt("visitor_id") {}
-        if (visitorData == null) {
-            visitorData = freshStoredVisitor(nowMs())
-        }
+        visitorData = candidate ?: freshStoredVisitor(nowMs())
         if (visitorData != null) {
             prefs?.put(KEY_VISITOR, visitorData)
             prefs?.put(KEY_VISITOR_TS, nowMs().toString())

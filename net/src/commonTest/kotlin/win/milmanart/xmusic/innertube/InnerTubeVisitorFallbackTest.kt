@@ -200,6 +200,39 @@ class InnerTubeVisitorFallbackTest {
         }
     }
 
+
+    @Test
+    fun refreshSkipsUnchangedSuggestionVisitorAndUsesVisitorId() = runBlocking {
+        val fixedNow = 1_700_000_000_000L
+        val prefs = MemoryPrefs(
+            mapOf("yt.visitorData" to "VDstale", "yt.visitorData.ts" to fixedNow.toString()),
+        )
+        val calls = mutableListOf<PlayerCall>()
+        val visitorRequests = mutableListOf<String>()
+        val http = HttpClient(
+            engine(
+                calls, visitorRequests,
+                suggestions = { visitorJson("VDstale") },
+                visitorId = { visitorJson("VDfresh") },
+                player = { client, body, header ->
+                    if (client == "101" && body == "VDfresh" && header == "VDfresh") okPlayerJson()
+                    else loginRequiredJson()
+                },
+            ),
+        )
+        try {
+            val yt = InnerTube(http, prefs)
+            yt.nowMs = { fixedNow }
+            val info = yt.stream("vidVisitorSame1", Quality.AUTO, AudioTier.HIGH)
+            assertEquals(251, info.itag)
+            assertTrue(visitorRequests.any { it.endsWith("/music/get_search_suggestions") })
+            assertTrue(visitorRequests.any { it.endsWith("/visitor_id") })
+            assertEquals("VDfresh", prefs.values["yt.visitorData"])
+        } finally {
+            http.close()
+        }
+    }
+
     @Test
     fun loginRequiredOnVisionosStillTriesAndroidVr() = runBlocking {
         val prefs = MemoryPrefs()

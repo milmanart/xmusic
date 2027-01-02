@@ -119,7 +119,7 @@ private class DownloadRefused(val code: Int) : Exception("googlevideo HTTP $code
 private class DownloadTransport(val code: Int) : Exception("googlevideo transport $code")
 
 private val DOWNLOAD_CONTENT_RANGE = Regex("""bytes (\d+)-(\d+)/(\d+)""")
-private const val DOWNLOAD_CHUNK_BYTES = 1024L * 1024
+private const val DOWNLOAD_CHUNK_BYTES = 512L * 1024
 
 internal sealed interface DownloadRangeDecision {
     data class Ok(val expectedEndExclusive: Long) : DownloadRangeDecision

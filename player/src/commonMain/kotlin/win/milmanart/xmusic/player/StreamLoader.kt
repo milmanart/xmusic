@@ -189,6 +189,7 @@ class StreamLoader(
             return
         }
         var chunk = FIRST_CHUNK
+        var maxChunk = CHUNK
         var failures = 0
         var lastProgressAt = Platform.monoMs()
         var refreshRounds = 0
@@ -225,7 +226,7 @@ class StreamLoader(
                 if (bytes > offsetBefore) lastProgressAt = Platform.monoMs()
                 audioNetwork.record(networkGeneration, bytes - offsetBefore, Platform.monoMs() - startedAt)
                 failures = 0
-                chunk = CHUNK
+                chunk = maxChunk
                 if (firstAudioMs < 0 && track.info().decodedUntil > 0) firstAudioMs = Platform.monoMs() - t0
                 if (track.info().error) throw StreamFailure.InvalidRepresentation("track_error")
             } catch (e: CancellationException) {
@@ -234,6 +235,45 @@ class StreamLoader(
                 reportFatal(e)
                 return
             } catch (e: Refused) {
+                // Some googlevideo edges reject large Range requests with 403 before the URL is actually
+                // exhausted (e.g. >= ~768 KiB). Shrink the range and retry the same offset before treating
+                // the URL as refused; the smaller cap stays active for subsequent requests.
+                var recovered = false
+                var candidate: LongRange = r ?: return
+                if (e.code == 403) {
+                    while (candidate.last - candidate.first + 1L > MIN_CHUNK.toLong()) {
+                        val currentLen = candidate.last - candidate.first + 1L
+                        val smaller = maxOf(MIN_CHUNK.toLong(), minOf(maxChunk.toLong(), currentLen / 2L))
+                        if (smaller >= currentLen) break
+                        val next = candidate.first until
+                            minOf(candidate.last + 1L, candidate.first + smaller)
+                        try {
+                            fetch(next)
+                            if (bytes > offsetBefore) lastProgressAt = Platform.monoMs()
+                            audioNetwork.record(networkGeneration, bytes - offsetBefore, Platform.monoMs() - startedAt)
+                            failures = 0
+                            maxChunk = minOf(maxChunk.toLong(), smaller).toInt()
+                            chunk = maxChunk
+                            if (firstAudioMs < 0 && track.info().decodedUntil > 0) {
+                                firstAudioMs = Platform.monoMs() - t0
+                            }
+                            if (track.info().error) throw StreamFailure.InvalidRepresentation("track_error")
+                            recovered = true
+                            break
+                        } catch (re: Refused) {
+                            if (re.code != 403) break
+                            candidate = next
+                        } catch (ce: CancellationException) {
+                            throw ce
+                        } catch (t: Throwable) {
+                            reportFatal(
+                                if (t is StreamFailure) t else StreamFailure.TransportExhausted("transport_exhausted", t),
+                            )
+                            return
+                        }
+                    }
+                }
+                if (recovered) continue
                 refusedClients += stream.client
                 if (refreshRounds >= MAX_REFRESH_ROUNDS) {
                     reportFatal(StreamFailure.RefreshExhausted(stream.identity))
@@ -242,9 +282,11 @@ class StreamLoader(
                 refreshRounds++
                 var refreshed: StreamInfo? = null
                 var attempt = 0
+                var terminalLogin: InnerTubeException? = null
                 while (refreshed == null && attempt < MAX_SAME_FILE_ATTEMPTS) {
-                    // First refresh excludes refused clients; the one exact retry is without skip.
-                    val skip = if (attempt == 0) refusedClients.toSet() else emptySet()
+                    // Prefer the same/preferred client with a fresh URL first; only then exclude the refused
+                    // client to try the remaining clients.
+                    val skip = if (attempt == 0) emptySet() else refusedClients.toSet()
                     attempt++
                     val attemptGen = yt.catalogGeneration
                     val attemptRev = yt.streamSupportRevision
@@ -266,6 +308,8 @@ class StreamLoader(
                             return
                         }
                         if (e.loginRequired) {
+                            terminalLogin = e
+                            if (attempt < MAX_SAME_FILE_ATTEMPTS) continue
                             reportFatal(e)
                             return
                         }
@@ -307,10 +351,13 @@ class StreamLoader(
                     refreshed = fresh
                 }
                 if (refreshed == null) {
-                    reportFatal(StreamFailure.RefreshExhausted(stream.identity))
+                    terminalLogin?.let { reportFatal(it) }
+                        ?: reportFatal(StreamFailure.RefreshExhausted(stream.identity))
                     return
                 }
                 stream = refreshed
+                // A fresh URL may be served by another edge; keep the safe/adapted chunk cap.
+                chunk = maxChunk
             } catch (e: Exception) {
                 if (failures == 0) audioNetwork.stall(networkGeneration)
                 failures++
@@ -376,7 +423,10 @@ class StreamLoader(
     private companion object {
         val CONTENT_RANGE = Regex("""bytes (\d+)-(\d+)/(\d+)""")
         const val FIRST_CHUNK = 256 * 1024   // header + Cues + the first seconds in one request
-        const val CHUNK = 1024 * 1024
+        // 512 KiB stays below googlevideo's Range-size throttling (~768 KiB on some edges) while keeping
+        // throughput reasonable; a 403 on any range shrinks further down to MIN_CHUNK before refreshing.
+        const val CHUNK = 512 * 1024
+        const val MIN_CHUNK = 64 * 1024
         const val IDLE_POLL_MS = 250L
         const val MAX_FAILURES = 6
         const val MAX_REFRESH_ROUNDS = 2

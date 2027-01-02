@@ -529,6 +529,35 @@ class AdbTester:
                 keep.append(line.strip())
         return keep
 
+
+    @staticmethod
+    def _playback_stats(logcat: str) -> dict[str, int]:
+        match = re.findall(
+            r"playback_probe: stats loader_bytes=(\d+) loader_requests=(\d+) resident=(\d+) "
+            r"content=(\d+) decoded_until=(\d+)",
+            logcat,
+        )
+        if not match:
+            return {}
+        values = match[-1]
+        return {
+            "loader_bytes": int(values[0]),
+            "loader_requests": int(values[1]),
+            "resident": int(values[2]),
+            "content": int(values[3]),
+            "decoded_until": int(values[4]),
+        }
+
+    def _require_downloaded_over_1mb(self, logcat: str, label: str) -> None:
+        stats = self._playback_stats(logcat)
+        if not stats:
+            raise RuntimeError(f"{label}: playback stats line missing")
+        self.log(f"{label} stats: {stats}")
+        if stats["loader_bytes"] <= 1024 * 1024 or stats["loader_requests"] < 3:
+            raise RuntimeError(
+                f"{label}: playback did not download more than 1 MiB across multiple range requests: {stats}"
+            )
+
     def start_playback_probe(self, mode: str) -> None:
         self.run("logcat", "-c", check=False)
         out = self.shell(
@@ -588,6 +617,9 @@ class AdbTester:
             raise RuntimeError("Network playback probe resolved a stream but playback failed")
         if f"first audio {video_id}:" not in logcat:
             raise RuntimeError("Network playback probe resolved a stream but no audio frames were rendered")
+        if "playing=true" not in logcat:
+            raise RuntimeError("Network playback probe did not report playing=true")
+        self._require_downloaded_over_1mb(logcat, "Network playback probe")
         self.log("Playback probe PASS: network stream rendered audio frames")
         self.stop_package_and_assert()
 
@@ -610,6 +642,9 @@ class AdbTester:
             raise RuntimeError("playSong probe did not resolve the music track")
         if f"first audio {video_id}:" not in logcat:
             raise RuntimeError("playSong probe resolved a stream but no audio frames were rendered")
+        if "playing=true" not in logcat:
+            raise RuntimeError("playSong probe did not report playing=true")
+        self._require_downloaded_over_1mb(logcat, "playSong probe")
         self.log("Playback probe PASS (song): playSong rendered audio frames")
         self.stop_package_and_assert()
 
@@ -717,10 +752,23 @@ class AdbTester:
 
         deadline = time.time() + 60
         last = ""
+        first_audio_at: float | None = None
+        ram_bytes = 0
         while time.time() < deadline:
             last = self.run("logcat", "-d", "-v", "threadtime", timeout=30, check=False)
-            if "first audio " in last or "stream_fatal " in last or "stream_login_required " in last:
+            if "stream_fatal " in last or "stream_login_required " in last:
                 break
+            if "first audio " in last:
+                if first_audio_at is None:
+                    first_audio_at = time.time()
+                rams = re.findall(r"stat pos=\d+ms/\d+ms .*?ram=(\d+)/", last)
+                if rams:
+                    ram_bytes = max(ram_bytes, max(int(v) for v in rams))
+                # Player logs stats every 10 s; wait until more than 1 MiB is resident (proves several range reads).
+                if ram_bytes > 1024 * 1024:
+                    break
+                if time.time() - first_audio_at > 30:
+                    break
             time.sleep(0.75)
         (self.out_dir / "logcat-playback-ui.txt").write_text(last, encoding="utf-8")
         self.assert_process_alive()
@@ -732,7 +780,11 @@ class AdbTester:
             raise RuntimeError("UI playback smoke failed with stream_fatal")
         if "first audio " not in last:
             raise RuntimeError("UI playback smoke did not reach first audio within 60s")
-        self.log("Playback smoke PASS (UI): collection Play rendered audio frames")
+        if ram_bytes <= 1024 * 1024:
+            raise RuntimeError(
+                f"UI playback smoke downloaded only {ram_bytes} bytes resident (expected > 1 MiB across ranges)"
+            )
+        self.log(f"Playback smoke PASS (UI): collection Play rendered audio, resident={ram_bytes} bytes")
 
     def stop_package_and_assert(self) -> None:
         self.shell("am", "force-stop", PACKAGE, timeout=30)

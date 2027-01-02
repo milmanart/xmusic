@@ -1154,6 +1154,7 @@ class XMusicApp : Application() {
             "playback_probe: state2 load=${ui2.load::class.simpleName} playing=${ui2.playing} " +
                 "err=${ui2.audioDeviceError} pos=${pr2.positionMs}",
         )
+        xlog("playback_probe: stats ${player.debugPlaybackStats()}")
         val visitorAfter = prefs.get("yt.visitorData")
         xlog(
             "playback_probe: visitor after=${visitorAfter?.length ?: -1} " +
