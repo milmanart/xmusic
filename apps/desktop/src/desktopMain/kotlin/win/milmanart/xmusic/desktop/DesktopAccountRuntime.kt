@@ -189,6 +189,25 @@ internal class DesktopAccountRuntime(
                 runCatching { onQrOperationCompletedForTest?.invoke() }
             }
         }
+        // Automatic link prompt owner independent of Compose frame scheduling: restore the window (it may be
+        // minimized or hidden in the tray where recomposition can be paused) and mint the targeted offer even if
+        // the UI is not currently composing. The shared UI renders the modal as soon as the window is visible.
+        runtimeScope.launch {
+            var activePromptRid: String? = null
+            connectUiFlow.collect { ui ->
+                val prompt = ui.incomingLinkPrompt
+                if (prompt == null) {
+                    if (activePromptRid != null) {
+                        activePromptRid = null
+                        if (host?.ui?.value?.linkId != null) cancelQr()
+                    }
+                } else if (prompt.rid != activePromptRid) {
+                    activePromptRid = prompt.rid
+                    runCatching { onLinkPromptRestore?.invoke() }
+                    showAutomaticQr(prompt.rid, prompt.fromDeviceId, prompt.expiresTs)
+                }
+            }
+        }
         // Retire an active offer when the session or Connect identity/boundary is lost or replaced; also publish
         // the coarse link_prompt_v1 offer eligibility (Windows stays eligible while minimized/tray-hidden).
         runtimeScope.launch {
@@ -233,6 +252,10 @@ internal class DesktopAccountRuntime(
         val accountId: String?,
         val ticketIdentity: Int?,
     )
+
+    /** Called by the desktop host to restore/show the main window when an automatic link prompt arrives. */
+    @Volatile
+    var onLinkPromptRestore: (() -> Unit)? = null
 
     /** Installs the single toast owner and drains any notice raised before the graph subscribed. */
     fun setNoticeHandler(handler: ((String) -> Unit)?) {

@@ -479,6 +479,8 @@ private fun DesktopApplicationContent(
         val composeWindowRef = composeWindow
         DisposableEffect(composeWindowRef) {
             awtWindowRef.set(composeWindowRef)
+            val restoreHandler: () -> Unit = { runCatching { restoreMainWindow(graph, composeWindowRef) } }
+            graph.accounts?.onLinkPromptRestore = restoreHandler
             instanceLock?.setActivateHandler { runCatching { restoreMainWindow(graph, composeWindowRef) } }
             val componentListener = object : ComponentAdapter() {
                 override fun componentShown(e: ComponentEvent?) { sampleWindowVisibility(graph, composeWindowRef) }
@@ -504,6 +506,7 @@ private fun DesktopApplicationContent(
             composeWindowRef.addWindowListener(windowListener)
             composeWindowRef.addWindowFocusListener(focusListener)
             onDispose {
+                if (graph.accounts?.onLinkPromptRestore === restoreHandler) graph.accounts.onLinkPromptRestore = null
                 instanceLock?.setActivateHandler(null)
                 composeWindowRef.removeComponentListener(componentListener)
                 composeWindowRef.removeWindowListener(windowListener)
@@ -1018,11 +1021,12 @@ private fun DesktopApplicationContent(
                     onShowYtSyncQr = accounts?.let { a -> { a.showQr() } },
                     onRefreshYtSyncQr = accounts?.let { a -> { a.refreshQr() } },
                     onCloseYtSyncQr = accounts?.let { a -> { a.cancelQr() } },
-                    onShowAutomaticLinkQr = accounts?.let { a ->
-                        { rid: String, from: String, expiresTs: Long ->
-                            // Windows B may be minimized or hidden in the tray: restore it before the QR modal.
+                    onShowAutomaticLinkQr = accounts?.let {
+                        {
+                            _: String, _: String, _: Long ->
+                            // DesktopAccountRuntime already restored the window and started the targeted offer;
+                            // keep this recomposition-side callback as an idempotent restore fallback only.
                             runCatching { restoreMainWindow(graph, composeWindowRef) }
-                            a.showAutomaticQr(rid, from, expiresTs)
                         }
                     },
                     onCopyText = ::copyToDesktopClipboard,
