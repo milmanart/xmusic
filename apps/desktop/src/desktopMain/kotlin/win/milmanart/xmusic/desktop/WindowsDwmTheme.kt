@@ -23,6 +23,7 @@ private const val DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1 = 19
 private const val SYSTEM_DARK_CACHE_MS = 2_000L
 private const val PERSONALIZE_KEY = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"
 private const val APPS_USE_LIGHT_THEME = "AppsUseLightTheme"
+private const val SYSTEM_USES_LIGHT_THEME = "SystemUsesLightTheme"
 
 private val systemDarkCacheLock = Any()
 private var systemDarkCacheSet = false
@@ -53,6 +54,19 @@ fun isWindowsSystemDark(nowMs: () -> Long = { System.nanoTime() / 1_000_000L }):
         systemDarkCachedValue = dark
     }
     return dark
+}
+
+/**
+ * Reads Windows' taskbar/Start-menu theme (`SystemUsesLightTheme`: 0 = dark taskbar, 1 = light taskbar) for
+ * choosing the high-contrast tray icon variant. Falls back to `isWindowsSystemDark()` if the value is missing or
+ * unreadable, and to dark (light badge) on non-Windows/test hosts.
+ */
+fun isWindowsTaskbarDark(): Boolean {
+    if (DesktopOs.current() != DesktopOs.WINDOWS) return true
+    val value = runCatching {
+        Advapi32Util.registryGetIntValue(WinReg.HKEY_CURRENT_USER, PERSONALIZE_KEY, SYSTEM_USES_LIGHT_THEME)
+    }.getOrNull()
+    return systemTaskbarDarkFromValue(value) ?: isWindowsSystemDark()
 }
 
 /** Resolves the `ui.theme` preference (`dark`/`light`/`system`, anything else treated as system). */

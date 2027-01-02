@@ -15,11 +15,12 @@ import java.awt.SystemTray
 import java.awt.TrayIcon
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
 import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
-import javax.imageio.ImageIO
 import javax.swing.SwingUtilities
 
 // ---- System tray ---------------------------------------------------------------------------------------------
@@ -32,13 +33,19 @@ import javax.swing.SwingUtilities
  * restores the window, toggles playback, skips to the next track and quits; double-click/click restores too.
  */
 class AwtTrayController(
-    private val iconImage: () -> Image? = { loadTrayImage() },
+    private val screenScale: () -> Double = ::defaultScreenScale,
+    private val taskbarDark: () -> Boolean = ::isWindowsTaskbarDark,
+    private val iconLoader: (Int, Boolean) -> Image? = ::loadTrayIconImage,
+    private val refreshIntervalMs: Long = 2_000L,
 ) : TrayController, AutoCloseable {
     @Volatile private var icon: TrayIcon? = null
     @Volatile private var closed = false
     @Volatile private var playItem: MenuItem? = null
     @Volatile private var nextItem: MenuItem? = null
     @Volatile private var prevItem: MenuItem? = null
+    private var activePixelSize = 0
+    private var activeDarkTaskbar = true
+    private var refreshExecutor: ScheduledExecutorService? = null
 
     override val isSupported: Boolean
         get() = runCatching { !GraphicsEnvironment.isHeadless() && SystemTray.isSupported() }.getOrDefault(false)
@@ -57,16 +64,17 @@ class AwtTrayController(
             // Runs on the EDT: a concurrent close() may have set closed before this queued task executes.
             if (closed || icon != null) return@Runnable
             try {
-                val image = iconImage() ?: run {
+                val pixelSize = trayIconPixelSize(screenScale())
+                val dark = taskbarDark()
+                val image = iconLoader(pixelSize, dark) ?: run {
                     xlog("desktop: tray icon image is missing")
                     return@Runnable
                 }
                 val tray = SystemTray.getSystemTray()
-                val size = tray.trayIconSize
-                val w = size.width.coerceAtLeast(16)
-                val h = size.height.coerceAtLeast(16)
-                val scaled = image.getScaledInstance(w, h, Image.SCALE_SMOOTH)
-                val created = TrayIcon(scaled, "xMusic").apply { isImageAutoSize = true }
+                // Windows SystemTray.trayIconSize is the logical 16x16 constant; the AWT peer renders into
+                // round(16 * screenScale) physical pixels. Pass that exact pre-rendered ARGB size and keep
+                // auto-size enabled so the peer's drawImage is 1:1 instead of resampling a 16 px bitmap.
+                val created = TrayIcon(image, "xMusic").apply { isImageAutoSize = true }
                 val menu = PopupMenu()
                 val showItem = MenuItem(tr("Открыть xMusic", "Show xMusic"))
                 showItem.addActionListener { runCatching { onShow() } }
@@ -104,8 +112,13 @@ class AwtTrayController(
                 playItem = createdPlay
                 nextItem = createdNext
                 prevItem = createdPrev
+                activePixelSize = pixelSize
+                activeDarkTaskbar = dark
+                xlog("desktop: tray icon ${pixelSize}px on ${if (dark) "dark" else "light"} taskbar")
+                startRefreshMonitor()
             } catch (t: Throwable) {
                 xlog("desktop: tray installation failed (${t::class.simpleName})")
+                stopRefreshMonitor()
                 icon?.let { current -> runCatching { SystemTray.getSystemTray().remove(current) } }
                 icon = null
             }
@@ -137,11 +150,13 @@ class AwtTrayController(
 
     override fun uninstall() {
         val task = Runnable {
+            stopRefreshMonitor()
             val current = icon
             icon = null
             playItem = null
             nextItem = null
             prevItem = null
+            activePixelSize = 0
             if (current != null) runCatching { SystemTray.getSystemTray().remove(current) }
         }
         if (SwingUtilities.isEventDispatchThread()) task.run() else runCatching { SwingUtilities.invokeAndWait(task) }
@@ -151,12 +166,43 @@ class AwtTrayController(
         closed = true
         uninstall()
     }
-}
 
-private fun loadTrayImage(): Image? = runCatching {
-    val stream = AwtTrayController::class.java.classLoader?.getResourceAsStream("xmusic-logo.png") ?: return null
-    stream.use { ImageIO.read(it) }
-}.getOrNull()
+    /** Polls DPI scale and taskbar theme so the tray icon stays pixel-exact after Windows display/theme changes. */
+    private fun startRefreshMonitor() {
+        stopRefreshMonitor()
+        if (refreshIntervalMs <= 0L) return
+        val executor = Executors.newSingleThreadScheduledExecutor { runnable ->
+            Thread(runnable, "xmusic-tray-icon-refresh").apply { isDaemon = true }
+        }
+        executor.scheduleWithFixedDelay(
+            { if (!closed) SwingUtilities.invokeLater { refreshIconIfNeeded() } },
+            refreshIntervalMs,
+            refreshIntervalMs,
+            TimeUnit.MILLISECONDS,
+        )
+        refreshExecutor = executor
+    }
+
+    private fun stopRefreshMonitor() {
+        refreshExecutor?.let { runCatching { it.shutdownNow() } }
+        refreshExecutor = null
+    }
+
+    /** Runs on the EDT: swaps in the exact-size icon matching the current DPI scale and taskbar tone. */
+    private fun refreshIconIfNeeded() {
+        if (closed) return
+        val current = icon ?: return
+        val nextSize = trayIconPixelSize(screenScale())
+        val nextDark = taskbarDark()
+        if (nextSize == activePixelSize && nextDark == activeDarkTaskbar) return
+        val nextImage = iconLoader(nextSize, nextDark) ?: return
+        runCatching {
+            current.image = nextImage
+            activePixelSize = nextSize
+            activeDarkTaskbar = nextDark
+        }.onFailure { xlog("desktop: tray icon refresh failed (${it::class.simpleName})") }
+    }
+}
 
 // ---- Sleep inhibitor -----------------------------------------------------------------------------------------
 
