@@ -577,17 +577,18 @@ class AdbTester:
         (self.out_dir / "playback-network.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
         for line in lines:
             self.log("  " + line)
-        if "playback_probe: resolve_ok" in logcat:
-            if f"stream_fatal {video_id}" in logcat:
-                raise RuntimeError("Network playback probe resolved a stream but playback failed")
-            if f"first audio {video_id}:" not in logcat:
-                raise RuntimeError("Network playback probe resolved a stream but no audio frames were rendered")
-            self.log("Playback probe PASS: network stream rendered audio frames")
-        else:
-            self.log(
-                "WARNING: network playback probe did not resolve on the emulator network; "
-                "see playback-network.txt (local fixture smoke already verified the playback pipeline)"
+        if "playback_probe: resolve_ok" not in logcat:
+            raise RuntimeError(
+                "Network playback probe failed to resolve the visitorData-gated music track "
+                "(see playback-network.txt)"
             )
+        if f"stream_login_required {video_id}" in logcat or "playback_probe: resolve_fail" in logcat:
+            raise RuntimeError("Network playback probe hit LOGIN_REQUIRED / resolution failure")
+        if f"stream_fatal {video_id}" in logcat:
+            raise RuntimeError("Network playback probe resolved a stream but playback failed")
+        if f"first audio {video_id}:" not in logcat:
+            raise RuntimeError("Network playback probe resolved a stream but no audio frames were rendered")
+        self.log("Playback probe PASS: network stream rendered audio frames")
         self.stop_package_and_assert()
 
     def run_song_playback_probe(self, video_id: str = "kJQP7kiw5Fk") -> None:
@@ -603,7 +604,11 @@ class AdbTester:
             self.log("  " + line)
         if f"stream_fatal {video_id}" in logcat:
             raise RuntimeError("playSong probe failed with stream_fatal")
-        if "playback_probe: resolve_ok" in logcat and f"first audio {video_id}:" not in logcat:
+        if f"stream_login_required {video_id}" in logcat or "playback_probe: resolve_fail" in logcat:
+            raise RuntimeError("playSong probe hit LOGIN_REQUIRED / resolution failure")
+        if "playback_probe: resolve_ok" not in logcat:
+            raise RuntimeError("playSong probe did not resolve the music track")
+        if f"first audio {video_id}:" not in logcat:
             raise RuntimeError("playSong probe resolved a stream but no audio frames were rendered")
         self.log("Playback probe PASS (song): playSong rendered audio frames")
         self.stop_package_and_assert()

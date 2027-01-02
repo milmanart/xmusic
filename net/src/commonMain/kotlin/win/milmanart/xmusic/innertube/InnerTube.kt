@@ -1556,6 +1556,9 @@ open class InnerTube(
             }
         }
 
+        val visitorRefreshedClients = mutableSetOf<String>()
+        var visitorRefreshBudget = 2
+
         suspend fun fetchClient(client: PlayerClient) {
             ensureAuthorized()
             val usesAuth = client in authenticated &&
@@ -1646,9 +1649,34 @@ open class InnerTube(
                 if (e is InnerTubeException && e.loginRequired) {
                     terminalRefusal = e
                     last = e
-                    val liveFallback = pickLiveFallback(null, fallbacks)
-                    if (liveFallback != null) selected = liveFallback
-                    stopReason = StopReason.LOGIN
+                    // A bot check from one client (often a missing/stale visitorData or an expired signed-in
+                    // session) must not abort the anonymous fallback chain: a playable fallback already found
+                    // is kept; otherwise refresh the visitor once, retry this anonymous client, and let the loop
+                    // try the remaining clients. Only an exhausted chain surfaces the typed LOGIN_REQUIRED refusal.
+                    val liveFallback = pickLiveFallback(selected, fallbacks)
+                    if (liveFallback != null) {
+                        selected = liveFallback
+                        stopReason = StopReason.LOGIN
+                        return
+                    }
+                    if (!usesAuth && client.name !in visitorRefreshedClients && visitorRefreshBudget > 0) {
+                        visitorRefreshedClients += client.name
+                        visitorRefreshBudget -= 1
+                        val refreshed = try {
+                            refreshVisitor(authorize)
+                        } catch (ce: CancellationException) {
+                            throw ce
+                        } catch (rev: StreamAuthorizationRevoked) {
+                            throw rev
+                        } catch (_: Exception) {
+                            null
+                        }
+                        if (!refreshed.isNullOrBlank()) {
+                            playbackEvent("${client.name}: visitor refreshed, retrying")
+                            fetchClient(client)
+                            return
+                        }
+                    }
                     return
                 }
                 // A track-specific playability refusal (geo/age/unplayable) says nothing about the client;
@@ -2571,49 +2599,95 @@ open class InnerTube(
 
     // ---- transport ----
 
+    private fun freshStoredVisitor(now: Long): String? {
+        val stored = prefs?.get(KEY_VISITOR)?.takeIf { it.isNotBlank() } ?: return null
+        val ts = prefs?.get(KEY_VISITOR_TS)?.toLongOrNull() ?: 0L
+        if (ts > 0L && now - ts > VISITOR_TTL_MS) return null
+        return stored
+    }
+
     private suspend fun ensureVisitor(authorize: (() -> Boolean)? = null): String? {
         fun ensureAuthorized() {
             if (authorize != null && !authorize()) throw StreamAuthorizationRevoked()
         }
         ensureAuthorized()
-        val cur = visitorData
+        val now0 = nowMs()
+        val cur = visitorData ?: freshStoredVisitor(now0)?.also { visitorData = it }
         val prefCur = prefs?.get(KEY_VISITOR)
         val ts = prefs?.get(KEY_VISITOR_TS)?.toLongOrNull() ?: 0L
-        val age = if (ts > 0L) Platform.nowMs() - ts else -1L
+        val age = if (ts > 0L) now0 - ts else -1L
         xlog("yt: visitor state mem=${cur?.length ?: -1} pref=${prefCur?.length ?: -1} ageMs=$age")
-        if (cur != null && (ts <= 0L || Platform.nowMs() - ts <= VISITOR_TTL_MS)) {
-            if (ts <= 0L) prefs?.put(KEY_VISITOR_TS, Platform.nowMs().toString())
+        if (cur != null && (ts <= 0L || now0 - ts <= VISITOR_TTL_MS)) {
+            if (ts <= 0L) prefs?.put(KEY_VISITOR_TS, now0.toString())
             return cur
         }
         visitorMutex.withLock {
             ensureAuthorized()
-            val now = Platform.nowMs()
+            val now = nowMs()
+            val lockedCur = visitorData ?: freshStoredVisitor(now)?.also { visitorData = it }
             val storedTs = prefs?.get(KEY_VISITOR_TS)?.toLongOrNull() ?: 0L
-            if (visitorData != null && storedTs > 0L && now - storedTs > VISITOR_TTL_MS) {
-                xlog("yt: visitor expired, refreshing")
-                visitorData = null
-                prefs?.put(KEY_VISITOR, null)
-                prefs?.put(KEY_VISITOR_TS, null)
+            if (lockedCur != null && (storedTs <= 0L || now - storedTs <= VISITOR_TTL_MS)) {
+                if (storedTs <= 0L) prefs?.put(KEY_VISITOR_TS, now.toString())
+                return@withLock
             }
-            if (visitorData == null) {
-                ensureAuthorized()
-                try {
-                    val r = remix("music/get_search_suggestions", authorize = authorize) { put("input", "a") }
-                    xlog(
-                        "yt: visitor bootstrap ok result=${visitorData?.length ?: -1} " +
-                            "ctx=${r["responseContext"]["visitorData"].str?.length ?: -1}",
-                    )
-                } catch (e: StreamAuthorizationRevoked) {
-                    throw e
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    // Visitor bootstrap is best effort; cancellation must propagate and stop the request.
-                    xlog("yt: visitor bootstrap failed ${e::class.simpleName} ${e.message?.take(80)}")
-                }
-            }
+            if (lockedCur != null) xlog("yt: visitor expired, refreshing")
+            visitorData = null
+            prefs?.put(KEY_VISITOR, null)
+            prefs?.put(KEY_VISITOR_TS, null)
+            visitorData = bootstrapVisitor(authorize)
         }
         ensureAuthorized()
+        return visitorData
+    }
+
+    /** Forces a fresh anonymous visitorData after a LOGIN_REQUIRED refusal; serialized by [visitorMutex]. */
+    private suspend fun refreshVisitor(authorize: (() -> Boolean)? = null): String? {
+        fun ensureAuthorized() {
+            if (authorize != null && !authorize()) throw StreamAuthorizationRevoked()
+        }
+        visitorMutex.withLock {
+            ensureAuthorized()
+            visitorData = null
+            prefs?.put(KEY_VISITOR, null)
+            prefs?.put(KEY_VISITOR_TS, null)
+            visitorData = bootstrapVisitor(authorize)
+        }
+        ensureAuthorized()
+        return visitorData
+    }
+
+    /**
+     * Bootstraps a guest visitorData (required by VISIONOS/ANDROID_VR to pass YouTube's "not a bot" check).
+     * Tries the lightweight suggestions endpoint first, then the dedicated visitor_id endpoint; cancellation
+     * still propagates. Returns the new visitorData or null when every bootstrap failed.
+     */
+    private suspend fun bootstrapVisitor(authorize: (() -> Boolean)? = null): String? {
+        suspend fun attempt(endpoint: String, fill: kotlinx.serialization.json.JsonObjectBuilder.() -> Unit) {
+            if (visitorData != null) return
+            if (authorize != null && !authorize()) throw StreamAuthorizationRevoked()
+            try {
+                val r = remix(endpoint, authorize = authorize, fill = fill)
+                xlog(
+                    "yt: visitor bootstrap $endpoint ok result=${visitorData?.length ?: -1} " +
+                        "ctx=${r["responseContext"]["visitorData"].str?.length ?: -1}",
+                )
+            } catch (e: StreamAuthorizationRevoked) {
+                throw e
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                xlog("yt: visitor bootstrap $endpoint failed ${e::class.simpleName} ${e.message?.take(80)}")
+            }
+        }
+        attempt("music/get_search_suggestions") { put("input", "a") }
+        attempt("visitor_id") {}
+        if (visitorData == null) {
+            visitorData = freshStoredVisitor(nowMs())
+        }
+        if (visitorData != null) {
+            prefs?.put(KEY_VISITOR, visitorData)
+            prefs?.put(KEY_VISITOR_TS, nowMs().toString())
+        }
         return visitorData
     }
 

@@ -1111,9 +1111,10 @@ class XMusicApp : Application() {
         modeLabel: String,
         viaPlaySong: Boolean,
     ) {
+        val visitorBefore = prefs.get("yt.visitorData")
         xlog(
             "playback_probe: start mode=$modeLabel id=$videoId signed_in=${yt.signedIn.value} " +
-                "pref_visitor=${prefs.get("yt.visitorData")?.length ?: -1}",
+                "pref_visitor=${visitorBefore?.length ?: -1} visitor_prefix=${visitorBefore?.take(16)}",
         )
         val t0 = Platform.monoMs()
         val resolved = runCatching { yt.stream(videoId, Quality.AUTO, AudioTier.NORMAL) }
@@ -1152,6 +1153,11 @@ class XMusicApp : Application() {
         xlog(
             "playback_probe: state2 load=${ui2.load::class.simpleName} playing=${ui2.playing} " +
                 "err=${ui2.audioDeviceError} pos=${pr2.positionMs}",
+        )
+        val visitorAfter = prefs.get("yt.visitorData")
+        xlog(
+            "playback_probe: visitor after=${visitorAfter?.length ?: -1} " +
+                "prefix=${visitorAfter?.take(16)} changed=${visitorAfter != visitorBefore}",
         )
         xlog("playback_probe: diag ${yt.playbackDiagnostics().replace('\n', '|')}")
         xlog("playback_probe: done mode=$modeLabel")
