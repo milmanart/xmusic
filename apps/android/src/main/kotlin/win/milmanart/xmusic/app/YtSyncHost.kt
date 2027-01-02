@@ -254,10 +254,21 @@ class YtSyncHost(private val app: XMusicApp) {
     }
 
     /** Ends the offer; its key never outlives the code on screen. */
-    fun cancel() {
+    fun cancel() = cancelWhere { true }
+
+    /** Scoped manual-offer cancel: a newer automatic prompt offer is left untouched. */
+    fun cancelManual() = cancelWhere { it == null }
+
+    /** Scoped automatic-offer cancel (optionally only [rid]); never cancels a manual offer. */
+    fun cancelAutomatic(rid: String? = null) = cancelWhere { current ->
+        current != null && (rid == null || current == rid)
+    }
+
+    private fun cancelWhere(matches: (String?) -> Boolean) {
         val oldTicker: Job?
         val staleJobs: List<Job>
         synchronized(lock) {
+            if (!matches(state.linkId)) return
             oldTicker = ticker
             ticker = null
             state.cancel()

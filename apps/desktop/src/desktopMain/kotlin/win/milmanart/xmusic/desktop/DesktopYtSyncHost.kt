@@ -301,10 +301,30 @@ open class DesktopYtSyncHost(
 
     /** Ends the offer; its key never outlives the code on screen. */
     fun cancel() {
+        cancelScoped(incrementAdmission = true) { true }
+    }
+
+    /**
+     * Scoped manual-offer cancellation: leaves a newer automatic prompt/offer untouched. Safe if the host has already
+     * published or started an automatic offer.
+     */
+    internal fun cancelManualOffer() {
+        cancelScoped(incrementAdmission = false) { offerLinkRid == null }
+    }
+
+    /** Scoped automatic-offer cancellation (optionally only for [rid]); never touches a manual offer. */
+    internal fun cancelAutomaticOffer(rid: String? = null) {
+        cancelScoped(incrementAdmission = false) { currentRid ->
+            currentRid != null && (rid == null || currentRid == rid)
+        }
+    }
+
+    private fun cancelScoped(incrementAdmission: Boolean, matches: (String?) -> Boolean) {
         val oldTicker: Job?
         val staleJobs: List<Job>
         synchronized(lock) {
-            admissionGeneration += 1
+            if (stopped || !matches(offerLinkRid)) return
+            if (incrementAdmission) admissionGeneration += 1
             oldTicker = ticker
             ticker = null
             offer?.key?.fill(0)
@@ -618,10 +638,27 @@ open class DesktopYtSyncHost(
             if (!onCookiesReceived(cookie)) {
                 throw ReceiveFailure("save_failed", receiveErrorMessage())
             }
-            withContext(NonCancellable) {
-                runCatching {
-                    connect.sendYtSyncAck(payload.deviceId, payload.sid, ok = true, expectedSession = ticket)
-                }
+            val ackSent = connect.trySendYtSyncAck(
+                payload.deviceId,
+                payload.sid,
+                ok = true,
+                expectedSession = ticket,
+            )
+            val confirmed = ackSent && (
+                linkId == null ||
+                    connect.awaitLinkEnded(linkId, ticket) == "completed"
+                )
+            if (!confirmed) {
+                // Cookies were applied locally, but broker/peer confirmation was not completed.
+                return Result.failure(
+                    ConnectException(
+                        "confirmation_lost",
+                        tr(
+                            "Сессия сохранена на устройстве, но подтверждение не получено",
+                            "Session saved on this device, but confirmation was not received",
+                        ),
+                    )
+                )
             }
             return Result.success(cookie)
         } catch (e: CancellationException) {

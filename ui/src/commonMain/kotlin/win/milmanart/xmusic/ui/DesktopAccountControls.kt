@@ -60,13 +60,16 @@ internal fun DesktopAccountControls(
     connectUi: ConnectUi,
     state: FeatureState,
     onToast: (String) -> Unit,
+    onSignOut: (suspend () -> Result<Unit>)? = null,
 ) {
     val x = LocalX.current
     val langRu = Lang.isRu
     val scope = rememberCoroutineScope()
     val latestAccount by rememberUpdatedState(account)
+    val latestSignOut by rememberUpdatedState(onSignOut)
     // Not keyed by sessionGeneration: the button stays locked until the sign-out owner actually returns.
     var signingOut by remember { mutableStateOf(false) }
+    val signOutAction = onSignOut ?: account.onSignOutAll
 
     val checking = account.loading || state == FeatureState.Probing
 
@@ -132,25 +135,20 @@ internal fun DesktopAccountControls(
         if (state is FeatureState.Degraded || state is FeatureState.Unavailable) {
             StatusLine(capabilityStatusText(state, langRu))
         }
-        if ((account.signedIn || connectUi.linked) && account.onSignOutAll != null) {
-            val label = if (account.signedIn && !connectUi.linked) {
-                tr("Выйти из YouTube Music", "Sign out of YouTube Music")
-            } else {
-                tr("Выйти из Connect и YouTube Music", "Sign out of Connect and YouTube Music")
-            }
+        if ((account.signedIn || connectUi.linked) && signOutAction != null) {
             Btn(
-                text = label,
+                text = tr("Выйти из аккаунта", "Sign out"),
                 icon = null,
                 primary = false,
                 enabled = !signingOut,
-                modifier = Modifier.testTag("yt-sign-out"),
+                modifier = Modifier.testTag("account-sign-out"),
             ) {
                 if (!signingOut) {
                     signingOut = true
-                    val callback = latestAccount.onSignOutAll
                     scope.launch {
                         val result = try {
-                            callback?.invoke() ?: Result.failure<Unit>(IllegalStateException("no sign-out owner"))
+                            (latestSignOut ?: latestAccount.onSignOutAll)?.invoke()
+                                ?: Result.failure<Unit>(IllegalStateException("no sign-out owner"))
                         } catch (e: CancellationException) {
                             throw e
                         } catch (t: Throwable) {

@@ -374,3 +374,61 @@ def test_link_tagged_relay_security_negative_ack_and_lifecycle(tmp_path):
         assert env.broker.live[a.account_id].link_prompt is None
         assert a.device_id in env.broker.live[a.account_id].acc["devices"]
     run(tmp_path, body)
+
+def test_link_request_waits_for_peer_eligibility_and_misses_do_not_burn_limits(tmp_path, monkeypatch):
+    async def body(env):
+        monkeypatch.setattr(S, "LINK_PEER_WAIT_S", 0.05)
+        a, b = await setup_two(env)
+        await register(a, False)
+        # B is online but has not registered can_offer yet: misses must not spend request quota.
+        env.broker.rl._hits.clear()
+        assert (await request_link(a, 1))["code"] == "link_no_compatible_peer"
+        assert (await request_link(a, 2))["code"] == "link_no_compatible_peer"
+        assert not any(k.startswith(("link_acc:", "link_dev:")) for k in env.broker.rl._hits)
+        await register(b, True)
+        q = await request_link(a, 3)
+        assert q["t"] == "link.queued" and q["to"] == b.device_id
+        await b.expect("link.prompt", rid=q["rid"])
+        await a.req("link.end", attempt=3, reason="cancelled")
+        await a.expect("link.ended", rid=q["rid"]); await b.expect("link.ended", rid=q["rid"])
+
+        # B registers shortly after the request starts: the same attempt waits and succeeds.
+        monkeypatch.setattr(S, "LINK_PEER_WAIT_S", 0.6)
+        await register(b, False)
+        env.broker.rl._hits.clear()
+        pending = asyncio.create_task(request_link(a, 4))
+        await asyncio.sleep(0.1)
+        await register(b, True)
+        q2 = await pending
+        assert q2["t"] == "link.queued" and q2["to"] == b.device_id, q2
+        await b.expect("link.prompt", rid=q2["rid"])
+        await a.req("link.end", attempt=4, reason="cancelled")
+        await a.expect("link.ended", rid=q2["rid"]); await b.expect("link.ended", rid=q2["rid"])
+    run(tmp_path, body)
+
+
+def test_shown_prompt_stays_pullable_when_b_backgrounds_and_decline_blocked_in_flight(tmp_path, monkeypatch):
+    async def body(env):
+        monkeypatch.setattr(S, "LINK_PEER_WAIT_S", 0.05)
+        a, b = await setup_two(env)
+        await register(a, False); await register(b, True)
+        q = await request_link(a, 1); rid = q["rid"]
+        await b.expect("link.prompt", rid=rid)
+        await b.req("link.shown", rid=rid, ref="345678")
+        await a.expect("link.shown", rid=rid)
+        # Android B copies the link and switches apps -> can_offer=false, but the already-shown offer remains live.
+        await register(b, False)
+        await a.send(t="yt.sync.req", id=701, to=b.device_id, sid="sid_bg", challenge="ch_bg", link_id=rid)
+        relayed = await b.expect("yt.sync.req", id=701)
+        assert relayed["link_id"] == rid
+        # Decline is unavailable once the pull started.
+        assert (await b.req("link.end", rid=rid, reason="declined"))["code"] == "link_busy"
+        await b.send(t="yt.sync.res", to=a.device_id, re=701, sid="sid_bg", nonce="bm9uY2U", ct="Y3Q")
+        res = await a.expect("yt.sync.res", re=701)
+        assert res["sid"] == "sid_bg" and res["nonce"] == "bm9uY2U"
+        await a.send(t="yt.sync.ack", to=b.device_id, sid="sid_bg", ok=True)
+        ack = await b.expect("yt.sync.ack", sid="sid_bg")
+        assert ack["ok"] is True
+        assert (await a.expect("link.ended", rid=rid))["reason"] == "completed"
+        assert (await b.expect("link.ended", rid=rid))["reason"] == "completed"
+    run(tmp_path, body)

@@ -25,6 +25,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -45,6 +46,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import win.milmanart.xmusic.Lang
@@ -63,6 +65,25 @@ import win.milmanart.xmusic.qr.sha256Hex
 import win.milmanart.xmusic.tr
 
 internal enum class GoogleFlowOutcome { SUCCESS, CANCELLED, FAILED }
+
+/**
+ * Android cold-start Google-account offer predicate (pure, testable). Deliberately does NOT suppress after an
+ * explicit manual unlink: after a successful logout the next cold launch must offer Google again; only an
+ * unfinished pending cleanup ([signOutPending]) waits for the next launch.
+ */
+fun canAutoOfferColdStartGoogleSignIn(
+    claimAvailable: Boolean,
+    capabilitySettled: Boolean,
+    blockingModal: Boolean,
+    connectAllowed: Boolean,
+    signInAllowed: Boolean,
+    linked: Boolean,
+    signedIn: Boolean,
+    signOutPending: Boolean,
+    pickerAvailable: Boolean,
+    online: Boolean,
+): Boolean = claimAvailable && capabilitySettled && !blockingModal && connectAllowed && signInAllowed &&
+    !linked && !signedIn && !signOutPending && pickerAvailable && online
 
 /** Dialog state of the single unified Google/YouTube sign-in coordinator on device A. */
 internal sealed interface SignInDialogState {
@@ -154,7 +175,14 @@ internal fun linkEndedMessage(reason: String?): String = when (reason?.trim()?.l
     else -> tr("Не удалось завершить вход", "Could not complete sign-in")
 }
 
-/** Maps a receive failure to a fixed localized message; raw host/exception text never reaches the UI. */
+/** A receive failure after local cookie persistence where broker/peer confirmation was not completed. */
+internal fun isConfirmationLost(error: Throwable?): Boolean =
+    (error as? win.milmanart.xmusic.connect.ConnectException)?.code == "confirmation_lost"
+
+internal fun confirmationLostToastText(): String =
+    tr("Сессия сохранена, но подтверждение не получено", "Session saved, but confirmation was not received")
+
+/** Maps a receive failure to a fixed localized message; raw host/exception text never reaches the UI. *//** Maps a receive failure to a fixed localized message; raw host/exception text never reaches the UI. */
 internal fun safeReceiveErrorMessage(error: Throwable?): String {
     val raw = error?.message?.trim().orEmpty()
     val known = setOf(
@@ -533,6 +561,7 @@ internal fun AutoLinkShareDialog(
     onDecline: () -> Unit,
     onDone: () -> Unit,
     onCopyText: ((String) -> Unit)? = null,
+    windowVisible: (() -> Boolean)? = null,
 ) {
     val x = LocalX.current
     val langRu = Lang.isRu
@@ -548,28 +577,40 @@ internal fun AutoLinkShareDialog(
     val latestDone by rememberUpdatedState(onDone)
     val latestDecline by rememberUpdatedState(onDecline)
 
+    val latestVisible by rememberUpdatedState(windowVisible)
     LaunchedEffect(done) { if (done) latestDone() }
-    LaunchedEffect(matches, uri, matrix, ref) {
-        if (matches && uri != null && matrix != null && ref != null && markedRid != prompt.rid) {
-            markedRid = prompt.rid
-            latestMark(prompt.rid, ref)
-        }
-    }
-    LaunchedEffect(prompt.rid) { markedRid = null }
-
     val remaining = if (matches) offer.remainingSec.coerceAtLeast(0) else 0
     val requester = prompt.fromName.trim().takeIf { it.isNotEmpty() }
         ?: tr("новом устройстве", "new device")
     val platformLabel = platformDisplayName(prompt.platform)
     val expired = matches && uri == null && !sent && !done && error == null && remaining <= 0
     val showQr = matches && uri != null && matrix != null && !sent && !done && error == null
+    // Once the requester pulled the sealed session, declining is no longer allowed: wait for ACK/expiry/disconnect.
+    val sentWaiting = sent && !done && error == null
+    // Acknowledge `link.shown` only once the matching QR branch is actually composed/drawn and the hosting
+    // window/activity is visible. A hidden/minimized window waits instead of telling A to open a scanner.
+    LaunchedEffect(showQr, matrix, ref, prompt.rid, markedRid) {
+        if (!showQr || matrix == null || ref == null || markedRid == prompt.rid) return@LaunchedEffect
+        while (true) {
+            if (latestVisible?.invoke() != false) {
+                withFrameNanos { }
+                if (markedRid != prompt.rid) {
+                    markedRid = prompt.rid
+                    latestMark(prompt.rid, ref)
+                }
+                break
+            }
+            delay(50L)
+        }
+    }
+    LaunchedEffect(prompt.rid) { markedRid = null }
 
-    Dialog(onDismissRequest = { latestDecline() }) {
+    Dialog(onDismissRequest = { if (!sentWaiting) latestDecline() }) {
         Column(
             Modifier.widthIn(max = 460.dp).fillMaxWidth()
                 .onPreviewKeyEvent { event ->
                     if (event.type == KeyEventType.KeyDown && event.key == Key.Escape) {
-                        latestDecline()
+                        if (!sentWaiting) latestDecline()
                         true
                     } else false
                 }
@@ -583,7 +624,9 @@ internal fun AutoLinkShareDialog(
                     style = t(18, FontWeight.SemiBold),
                     modifier = Modifier.weight(1f),
                 )
-                IconBtn(XIcons.Close, tr("Закрыть", "Close"), size = 44.dp, iconSize = 20.dp, onClick = { latestDecline() })
+                if (!sentWaiting) {
+                    IconBtn(XIcons.Close, tr("Закрыть", "Close"), size = 44.dp, iconSize = 20.dp, onClick = { latestDecline() })
+                }
             }
             Spacer(Modifier.height(4.dp))
             Text(
@@ -691,12 +734,14 @@ internal fun AutoLinkShareDialog(
                 ) { onCopyText(uri) }
                 Spacer(Modifier.height(8.dp))
             }
-            Btn(
-                tr("Отклонить", "Decline"),
-                null,
-                primary = false,
-                modifier = Modifier.fillMaxWidth().testTag("share-link-decline"),
-            ) { onDecline() }
+            if (!sentWaiting) {
+                Btn(
+                    tr("Отклонить", "Decline"),
+                    null,
+                    primary = false,
+                    modifier = Modifier.fillMaxWidth().testTag("share-link-decline"),
+                ) { onDecline() }
+            }
         }
     }
 }

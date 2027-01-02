@@ -85,6 +85,7 @@ fun ConnectSettingsCard(
     onOpenLinkByQr: (() -> Unit)? = null,
     onOpenShareLinkQr: (() -> Unit)? = null,
     onSignIn: (() -> Unit)? = null,
+    onSignOut: (suspend () -> Result<Unit>)? = null,
     onAccountDeletionDialogChange: ((Boolean) -> Unit)? = null,
     onToast: (String) -> Unit,
     focusHost: FocusHostUi = FocusHostUi(),
@@ -129,6 +130,32 @@ fun ConnectSettingsCard(
         else -> tr("Это устройство не привязано к синхронизации устройств", "This device is not linked to device sync")
     }
 
+    val mobileSignOutAction: (suspend () -> Result<Unit>)? = if (desktopMode) null else {
+        onSignOut ?: if (anySigned) {
+            ({
+                var failed = false
+                try {
+                    onYouTubeSignOut?.invoke()
+                } catch (ce: kotlinx.coroutines.CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    failed = true
+                }
+                try {
+                    connect.signOut()
+                } catch (ce: kotlinx.coroutines.CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    failed = true
+                }
+                if (failed || connect.ui.value.signOutPending) {
+                    Result.failure(IllegalStateException("sign-out failed"))
+                } else {
+                    Result.success(Unit)
+                }
+            })
+        } else null
+    }
     Card(tr("Аккаунт", "Account")) {
         if (connectUiAllowed) {
             StatusLine(connectStatusText)
@@ -236,13 +263,20 @@ fun ConnectSettingsCard(
                 connectUi = ui,
                 state = signInState ?: FeatureState.Unknown,
                 onToast = onToast,
+                onSignOut = onSignOut,
             )
         }
         val managementVisible = if (desktopMode) ui.linked else anySigned
         if (managementVisible) {
             Spacer(Modifier.height(10.dp))
-            if (!desktopMode) {
-                Btn(tr("Выйти", "Sign out"), null, primary = false, enabled = !busy) {
+            if (!desktopMode && mobileSignOutAction != null) {
+                Btn(
+                    tr("Выйти из аккаунта", "Sign out"),
+                    null,
+                    primary = false,
+                    enabled = !busy,
+                    modifier = Modifier.testTag("account-sign-out"),
+                ) {
                     scope.launch {
                         busy = true
                         try {
@@ -250,12 +284,16 @@ fun ConnectSettingsCard(
                                 put("linked", ui.linked)
                                 put("ytSignedIn", ytSignedIn)
                             })
-                            // Explicit sign-out always invalidates pending Connect auth generation and manual unlink,
-                            // even when the Connect UI is not linked yet (e.g. a Google OIDC login is in flight).
-                            connect.signOut()
-                            onYouTubeSignOut?.invoke()
-                            if (connect.ui.value.signOutPending) {
-                                onToast(
+                            val result = try {
+                                mobileSignOutAction()
+                            } catch (ce: kotlinx.coroutines.CancellationException) {
+                                throw ce
+                            } catch (t: Throwable) {
+                                Result.failure(t)
+                            }
+                            when {
+                                result.isSuccess -> onToast(tr("Вы вышли", "You're signed out"))
+                                connect.ui.value.signOutPending -> onToast(
                                     if (connect.ui.value.signOutPendingDurable) {
                                         tr(
                                             "Вы вышли, но сохранённые данные не удалось удалить — повторим при следующем запуске",
@@ -268,8 +306,7 @@ fun ConnectSettingsCard(
                                         )
                                     },
                                 )
-                            } else {
-                                onToast(tr("Вы вышли", "You're signed out"))
+                                else -> onToast(tr("Не удалось завершить выход", "Could not complete sign-out"))
                             }
                         } finally {
                             busy = false
@@ -824,6 +861,7 @@ internal fun connectErrorText(error: Throwable, langRu: Boolean): String {
         "link_unavailable" -> if (langRu) "На другом устройстве сейчас нельзя войти" else "Sign-in is unavailable on the other device right now"
         "link_busy" -> if (langRu) "Запрос на вход уже выполняется" else "A sign-in request is already in progress"
         "link_stale" -> if (langRu) "Запрос устарел — попробуйте ещё раз" else "The request expired — try again"
+        "link_not_ready" -> if (langRu) "Не удалось подготовить запрос — попробуйте ещё раз" else "Could not prepare the request — try again"
         "link_declined" -> if (langRu) "Вход отклонён на другом устройстве" else "Sign-in was declined on the other device"
         "unsupported", "unknown_type" -> if (langRu) {
             "Автоматический вход недоступен на этом сервере — используйте QR вручную"

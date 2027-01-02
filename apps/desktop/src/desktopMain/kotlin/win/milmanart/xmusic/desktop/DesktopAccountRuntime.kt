@@ -162,8 +162,12 @@ internal class DesktopAccountRuntime(
     private val qrOps = Channel<suspend () -> Unit>(Channel.UNLIMITED)
     /** Serializes QR authorization reads/invalidation; never held across slow cookie/browser work. */
     private val qrAdmissionLock = Any()
-    private val qrToken = AtomicLong(0L)
-    private var qrAuthorizationEpoch = 0L
+    private val manualQrToken = AtomicLong(0L)
+    private val autoQrToken = AtomicLong(0L)
+    private var manualQrEpoch = 0L
+    private var autoQrEpoch = 0L
+    private var activeAutoRid: String? = null
+    private val linkModalBusyFlow = MutableStateFlow(false)
 
     private val connectUiFlow: StateFlow<ConnectUi> = connect?.ui ?: MutableStateFlow(ConnectUi())
     private val connectTicketFlow: StateFlow<Any?> = connect?.syncSession ?: MutableStateFlow<Any?>(null)
@@ -198,8 +202,9 @@ internal class DesktopAccountRuntime(
                 val prompt = ui.incomingLinkPrompt
                 if (prompt == null) {
                     if (activePromptRid != null) {
+                        val oldRid = activePromptRid
                         activePromptRid = null
-                        if (host?.ui?.value?.linkId != null) cancelQr()
+                        cancelAutomaticQr(oldRid)
                     }
                 } else if (prompt.rid != activePromptRid) {
                     activePromptRid = prompt.rid
@@ -217,7 +222,8 @@ internal class DesktopAccountRuntime(
                 yt.signedIn,
                 connectUiFlow,
                 connectTicketFlow,
-            ) { authState, ytSigned, ui, ticket ->
+                linkModalBusyFlow,
+            ) { authState, ytSigned, ui, ticket, modalBusy ->
                 HostGuard(
                     signedIn = authState.signedIn && ytSigned,
                     linked = ui.linked,
@@ -225,12 +231,14 @@ internal class DesktopAccountRuntime(
                     deviceId = ui.deviceId,
                     accountId = ui.accountId,
                     ticketIdentity = ticket?.let { System.identityHashCode(it) },
+                    modalBusy = modalBusy,
                 )
             }.distinctUntilChanged().collect { guard ->
                 val prev = previous
                 previous = guard
                 val h = host ?: return@collect
-                val eligible = guard.signedIn && guard.linked && guard.ready && !guard.deviceId.isNullOrBlank()
+                val eligible = guard.signedIn && guard.linked && guard.ready && !guard.deviceId.isNullOrBlank() &&
+                    !guard.modalBusy
                 connect?.setLinkOfferEligible(eligible)
                 val active = h.ui.value.uri != null || h.ui.value.sent
                 val becameInvalid = !guard.signedIn || !guard.linked || !guard.ready || guard.deviceId.isNullOrBlank()
@@ -240,6 +248,7 @@ internal class DesktopAccountRuntime(
                         prev.accountId != guard.accountId
                     )
                 if (active && (becameInvalid || identityChanged)) h.cancel()
+                if (guard.modalBusy && h.ui.value.linkId != null) h.cancelAutomaticOffer()
             }
         }
     }
@@ -251,7 +260,13 @@ internal class DesktopAccountRuntime(
         val deviceId: String?,
         val accountId: String?,
         val ticketIdentity: Int?,
+        val modalBusy: Boolean,
     )
+
+    /** Competing modal state (Focus/update/account-delete/pair-confirm/sign-in) pauses new automatic offers only. */
+    fun setLinkModalBusy(busy: Boolean) {
+        linkModalBusyFlow.value = busy
+    }
 
     /** Called by the desktop host to restore/show the main window when an automatic link prompt arrives. */
     @Volatile
@@ -583,22 +598,41 @@ internal class DesktopAccountRuntime(
         }
     }
 
-    private fun enqueueQr(block: suspend (() -> Boolean, () -> Boolean) -> Unit) {
+    private fun enqueueQr(auto: Boolean, block: suspend (() -> Boolean, () -> Boolean) -> Unit) {
         val token: Long
         val epoch: Long
         synchronized(qrAdmissionLock) {
             if (closed) return
-            token = qrToken.incrementAndGet()
-            epoch = qrAuthorizationEpoch
+            if (auto) {
+                autoQrToken.incrementAndGet()
+                autoQrEpoch += 1
+                epoch = autoQrEpoch
+                token = autoQrToken.get()
+                // A newer automatic offer supersedes any pending manual publication; a scoped manual cancel below
+                // must not invalidate this automatic epoch.
+                manualQrToken.incrementAndGet()
+                manualQrEpoch += 1
+            } else {
+                manualQrToken.incrementAndGet()
+                manualQrEpoch += 1
+                epoch = manualQrEpoch
+                token = manualQrToken.get()
+                // Opening a manual dialog supersedes a pending automatic publication/offer.
+                autoQrToken.incrementAndGet()
+                autoQrEpoch += 1
+                activeAutoRid = null
+            }
         }
         val authorizePublication = {
             synchronized(qrAdmissionLock) {
-                !closed && qrToken.get() == token && qrAuthorizationEpoch == epoch
+                if (closed || epoch < 0) false
+                else if (auto) autoQrToken.get() == token && autoQrEpoch == epoch
+                else manualQrToken.get() == token && manualQrEpoch == epoch
             }
         }
         val authorizeOffer = {
             synchronized(qrAdmissionLock) {
-                !closed && qrAuthorizationEpoch == epoch
+                if (closed) false else if (auto) autoQrEpoch == epoch else manualQrEpoch == epoch
             }
         }
         qrOps.trySend {
@@ -608,30 +642,56 @@ internal class DesktopAccountRuntime(
 
     /** Starts/refreshes the PC -> phone QR offer; reading the protected cookie store happens on IO. */
     fun showQr() {
-        enqueueQr { authorizePublication, authorizeOffer ->
+        enqueueQr(auto = false) { authorizePublication, authorizeOffer ->
             host?.showAuthorized(authorizePublication, authorizeOffer)
         }
     }
 
     fun refreshQr() {
-        enqueueQr { authorizePublication, authorizeOffer ->
+        enqueueQr(auto = false) { authorizePublication, authorizeOffer ->
             host?.showAuthorized(authorizePublication, authorizeOffer)
         }
     }
 
     /** Starts an automatic targeted offer for an incoming broker link prompt (no manual click on B). */
     fun showAutomaticQr(rid: String, fromDeviceId: String, expiresTs: Long) {
-        enqueueQr { authorizePublication, authorizeOffer ->
+        synchronized(qrAdmissionLock) {
+            if (!closed) activeAutoRid = rid
+        }
+        enqueueQr(auto = true) { authorizePublication, authorizeOffer ->
             host?.showAutomatic(rid, fromDeviceId, expiresTs, authorizePublication, authorizeOffer)
         }
     }
 
-    fun cancelQr() {
-        // Revoke authorization synchronously under the admission lock, then cancel the host offer under its own
-        // admission lock so no delivery can enqueue after the UI closed, even while the QR consumer is stalled.
+    /** Cancels only the manual QR publication/offer; a newer automatic prompt offer is left untouched. */
+    fun cancelManualQr() {
         synchronized(qrAdmissionLock) {
-            qrToken.incrementAndGet()
-            qrAuthorizationEpoch += 1
+            manualQrToken.incrementAndGet()
+            manualQrEpoch += 1
+        }
+        runCatching { host?.cancelManualOffer() }
+    }
+
+    /** Cancels the current automatic offer (optionally only [rid]); never interrupts a newer RID or manual offer. */
+    fun cancelAutomaticQr(rid: String? = null) {
+        synchronized(qrAdmissionLock) {
+            if (rid != null && activeAutoRid != null && activeAutoRid != rid) return
+            if (rid != null && activeAutoRid == null && host?.ui?.value?.linkId?.let { it != rid } == true) return
+            if (rid == null || activeAutoRid == rid) activeAutoRid = null
+            autoQrToken.incrementAndGet()
+            autoQrEpoch += 1
+        }
+        runCatching { host?.cancelAutomaticOffer(rid) }
+    }
+
+    /** Full cancel for sign-out/teardown: revokes both manual and automatic work and clears whatever is shown. */
+    fun cancelQr() {
+        synchronized(qrAdmissionLock) {
+            manualQrToken.incrementAndGet()
+            manualQrEpoch += 1
+            autoQrToken.incrementAndGet()
+            autoQrEpoch += 1
+            activeAutoRid = null
         }
         runCatching { host?.cancel() }
     }
@@ -663,8 +723,11 @@ internal class DesktopAccountRuntime(
             runCatching { connect?.setLinkOfferEligible(false) }
             synchronized(qrAdmissionLock) {
                 closed = true
-                qrToken.incrementAndGet()
-                qrAuthorizationEpoch += 1
+                manualQrToken.incrementAndGet()
+                manualQrEpoch += 1
+                autoQrToken.incrementAndGet()
+                autoQrEpoch += 1
+                activeAutoRid = null
             }
             qrOps.close()
             val priorOidc = synchronized(oidcRegistrationLock) {

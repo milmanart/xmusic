@@ -502,6 +502,93 @@ class AdbTester:
         if mismatched:
             raise RuntimeError(f"Cookie probe line mismatched {mismatched}: {line}")
 
+    def _wait_log_lines(self, markers: list[str], timeout_s: int, name: str) -> str:
+        deadline = time.time() + timeout_s
+        last = ""
+        while time.time() < deadline:
+            last = self.run("logcat", "-d", "-v", "threadtime", timeout=30, check=False)
+            if all(marker in last for marker in markers):
+                (self.out_dir / f"logcat-{name}.txt").write_text(last, encoding="utf-8")
+                return last
+            time.sleep(0.75)
+        (self.out_dir / f"logcat-{name}-timeout.txt").write_text(last, encoding="utf-8")
+        raise RuntimeError(
+            f"Log markers not found {markers} within {timeout_s}s; logcat tail: {last[-2500:]!r}"
+        )
+
+    @staticmethod
+    def _playback_log_lines(logcat: str) -> list[str]:
+        keep = []
+        for line in logcat.splitlines():
+            if "xmusic" not in line and "xcore" not in line:
+                continue
+            if any(token in line for token in (
+                "playback_probe:", "first audio", "stream_fatal", "xcore:", "audio device error",
+            )):
+                keep.append(line.strip())
+        return keep
+
+    def start_playback_probe(self, mode: str) -> None:
+        self.run("logcat", "-c", check=False)
+        out = self.shell(
+            "am", "start", "-n", ACTIVITY, "--es", "playback_probe", mode,
+            timeout=90, check=False,
+        )
+        self.log("Playback probe launch: " + " | ".join(line.strip() for line in out.splitlines() if line.strip()))
+
+    def run_local_playback_smoke(self) -> None:
+        """Deterministic playback smoke: real Player + StreamLoader + xcore JNI + output device."""
+        self.log("Playback smoke (local WebM/Opus fixture): Player + xcore JNI must render audio frames")
+        self.stop_package_and_assert()
+        self.start_playback_probe("local")
+        logcat = self._wait_log_lines(["playback_probe: done mode=local"], timeout_s=50, name="playback-local")
+        self.assert_process_alive()
+        for line in self._playback_log_lines(logcat):
+            self.log("  " + line)
+        if "stream_fatal local" in logcat:
+            raise RuntimeError("Local playback fixture failed with stream_fatal")
+        if "first audio local:" not in logcat:
+            raise RuntimeError("Local playback fixture did not reach first audio within the probe window")
+        if "audio device error" in logcat:
+            raise RuntimeError("Local playback reported an audio device error")
+        match = re.search(
+            r"playback_probe: state2 load=(\S+) playing=(\S+) err=(\S+) pos=(\d+)", logcat,
+        )
+        if not match:
+            raise RuntimeError("Local playback probe did not log its final state")
+        if match.group(2) != "true" or int(match.group(4)) <= 0:
+            raise RuntimeError(
+                f"Local playback did not advance (playing={match.group(2)}, pos={match.group(4)})"
+            )
+        self.log(
+            f"Playback smoke PASS: local fixture rendered audio, playing={match.group(2)}, pos={match.group(4)} ms"
+        )
+        self.stop_package_and_assert()
+
+    def run_network_playback_probe(self, video_id: str = "dQw4w9WgXcQ") -> None:
+        """Network playback probe against YouTube for diagnostics; gates the stream/decode path when resolution works."""
+        self.log(f"Playback probe (network): resolving and playing {video_id} through the production path")
+        self.stop_package_and_assert()
+        self.start_playback_probe(video_id)
+        logcat = self._wait_log_lines(["playback_probe: done"], timeout_s=80, name="playback-network")
+        self.assert_process_alive()
+        lines = self._playback_log_lines(logcat)
+        (self.out_dir / "playback-network.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        for line in lines:
+            self.log("  " + line)
+        if "playback_probe: resolve_ok" in logcat:
+            if f"stream_fatal {video_id}" in logcat:
+                raise RuntimeError("Network playback probe resolved a stream but playback failed")
+            if f"first audio {video_id}:" not in logcat:
+                raise RuntimeError("Network playback probe resolved a stream but no audio frames were rendered")
+            self.log("Playback probe PASS: network stream rendered audio frames")
+        else:
+            self.log(
+                "WARNING: network playback probe did not resolve on the emulator network; "
+                "see playback-network.txt (local fixture smoke already verified the playback pipeline)"
+            )
+        self.stop_package_and_assert()
+
     def stop_package_and_assert(self) -> None:
         self.shell("am", "force-stop", PACKAGE, timeout=30)
         deadline = time.time() + 10.0
@@ -625,6 +712,8 @@ class AdbTester:
         self.write_summary()
         self.wait_for_boot()
         self.install()
+        self.run_local_playback_smoke()
+        self.run_network_playback_probe()
         self.verify_webview_cookie_cleanup()
         self.launch()
         self.check_focus("launch")

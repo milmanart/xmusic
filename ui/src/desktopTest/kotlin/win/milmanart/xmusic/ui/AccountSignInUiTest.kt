@@ -20,6 +20,7 @@ import androidx.compose.ui.text.font.FontFamily
 import java.util.Base64
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import win.milmanart.xmusic.Lang
@@ -296,4 +297,32 @@ private fun AccountTestTheme(content: @androidx.compose.runtime.Composable () ->
             content = content,
         )
     }
+    @Test
+    fun coldStartGoogleOfferPredicateMatchesPostLogoutAndGuardRules() {
+        fun allowed(
+            claimAvailable: Boolean = true,
+            capabilitySettled: Boolean = true,
+            blockingModal: Boolean = false,
+            connectAllowed: Boolean = true,
+            signInAllowed: Boolean = true,
+            linked: Boolean = false,
+            signedIn: Boolean = false,
+            signOutPending: Boolean = false,
+            pickerAvailable: Boolean = true,
+            online: Boolean = true,
+        ) = canAutoOfferColdStartGoogleSignIn(
+            claimAvailable, capabilitySettled, blockingModal, connectAllowed, signInAllowed,
+            linked, signedIn, signOutPending, pickerAvailable, online,
+        )
+        // Successful logout leaves linked=false / signedIn=false / signOutPending=false (manual.unlink is ignored).
+        assertTrue(allowed(), "next cold launch after logout must offer Google again")
+        assertFalse(allowed(claimAvailable = false), "one process-scoped latch per cold launch")
+        assertFalse(allowed(capabilitySettled = false), "unknown/probing capabilities must not consume the latch")
+        assertFalse(allowed(blockingModal = true), "Focus/update/account-deletion modal defers the offer")
+        assertFalse(allowed(connectAllowed = false) || allowed(signInAllowed = false), "capabilities gate the offer")
+        assertFalse(allowed(linked = true) || allowed(signedIn = true), "already signed-in devices never auto-offer")
+        assertFalse(allowed(signOutPending = true), "unfinished sign-out cleanup waits")
+        assertFalse(allowed(pickerAvailable = false) || allowed(online = false), "picker/network required")
+    }
+
 }

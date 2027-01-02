@@ -369,7 +369,9 @@ class DesktopAccountUiTest {
             onNodeWithTag("yt-receive").assertDoesNotExist()
             onNodeWithTag("yt-send").assertDoesNotExist()
 
-            val signOut = onNodeWithText("Выйти из YouTube Music")
+            onAllNodesWithText("Выйти из YouTube Music").assertCountEquals(0)
+            onAllNodesWithText("Выйти из Connect и YouTube Music").assertCountEquals(0)
+            val signOut = onNodeWithTag("account-sign-out")
             signOut.assertIsDisplayed().performClick()
             waitForIdle()
             assertEquals(1, signOutCalls)
@@ -1054,19 +1056,22 @@ class DesktopAccountUiTest {
             }
             waitForIdle()
 
-            // One combined exit button owned by DesktopAccountControls; the legacy generic sign-out is gone.
+            // One unified explicit account sign-out button with a stable test tag; old split labels are gone.
             onAllNodesWithText("Выйти").assertCountEquals(0)
-            val button = onNodeWithText("Выйти из Connect и YouTube Music")
+            onAllNodesWithText("Выйти из Connect и YouTube Music").assertCountEquals(0)
+            onAllNodesWithText("Выйти из YouTube Music").assertCountEquals(0)
+            onAllNodesWithText("Выйти из аккаунта").assertCountEquals(1)
+            val button = onNodeWithTag("account-sign-out")
             button.assertIsDisplayed().performClick()
             button.performClick()
             waitForIdle()
             assertEquals(1, ownerCalls)
             assertEquals(0, legacySignOutCalls)
-            onNodeWithText("Выйти из Connect и YouTube Music").assertIsNotEnabled()
+            onNodeWithTag("account-sign-out").assertIsNotEnabled()
             assertTrue(toasts.isEmpty(), "no success toast before the owner confirms")
             runOnUiThread { account = account.copy(sessionGeneration = account.sessionGeneration + 1) }
             waitForIdle()
-            onNodeWithText("Выйти из Connect и YouTube Music").assertIsNotEnabled()
+            onNodeWithTag("account-sign-out").assertIsNotEnabled()
             assertTrue(toasts.isEmpty())
 
             deferred.complete(Result.failure(RuntimeException("boom")))
@@ -1076,7 +1081,7 @@ class DesktopAccountUiTest {
             assertTrue("Вы вышли" !in toasts)
 
             deferred = CompletableDeferred()
-            onNodeWithText("Выйти из Connect и YouTube Music").assertIsEnabled().performClick()
+            onNodeWithTag("account-sign-out").assertIsEnabled().performClick()
             waitForIdle()
             assertEquals(2, ownerCalls)
             assertTrue(toasts.size == 1)
@@ -1085,6 +1090,127 @@ class DesktopAccountUiTest {
             assertEquals(2, ownerCalls)
             assertEquals(listOf("Не удалось завершить выход", "Вы вышли"), toasts)
             assertEquals(0, legacySignOutCalls)
+        } finally {
+            connect.close()
+            http.close()
+            Lang.set(previous)
+        }
+    }
+    @Test
+    fun appFullSignOutInvokesOwnerAndReturnsGuestMode() = runDesktopComposeUiTest(width = 900, height = 1600) {
+        val previous = Lang.current
+        Lang.set("ru")
+        val http = HttpClient()
+        val prefs = AccountPrefs()
+        val connect = testConnectClient(http, prefs)
+        val player = testPlayer()
+        try {
+            var ownerCalls = 0
+            val accountState = mutableStateOf(
+                DesktopAccountUi(signedIn = true, account = YouTubeAccountInfo("User")),
+            )
+            accountState.value = accountState.value.copy(
+                onSignOutAll = {
+                    ownerCalls++
+                    accountState.value = accountState.value.copy(signedIn = false)
+                    Result.success(Unit)
+                },
+            )
+            val registry = CapabilityRegistry(
+                mapOf(
+                    FeatureKey.CONNECT_SYNC to FeatureState.Ready("connect"),
+                    FeatureKey.YOUTUBE_SIGN_IN to FeatureState.Ready("youtube-auth"),
+                ),
+            )
+            setContent {
+                App(
+                    yt = InnerTube(http),
+                    player = player,
+                    prefs = prefs,
+                    version = "0.3.test",
+                    connect = connect,
+                    onGoogleSignIn = { Result.failure(IllegalStateException("offline")) },
+                    capabilities = registry,
+                    initialPage = Page.SETTINGS,
+                    desktop = DesktopUiBindings(
+                        audio = DesktopAudioUi(),
+                        account = accountState.value,
+                        hotkeys = null,
+                        quality = Quality.AUTO,
+                        onQualityChange = {},
+                        onOpenExternalLink = {},
+                        onThemeChanged = {},
+                    ),
+                )
+            }
+            waitForIdle()
+            onNodeWithTag("account-sign-out").assertIsDisplayed()
+            onNodeWithTag("account-signin").assertDoesNotExist()
+            onNodeWithTag("account-sign-out").performClick()
+            waitForIdle()
+            waitUntil(timeoutMillis = 5_000) { ownerCalls == 1 }
+            onNodeWithTag("account-sign-out").assertDoesNotExist()
+            onNodeWithTag("account-signin").assertIsDisplayed()
+            onNodeWithText("Вы вышли").assertExists()
+        } finally {
+            kotlinx.coroutines.runBlocking { player.shutdown() }
+            connect.close()
+            http.close()
+            Lang.set(previous)
+        }
+    }
+
+    @Test
+    fun mobileSignOutIsExplicitTaggedAndRestoresUnifiedSignInAction() = runDesktopComposeUiTest(width = 900, height = 1600) {
+        val previous = Lang.current
+        Lang.set("ru")
+        val http = HttpClient()
+        val connect = testConnectClient(http, AccountPrefs())
+        try {
+            var ui by mutableStateOf(ConnectUi(linked = true, ready = true, deviceId = "phone-1"))
+            var ytSignedIn by mutableStateOf(true)
+            var signInClicks = 0
+            var signOutClicks = 0
+            val toasts = mutableListOf<String>()
+            val capabilities = CapabilitySnapshot(
+                mapOf(
+                    FeatureKey.CONNECT_SYNC to FeatureState.Ready("connect"),
+                    FeatureKey.YOUTUBE_SIGN_IN to FeatureState.Ready("youtube-auth"),
+                ),
+            )
+            setContent {
+                AccountTestTheme {
+                    ConnectSettingsCard(
+                        ui = ui,
+                        connect = connect,
+                        onGoogleSignIn = { Result.failure(IllegalStateException("picker")) },
+                        ytSignedIn = ytSignedIn,
+                        onSignIn = { signInClicks++ },
+                        onSignOut = {
+                            signOutClicks++
+                            ui = ConnectUi()
+                            ytSignedIn = false
+                            Result.success(Unit)
+                        },
+                        onToast = { toasts.add(it) },
+                        capabilities = capabilities,
+                    )
+                }
+            }
+            waitForIdle()
+            onAllNodesWithText("Выйти").assertCountEquals(0)
+            onNodeWithTag("account-sign-out").assertIsDisplayed()
+            onNodeWithText("Выйти из аккаунта").assertIsDisplayed()
+            onNodeWithTag("account-sign-in-not-yet").assertDoesNotExist()
+            onNodeWithTag("account-sign-out").performClick()
+            waitForIdle()
+            assertEquals(1, signOutClicks)
+            assertEquals(listOf("Вы вышли"), toasts)
+            // Guest mode returns: sign-out disappears and the single unified sign-in action is available again.
+            onNodeWithTag("account-sign-out").assertDoesNotExist()
+            onNodeWithTag("account-signin").assertIsDisplayed().performClick()
+            waitForIdle()
+            assertEquals(1, signInClicks)
         } finally {
             connect.close()
             http.close()

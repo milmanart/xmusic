@@ -1021,6 +1021,10 @@ private fun DesktopApplicationContent(
                     onShowYtSyncQr = accounts?.let { a -> { a.showQr() } },
                     onRefreshYtSyncQr = accounts?.let { a -> { a.refreshQr() } },
                     onCloseYtSyncQr = accounts?.let { a -> { a.cancelQr() } },
+                    onCloseManualLinkQr = accounts?.let { a -> { a.cancelManualQr() } },
+                    onCancelAutomaticLinkQr = accounts?.let { a -> { rid: String? -> a.cancelAutomaticQr(rid) } },
+                    onLinkModalBusyChanged = accounts?.let { a -> { busy: Boolean -> a.setLinkModalBusy(busy) } },
+                    windowVisibleForQr = { runCatching { composeWindowRef.isVisible && !composeWindowRef.isMinimized }.getOrDefault(false) },
                     onShowAutomaticLinkQr = accounts?.let {
                         {
                             _: String, _: String, _: Long ->

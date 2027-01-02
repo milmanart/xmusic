@@ -512,7 +512,7 @@ open class InnerTube(
     }
 
     /** The home feed and its original filter chips, for either the signed-in or guest session. */
-    suspend fun home(personalized: Boolean, filter: HomeFilter? = null): HomeFeed = withContext(Dispatchers.Default) {
+    open suspend fun home(personalized: Boolean, filter: HomeFilter? = null): HomeFeed = withContext(Dispatchers.Default) {
         val r = remix("browse", authenticated = personalized) {
             put("browseId", "FEmusic_home")
             filter?.let { put("params", it.params) }

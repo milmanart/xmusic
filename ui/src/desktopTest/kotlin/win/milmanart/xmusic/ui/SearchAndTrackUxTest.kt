@@ -39,6 +39,7 @@ import androidx.compose.ui.test.runDesktopComposeUiTest
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import io.ktor.client.HttpClient
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -53,6 +54,7 @@ import win.milmanart.xmusic.innertube.HomeFeed
 import win.milmanart.xmusic.innertube.HomeFilter
 import win.milmanart.xmusic.innertube.InnerTube
 import win.milmanart.xmusic.innertube.SearchResults
+import win.milmanart.xmusic.innertube.Shelf
 import win.milmanart.xmusic.innertube.Song
 import win.milmanart.xmusic.innertube.Tile
 import win.milmanart.xmusic.innertube.TrackMedia
@@ -410,6 +412,152 @@ class SearchAndTrackUxTest {
             assertEquals("ses-1", impressions.first().first)
         } finally {
             http.close()
+            Lang.set(previous)
+        }
+    }
+    private class FakeHomeTube : InnerTube(HttpClient().apply { close() }) {
+        val calls = mutableListOf<Boolean>()
+        var fail = false
+        var gate: CompletableDeferred<Unit>? = null
+        override suspend fun home(personalized: Boolean, filter: HomeFilter?): HomeFeed {
+            calls.add(personalized)
+            gate?.await()
+            if (fail) throw IllegalStateException("personal home unavailable")
+            val title = if (personalized) "Personal Mix" else "Public Mix"
+            return HomeFeed(
+                shelves = listOf(
+                    Shelf(
+                        title = if (personalized) "For you" else "Public",
+                        tiles = listOf(Tile(Tile.Kind.PLAYLIST, "pl-$personalized", title, "sub", null)),
+                    ),
+                ),
+                filters = emptyList(),
+                continuation = null,
+                visitor = null,
+            )
+        }
+    }
+
+    private fun publicHomeFeed(): HomeFeed = HomeFeed(
+        shelves = listOf(
+            Shelf("Public", listOf(Tile(Tile.Kind.PLAYLIST, "pl-public", "Public Mix", "sub", null))),
+        ),
+        filters = emptyList(),
+        continuation = null,
+        visitor = null,
+    )
+
+    @Test
+    fun signedInHomeLoadsPersonalizedAndNeverShowsCachedPublicFeed() = runDesktopComposeUiTest(width = 1000, height = 1200) {
+        val previous = Lang.current
+        Lang.set("en")
+        try {
+            val tube = FakeHomeTube().apply { setCookie("SAPISID=1; __Secure-3PAPISID=2") }
+            val gate = CompletableDeferred<Unit>()
+            tube.gate = gate
+            val cache = PageCache().apply { publicHome = publicHomeFeed() }
+            setContent {
+                TestTheme {
+                    CompositionLocalProvider(
+                        LocalChrome provides ChromeState(),
+                        LocalWindowLayout provides WindowLayout.EXPANDED,
+                    ) {
+                        HomePage(cache = cache, yt = tube, ytSignedIn = true, open = {}, onPlay = {})
+                    }
+                }
+            }
+            waitUntil(timeoutMillis = 5_000) { tube.calls.isNotEmpty() }
+            assertEquals(listOf(true), tube.calls, "signed-in home must request only personalized=true")
+            onNodeWithTag("home-loading").assertIsDisplayed()
+            onAllNodesWithText("Public Mix").assertCountEquals(0)
+            gate.complete(Unit)
+            waitUntil(timeoutMillis = 5_000) { cache.home != null }
+            waitUntil(timeoutMillis = 5_000) {
+                onAllNodesWithText("Personal Mix").fetchSemanticsNodes().isNotEmpty()
+            }
+            onAllNodesWithText("Public Mix").assertCountEquals(0)
+            assertTrue(tube.calls.all { it }, "no public home request while signed in")
+        } finally {
+            Lang.set(previous)
+        }
+    }
+
+    @Test
+    fun personalHomeErrorShowsRetryWithoutSilentPublicFallback() = runDesktopComposeUiTest(width = 1000, height = 1200) {
+        val previous = Lang.current
+        Lang.set("en")
+        try {
+            val tube = FakeHomeTube().apply {
+                setCookie("SAPISID=1; __Secure-3PAPISID=2")
+                fail = true
+            }
+            val cache = PageCache().apply { publicHome = publicHomeFeed() }
+            setContent {
+                TestTheme {
+                    CompositionLocalProvider(
+                        LocalChrome provides ChromeState(),
+                        LocalWindowLayout provides WindowLayout.EXPANDED,
+                    ) {
+                        HomePage(cache = cache, yt = tube, ytSignedIn = true, open = {}, onPlay = {})
+                    }
+                }
+            }
+            waitUntil(timeoutMillis = 5_000) { cache.homeError != null }
+            onNodeWithTag("home-personal-error").assertIsDisplayed()
+            onNodeWithTag("home-personal-retry").assertIsDisplayed()
+            onAllNodesWithText("Public Mix").assertCountEquals(0)
+            tube.fail = false
+            onNodeWithTag("home-personal-retry").performClick()
+            waitUntil(timeoutMillis = 5_000) { cache.home != null && cache.homeError == null }
+            waitUntil(timeoutMillis = 5_000) {
+                onAllNodesWithText("Personal Mix").fetchSemanticsNodes().isNotEmpty()
+            }
+            onAllNodesWithText("Public Mix").assertCountEquals(0)
+            assertTrue(tube.calls.all { it }, "error/retry path never requests public home")
+        } finally {
+            Lang.set(previous)
+        }
+    }
+
+    @Test
+    fun connectLinkedWithoutYoutubeShowsContinueSignInInsteadOfPublicFeed() = runDesktopComposeUiTest(width = 1000, height = 1200) {
+        val previous = Lang.current
+        Lang.set("en")
+        try {
+            val tube = FakeHomeTube()
+            val cache = PageCache().apply { publicHome = publicHomeFeed() }
+            var continueClicks = 0
+            setContent {
+                TestTheme {
+                    CompositionLocalProvider(
+                        LocalChrome provides ChromeState(),
+                        LocalWindowLayout provides WindowLayout.EXPANDED,
+                    ) {
+                        HomePage(
+                            cache = cache,
+                            yt = tube,
+                            ytSignedIn = false,
+                            open = {},
+                            onPlay = {},
+                            connectLinked = true,
+                            onContinueSignIn = { continueClicks++ },
+                        )
+                    }
+                }
+            }
+            waitForIdle()
+            onNodeWithTag("home-continue-youtube-signin").assertIsDisplayed().performClick()
+            waitForIdle()
+            assertEquals(1, continueClicks)
+            onAllNodesWithText("Public Mix").assertCountEquals(0)
+            assertTrue(tube.calls.isEmpty(), "connected-but-no-YouTube state must not load public feed")
+            // Session reset drops cached public/personal feeds and the personal error.
+            cache.homeError = "x"
+            cache.resetForSession()
+            assertEquals(null, cache.home)
+            assertEquals(null, cache.publicHome)
+            assertEquals(null, cache.homeError)
+        } finally {
             Lang.set(previous)
         }
     }

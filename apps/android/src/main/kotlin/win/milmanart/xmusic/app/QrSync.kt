@@ -286,8 +286,28 @@ suspend fun syncYouTubeFromUri(
         if (!saved) {
             throw YtSyncReceiveFailure("save_failed", tr("Не удалось сохранить сессию в хранилище", "Could not save session to storage"))
         }
-        withContext(NonCancellable) {
-            runCatching { app.connect.sendYtSyncAck(payload.deviceId, payload.sid, ok = true, expectedSession = ticket) }
+        val ackSent = app.connect.trySendYtSyncAck(
+            payload.deviceId,
+            payload.sid,
+            ok = true,
+            expectedSession = ticket,
+        )
+        val confirmed = ackSent && (
+            expectedLinkId == null ||
+                app.connect.awaitLinkEnded(expectedLinkId, ticket) == "completed"
+            )
+        if (!confirmed) {
+            // Cookies were persisted locally, but the broker/peer confirmation did not complete. Surface the
+            // distinct saved-locally state instead of claiming a confirmed transfer.
+            return Result.failure(
+                ConnectException(
+                    "confirmation_lost",
+                    tr(
+                        "Сессия сохранена на устройстве, но подтверждение не получено",
+                        "Session saved on this device, but confirmation was not received",
+                    ),
+                )
+            )
         }
         Result.success(Unit)
     } catch (e: CancellationException) {

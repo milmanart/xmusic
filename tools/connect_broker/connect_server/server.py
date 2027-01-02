@@ -71,6 +71,7 @@ LINK_REQUESTS_ACCOUNT, LINK_REQUESTS_DEVICE, LINK_RATE_WINDOW_S = 3, 2, 60.0
 LINK_DECLINE_COOLDOWN_S = 30.0
 LINK_SAVE_GRACE_S = 15.0
 LINK_SAVE_MAX_S = 20.0
+LINK_PEER_WAIT_S = 1.5
 LINK_B_END_REASONS = {"declined", "unavailable", "failed"}
 LINK_ALL_END_REASONS = LINK_B_END_REASONS | {"cancelled"}
 
@@ -1090,13 +1091,41 @@ class Broker:
         if prompt is not None:
             await self.error(conn, mid, "link_busy")
             return
+        # Give an already-online peer a short bounded window to finish its asynchronous link.ready(can_offer=true)
+        # registration. A failed miss must not consume the successful-reservation rate limit.
+        b, err = self._choose_link_peer(live, conn)
+        if b is None and err != "link_no_peer":
+            deadline = time.monotonic() + LINK_PEER_WAIT_S
+            while b is None and err != "link_no_peer" and time.monotonic() < deadline:
+                if not self._conn_current(live, conn) or not conn.link_optin:
+                    await self.error(conn, mid, "link_stale")
+                    return
+                if live.link_prompt is not None:
+                    break
+                await asyncio.sleep(0.05)
+                await self._expire_link_prompts()
+                b, err = self._choose_link_peer(live, conn)
+        if not self._conn_current(live, conn) or not conn.link_optin:
+            await self.error(conn, mid, "link_stale")
+            return
+        prompt = live.link_prompt
+        if prompt is not None:
+            if prompt["a"] is conn and prompt["attempt"] == attempt and prompt["aid"] == live.acc["id"]:
+                await self.send(conn, {"t": "link.queued", "re": mid, "attempt": attempt, "rid": prompt["rid"],
+                                       "to": prompt["b_did"], "expires_ts": prompt["expires_ts"]})
+            else:
+                await self.error(conn, mid, "link_busy")
+            return
+        if attempt <= conn.link_last_attempt:
+            await self.error(conn, mid, "link_stale")
+            return
+        if b is None:
+            await self.error(conn, mid, err)
+            return
+        # Charge the request limits only when a peer is actually selected and a prompt will be reserved.
         if not (self.rl.allow("link_acc:" + live.acc["id"], LINK_REQUESTS_ACCOUNT, LINK_RATE_WINDOW_S)
                 and self.rl.allow("link_dev:" + conn.did, LINK_REQUESTS_DEVICE, LINK_RATE_WINDOW_S)):
             await self.error(conn, mid, "rate_limited")
-            return
-        b, err = self._choose_link_peer(live, conn)
-        if b is None:
-            await self.error(conn, mid, err)
             return
         now = time.monotonic()
         rid = A.new_id("lp")
@@ -1195,6 +1224,11 @@ class Broker:
                 return
             if _str(msg.get("rid"), 64) != prompt["rid"] or not self._conn_current(live, conn):
                 await self.error(conn, mid, "link_stale")
+                return
+            if prompt.get("in_flight") is not None:
+                # Once the requester has started pulling the sealed data, declining is no longer allowed; the
+                # transfer ends only by ACK/completion, session expiry or disconnect.
+                await self.error(conn, mid, "link_busy")
                 return
             taken = self._take_link_prompt(live, prompt, reason)
             await self._ok(conn, mid)
@@ -1956,11 +1990,11 @@ class Broker:
                 if not self._conn_current(live, conn) or prompt.get("a") is not conn:
                     await self.error(conn, mid, "link_stale")
                     return
-                if (not self._conn_current(live, target) or prompt.get("b") is not target or to != prompt.get("b_did")
-                        or not target.link_can_offer):
-                    reason = "unavailable" if not target.link_can_offer else "offline"
-                    taken = self._take_link_prompt(live, prompt, reason)
-                    await self.error(conn, mid, "link_unavailable" if reason == "unavailable" else "device_offline")
+                if (not self._conn_current(live, target) or prompt.get("b") is not target or to != prompt.get("b_did")):
+                    # `can_offer` only gates accepting new prompts; an already-shown offer stays pullable while
+                    # B is still connected (e.g. Android copy-link -> switch to a messenger app -> paste on PC).
+                    taken = self._take_link_prompt(live, prompt, "offline")
+                    await self.error(conn, mid, "device_offline")
                     await self._notify_link_ended(taken)
                     return
                 if prompt.get("in_flight") is not None:

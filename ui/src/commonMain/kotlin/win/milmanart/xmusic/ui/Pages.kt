@@ -165,6 +165,7 @@ class PageCache {
     var searchFilter by mutableStateOf(SearchFilter.ALL)
     var home by mutableStateOf<HomeFeed?>(null)
     var publicHome by mutableStateOf<HomeFeed?>(null)
+    var homeError by mutableStateOf<String?>(null)
     var homeFilter by mutableStateOf<HomeFilter?>(null)
     var filteredHome by mutableStateOf<HomeFeed?>(null)
     var showingDiscovery by mutableStateOf(false)
@@ -188,6 +189,7 @@ class PageCache {
     fun resetForSession() {
         home = null
         publicHome = null
+        homeError = null
         homeFilter = null
         filteredHome = null
         discovery = null
@@ -398,10 +400,14 @@ fun HomePage(cache: PageCache, yt: InnerTube, ytSignedIn: Boolean = false, open:
              onMoodChipsVisible: ((String, List<Pair<String, Int>>) -> Unit)? = null,
              onCandidatesDiscovered: ((List<RecommendationCandidate>) -> Unit)? = null,
              onSongLongPress: ((Song) -> Unit)? = null, onTileLongPress: ((Tile) -> Unit)? = null,
-             onOpenTopic: ((DiscoveryTopic) -> Unit)? = null) {
+             onOpenTopic: ((DiscoveryTopic) -> Unit)? = null,
+             connectLinked: Boolean = false,
+             onContinueSignIn: (() -> Unit)? = null) {
     val personal = if (ytSignedIn) cache.home else null
-    val publicFeed = cache.publicHome
-    val baseFeed = personal ?: publicFeed
+    val needsYoutubeTransfer = connectLinked && !ytSignedIn
+    // A public/guest feed is never used as a stand-in for the user's own account home.
+    val publicFeed = if (!ytSignedIn && !connectLinked) cache.publicHome else null
+    val baseFeed = if (ytSignedIn) personal else publicFeed
     val showingDiscovery = cache.showingDiscovery
     val filter = cache.homeFilter
     val feed = if (filter != null) cache.filteredHome else baseFeed
@@ -409,7 +415,11 @@ fun HomePage(cache: PageCache, yt: InnerTube, ytSignedIn: Boolean = false, open:
     val selected = cache.homeTopic
     val selectedShelves = cache.homeTopicShelves
     val exploreView = cache.exploreView
-    val refreshPublic = rememberCatalogRefresh(Unit, publicFeed != null, enabled = !showingDiscovery) {
+    val refreshPublic = rememberCatalogRefresh(
+        ytSignedIn to connectLinked,
+        publicFeed != null,
+        enabled = !ytSignedIn && !connectLinked && !showingDiscovery,
+    ) {
         cache.publicHome = yt.home(personalized = false)
     }
     val refreshDiscovery = rememberCatalogRefresh(exploreView to ytSignedIn, discovery != null, enabled = showingDiscovery) {
@@ -417,11 +427,26 @@ fun HomePage(cache: PageCache, yt: InnerTube, ytSignedIn: Boolean = false, open:
         if (cache.exploreView == exploreView && yt.signedIn.value == ytSignedIn) cache.discovery = result
     }
     val refreshPersonal = rememberCatalogRefresh(ytSignedIn, personal != null, enabled = ytSignedIn) {
-        val loaded = yt.home(personalized = true)
-        if (yt.signedIn.value) cache.home = loaded
+        try {
+            val loaded = yt.home(personalized = true)
+            if (yt.signedIn.value) {
+                cache.home = loaded
+                cache.homeError = null
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            if (yt.signedIn.value) {
+                cache.homeError = tr(
+                    "Не удалось загрузить персональные рекомендации",
+                    "Could not load personal recommendations",
+                )
+            }
+            throw t
+        }
     }
     val refreshFilter = rememberCatalogRefresh(ytSignedIn to filter, cache.filteredHome != null,
-        enabled = !showingDiscovery && filter != null) {
+        enabled = !showingDiscovery && filter != null && !needsYoutubeTransfer) {
         filter?.let {
             val loaded = yt.home(personalized = ytSignedIn, filter = it)
             if (cache.homeFilter == it && yt.signedIn.value == ytSignedIn) cache.filteredHome = loaded
@@ -536,10 +561,8 @@ fun HomePage(cache: PageCache, yt: InnerTube, ytSignedIn: Boolean = false, open:
                 if (selected != null) refreshTopic.refresh()
             }
             filter != null -> refreshFilter.refresh()
-            ytSignedIn -> {
-                refreshPersonal.refresh()
-                if (personal == null) refreshPublic.refresh()
-            }
+            ytSignedIn -> refreshPersonal.refresh()
+            needsYoutubeTransfer -> Unit
             else -> refreshPublic.refresh()
         }
     }
@@ -621,7 +644,47 @@ fun HomePage(cache: PageCache, yt: InnerTube, ytSignedIn: Boolean = false, open:
                     }
                 }
             }
-            if (feed == null) item("feed-loading") { SkeletonRows(4) }
+            if (needsYoutubeTransfer) {
+                item("home-connect-youtube") {
+                    Card(tr("Аккаунт подключён", "Account connected")) {
+                        StatusLine(
+                            tr(
+                                "Google-аккаунт подключён, но YouTube Music на этом устройстве ещё не перенесён. Продолжите вход, чтобы загрузить ваши персональные рекомендации.",
+                                "Your Google account is connected, but YouTube Music is not on this device yet. Continue sign-in to load your personal recommendations.",
+                            )
+                        )
+                        if (onContinueSignIn != null) {
+                            Spacer(Modifier.height(14.dp))
+                            Btn(
+                                tr("Продолжить вход", "Continue sign-in"),
+                                XIcons.User,
+                                primary = true,
+                                modifier = Modifier.testTag("home-continue-youtube-signin"),
+                            ) { onContinueSignIn() }
+                        }
+                    }
+                }
+                return@Stage
+            }
+            if (feed == null) item("feed-loading") {
+                Box(Modifier.testTag("home-loading")) { SkeletonRows(4) }
+                val error = if (ytSignedIn && filter == null) cache.homeError else null
+                if (error != null) {
+                    Spacer(Modifier.height(12.dp))
+                    Text(
+                        error,
+                        style = t(13, color = LocalX.current.err),
+                        modifier = Modifier.testTag("home-personal-error"),
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Btn(
+                        tr("Повторить", "Try again"),
+                        null,
+                        primary = false,
+                        modifier = Modifier.testTag("home-personal-retry"),
+                    ) { refreshPersonal.refresh() }
+                }
+            }
             feed?.shelves.orEmpty().forEachIndexed { index, shelf ->
                 catalogShelf("feed-$index", shelf, open, onPlay, onOpenArtist, onSongLongPress, onTileLongPress, onOpenTopic)
             }
@@ -1718,6 +1781,7 @@ fun SettingsPage(theme: String, onTheme: (String) -> Unit, quality: Quality, onQ
                  ytSignedIn: Boolean = false, onYouTubeSignIn: (() -> Unit)? = null, onYouTubeSignOut: (() -> Unit)? = null,
                  onOpenLinkByQr: (() -> Unit)? = null, onOpenShareLinkQr: (() -> Unit)? = null,
                  onSignIn: (() -> Unit)? = null,
+                 onSignOut: (suspend () -> Result<Unit>)? = null,
                  onAccountDeletionDialogChange: ((Boolean) -> Unit)? = null,
                  onToast: (String) -> Unit = {},
                  onCopyText: ((String) -> Unit)? = null,
@@ -1802,6 +1866,7 @@ fun SettingsPage(theme: String, onTheme: (String) -> Unit, quality: Quality, onQ
                                         onOpenLinkByQr = onOpenLinkByQr,
                                         onOpenShareLinkQr = onOpenShareLinkQr,
                                         onSignIn = onSignIn,
+                                        onSignOut = onSignOut,
                                         onAccountDeletionDialogChange = onAccountDeletionDialogChange,
                                         onToast = onToast,
                                         onCopyText = onCopyText,
@@ -1838,6 +1903,7 @@ fun SettingsPage(theme: String, onTheme: (String) -> Unit, quality: Quality, onQ
                                                 connectUi = connectUi,
                                                 state = capabilities[FeatureKey.YOUTUBE_SIGN_IN],
                                                 onToast = onToast,
+                                                onSignOut = onSignOut,
                                             )
                                         }
                                         if (focusHost.enabled) {
@@ -1868,6 +1934,7 @@ fun SettingsPage(theme: String, onTheme: (String) -> Unit, quality: Quality, onQ
                                         connectUi = connectUi,
                                         state = capabilities?.get(FeatureKey.YOUTUBE_SIGN_IN) ?: FeatureState.Unknown,
                                         onToast = onToast,
+                                        onSignOut = onSignOut,
                                     )
                                     if (focusHost.enabled) {
                                         FocusHostControl(

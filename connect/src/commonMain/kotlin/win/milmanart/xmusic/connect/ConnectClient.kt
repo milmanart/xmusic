@@ -27,6 +27,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.joinAll
@@ -332,8 +333,11 @@ class ConnectClient(
     private val linkReadyMutex = Mutex()
     private var linkReadySession: SyncSession? = null
     private var linkReadyValue: Boolean? = null
+    private val linkEndNotice = MutableStateFlow<LinkEndNotice?>(null)
     @Volatile
     private var linkOfferEligible = false
+
+    private data class LinkEndNotice(val rid: String?, val attempt: Int?, val reason: String, val gen: Long)
     private var signOutPending = false
     /** False when a pending sign-out could neither be persisted durably nor invalidate the credential itself. */
     private var signOutPendingDurable = true
@@ -940,37 +944,59 @@ class ConnectClient(
     // ---- automatic link_prompt_v1 coordination ---------------------------------------------------------------
 
     /**
-     * Registers this live session as an automatic link participant (`link.ready`) at most once per desired value
-     * and session ticket. Serialized by [linkReadyMutex] so the initial registration precedes link.request.
+     * Reconciles `link.ready(can_offer)` with the latest desired eligibility for [ticket]. The target is always read
+     * from [linkOfferEligible] under [linkReadyMutex] (never from a stale captured argument), and if the desired value
+     * changes while an RPC is in flight we send the newest value before returning. Returns true only when the broker
+     * has acknowledged the current desired value for this ticket.
      */
-    private suspend fun ensureLinkReady(ticket: SyncSession, canOffer: Boolean? = null) {
-        if (!_ui.value.linkPromptSupported) return
-        linkReadyMutex.withLock {
-            if (!isCurrent(ticket)) return
-            val target = canOffer ?: linkOfferEligible
-            if (withLock { linkReadySession === ticket && linkReadyValue == target }) return
-            try {
-                rpc(
-                    buildJsonObject { put("t", "link.ready"); put("can_offer", target) },
-                    RPC_TIMEOUT_MS,
-                    expectedTypes = setOf("ok"),
-                    expectedSession = ticket,
-                )
+    private suspend fun ensureLinkReady(ticket: SyncSession): Boolean {
+        if (!_ui.value.linkPromptSupported) return false
+        return linkReadyMutex.withLock {
+            if (!isCurrent(ticket)) return@withLock false
+            var passes = 0
+            while (passes < 4 && isCurrent(ticket) && _ui.value.linkPromptSupported) {
+                val target = linkOfferEligible
+                if (withLock { linkReadySession === ticket && linkReadyValue == target }) return@withLock true
+                try {
+                    rpc(
+                        buildJsonObject { put("t", "link.ready"); put("can_offer", target) },
+                        RPC_TIMEOUT_MS,
+                        expectedTypes = setOf("ok"),
+                        expectedSession = ticket,
+                    )
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (e: Throwable) {
+                    if (e is ConnectException && e.code in setOf("unknown_type", "bad_request", "bad_message")) {
+                        // Old broker without link_prompt_v1: disable the feature and fall back to manual UI.
+                        if (_ui.value.linkPromptSupported) mutate { linkPromptSupported = false }
+                    }
+                    return@withLock false
+                }
                 withLock {
                     if (_syncSession.value === ticket) {
                         linkReadySession = ticket
                         linkReadyValue = target
                     }
                 }
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (e: Throwable) {
-                if (e is ConnectException && e.code in setOf("unknown_type", "bad_request", "bad_message")) {
-                    // Old broker without link_prompt_v1: disable the feature and fall back to manual UI.
-                    if (_ui.value.linkPromptSupported) mutate { linkPromptSupported = false }
+                if (!isCurrent(ticket)) return@withLock false
+                // Desired value may have changed while the RPC was in flight; loop to publish the latest value.
+                if (withLock { linkReadySession === ticket && linkReadyValue == linkOfferEligible }) {
+                    return@withLock true
                 }
+                passes++
             }
+            withLock { linkReadySession === ticket && linkReadyValue == linkOfferEligible }
         }
+    }
+
+    private suspend fun ensureLinkReadyWithRetry(ticket: SyncSession, attempts: Int = 2): Boolean {
+        repeat(attempts) { index ->
+            if (ensureLinkReady(ticket)) return true
+            if (!_ui.value.linkPromptSupported || !isCurrent(ticket)) return false
+            if (index + 1 < attempts) delay(200L * (index + 1))
+        }
+        return false
     }
 
     /** Host updates this device's coarse offer eligibility (foreground, linked+ready, YouTube session present). */
@@ -978,7 +1004,16 @@ class ConnectClient(
         linkOfferEligible = canOffer
         val ticket = _syncSession.value ?: return
         if (!_ui.value.linkPromptSupported || !isCurrent(ticket)) return
-        scope.launch { ensureLinkReady(ticket, canOffer) }
+        scope.launch {
+            // Multiple rapid writers serialize on linkReadyMutex and each re-reads linkOfferEligible after acquiring
+            // it, so a delayed false can never overwrite a newer true. Retry transient failures on the live ticket.
+            repeat(3) { index ->
+                if (!isCurrent(ticket) || !_ui.value.linkPromptSupported) return@launch
+                if (ensureLinkReady(ticket)) return@launch
+                if (!isCurrent(ticket) || !_ui.value.linkPromptSupported) return@launch
+                if (index < 2) delay(250L * (index + 1))
+            }
+        }
     }
 
     /** A asks the broker to prompt one eligible same-account device B and returns once queued (or fails). */
@@ -992,7 +1027,15 @@ class ConnectClient(
         }
         if (!isCurrent(ticket)) return Result.failure(staleSession())
         return runCatching {
-            ensureLinkReady(ticket)
+            if (!ensureLinkReadyWithRetry(ticket)) {
+                if (!_ui.value.linkPromptSupported) {
+                    throw ConnectException("unsupported", tr("Автоматический вход недоступен", "Automatic sign-in is unavailable"))
+                }
+                throw ConnectException(
+                    "link_not_ready",
+                    tr("Не удалось подготовить запрос — попробуйте ещё раз", "Could not prepare the request — try again"),
+                )
+            }
             val attempt = lock.withLock {
                 if (!isCurrent(ticket)) throw staleSession()
                 val cur = outgoingLinkAttempt
@@ -1113,6 +1156,31 @@ class ConnectClient(
                 incomingLinkPromptSession = null
             }
             _ui.value = snapshotUi()
+        }
+    }
+
+    /**
+     * Waits (bounded) for the broker's terminal `link.ended` for [linkId] on [expectedSession]. Returns the reason
+     * (`completed`, `failed`, `offline`, `expired`, ...) or null when no terminal push arrived before the timeout.
+     * Used by receivers after sending `yt.sync.ack(ok=true)` so success means broker-confirmed completion, not merely
+     * a locally enqueued frame.
+     */
+    suspend fun awaitLinkEnded(
+        linkId: String,
+        expectedSession: SyncSession,
+        timeoutMs: Long = 3_500L,
+    ): String? {
+        val clean = linkId.trim()
+        if (clean.isEmpty() || !isCurrent(expectedSession)) return null
+        val snapshot = linkEndNotice.value
+        if (snapshot != null && snapshot.rid == clean && snapshot.gen == expectedSession.gen && isCurrent(expectedSession)) {
+            return snapshot.reason
+        }
+        return withTimeoutOrNull(timeoutMs) {
+            linkEndNotice.first { notice ->
+                notice != null && notice.rid == clean && notice.gen == expectedSession.gen &&
+                    isCurrent(expectedSession)
+            }?.reason
         }
     }
 
@@ -2011,6 +2079,7 @@ class ConnectClient(
                         outgoingLinkAttemptSession = null
                         linkReadySession = null
                         linkReadyValue = null
+                        linkEndNotice.value = null
                     }
                 }
                 teardown(gen)
@@ -2196,7 +2265,7 @@ class ConnectClient(
                     val cur = _syncSession.value
                     if (cur != null && cur.gen == gen && cur.socket === socket) cur else null
                 } ?: return
-                mutateIfSession(pushes) {
+                val applied = mutateIfSession(pushes) {
                     val out = outgoingLinkAttempt
                     if (out != null && outgoingLinkAttemptSession === ticket &&
                         (attempt == null || out.attempt == attempt) &&
@@ -2214,6 +2283,7 @@ class ConnectClient(
                         incomingLinkPromptSession = null
                     }
                 }
+                if (applied) linkEndNotice.value = LinkEndNotice(rid, attempt, reason, gen)
             }
             "yt.sync.req" -> {
                 if (!pushSessionCurrent(pushes)) return
@@ -3129,6 +3199,7 @@ class ConnectClient(
                                                             linkAttemptSeq = 0
                                                             linkReadySession = null
                                                             linkReadyValue = null
+                                                            linkEndNotice.value = null
                                                             welcome.state?.let { applyStateLocked(it, force = true) }
                                                             welcome.queue?.let { _queue.value = it }
                                                             welcome.devices?.let { devices = it }
@@ -3944,7 +4015,7 @@ class ConnectClient(
         val ticket = published
         if (ticket != null && announceLinkReady) {
             // Initial link_prompt_v1 registration (even with can_offer=false) serializes before any request.
-            scope.launch { ensureLinkReady(ticket, linkOfferEligible) }
+            scope.launch { ensureLinkReadyWithRetry(ticket, 3) }
         }
     }
 

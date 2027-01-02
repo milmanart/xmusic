@@ -276,6 +276,7 @@ class MainActivity : ComponentActivity() {
         // Dev builds only, until the Connect settings card exists: `--es connect_pair <code>` links this device.
         // The code is never logged; only the outcome is.
         if (BuildConfig.DEV_EXTRAS) {
+            intent?.getStringExtra("playback_probe")?.takeIf { it.isNotBlank() }?.let { app.debugPlaybackProbe(it) }
             intent?.getStringExtra("solver_probe")?.takeIf { it.isNotBlank() }?.let { app.debugSolverProbe(it) }
             intent?.getStringExtra("connect_pair")?.takeIf { it.isNotBlank() }?.let { code ->
                 lifecycleScope.launch {
@@ -288,10 +289,17 @@ class MainActivity : ComponentActivity() {
         val forceColdSignIn = intent?.getBooleanExtra("force_cold_signin", false) == true
         val hasDevProbeExtras = BuildConfig.DEV_EXTRAS && listOf(
             "cookie_cleanup_probe", "solver_probe", "connect_pair", "focus_host_mock", "focus_host",
+            "playback_probe",
         ).any { intent?.hasExtra(it) == true }
-        val allowColdStartGoogleEntry = savedInstanceState == null && !hasDevProbeExtras &&
-            ((!BuildConfig.DEV_EXTRAS && !BuildConfig.DEBUG) || forceColdSignIn)
+        val allowColdStartGoogleEntry = isAndroidColdStartEntryAllowed(
+            devExtras = BuildConfig.DEV_EXTRAS,
+            debugBuild = BuildConfig.DEBUG,
+            forceRequested = forceColdSignIn,
+            hasProbeExtras = hasDevProbeExtras,
+        )
         setContent {
+            val coldStartForeground by app.activityForegroundFlow.collectAsState()
+            val coldStartNetworkAvailable by app.networkValidatedFlow.collectAsState()
             val focusHostUi by app.focusHost.ui.collectAsState()
             val focusState by app.localFocus.state.collectAsState()
             val ytSyncOffer by app.ytSyncHost.ui.collectAsState()
@@ -392,12 +400,8 @@ class MainActivity : ComponentActivity() {
                 onYouTubeSignOut = {
                     Telemetry.log("youtube_sign_out", source = "CONNECT")
                     if (!app.saveYouTubeCookie(null)) {
-                        app.player.showToast(
-                            tr(
-                                "Не удалось удалить сохранённую сессию — после перезапуска вход может восстановиться",
-                                "Could not remove the saved session — sign-in may return after restart",
-                            ),
-                        )
+                        Telemetry.log("youtube_sign_out", source = "CONNECT", label = "failed")
+                        throw IllegalStateException("youtube sign-out failed")
                     }
                 },
                 onReceiveYtSyncUri = { raw -> syncYouTubeFromUri(raw, app) },
@@ -412,6 +416,12 @@ class MainActivity : ComponentActivity() {
                 onShowAutomaticLinkQr = { rid, from, expiresTs ->
                     app.ytSyncHost.showAutomatic(rid, from, expiresTs)
                 },
+                onCloseManualLinkQr = { app.ytSyncHost.cancelManual() },
+                onCancelAutomaticLinkQr = { rid -> app.ytSyncHost.cancelAutomatic(rid) },
+                onLinkModalBusyChanged = { busy -> app.setLinkModalBusy(busy) },
+                windowVisibleForQr = { app.isActivityForeground() },
+                coldStartForeground = coldStartForeground,
+                coldStartNetworkAvailable = coldStartNetworkAvailable,
                 claimColdStartSignIn = if (allowColdStartGoogleEntry) {
                     { app.claimColdEntrySignIn() }
                 } else null,
@@ -648,6 +658,7 @@ class MainActivity : ComponentActivity() {
         win.milmanart.xmusic.AppLanguage.refresh()
         val app = application as XMusicApp
         app.setActivityForeground(true)
+        app.refreshValidatedNetwork()
         app.connect.onForeground()
         // A foreground host service start that Android refused in the background gets its second chance here.
         app.focusHost.onForeground()

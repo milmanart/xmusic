@@ -52,8 +52,11 @@ import win.milmanart.xmusic.connect.ConnectUi
 import win.milmanart.xmusic.connect.DeviceInfo
 import win.milmanart.xmusic.connect.connectHttpClient
 import win.milmanart.xmusic.crashLogger
+import win.milmanart.xmusic.innertube.AudioTier
 import win.milmanart.xmusic.innertube.InnerTube
 import win.milmanart.xmusic.innertube.Prefs
+import win.milmanart.xmusic.innertube.Quality
+import win.milmanart.xmusic.innertube.Song
 import win.milmanart.xmusic.offload.OffloadClient
 import win.milmanart.xmusic.personalization.AccountPreferenceState
 import win.milmanart.xmusic.personalization.AnalyticsEvent
@@ -70,6 +73,11 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import win.milmanart.xmusic.ml.AndroidFocusBridge
+import win.milmanart.xmusic.personalization.ChoiceSource
+import win.milmanart.xmusic.personalization.SelectionMeta
+import win.milmanart.xmusic.player.DownloadState
+import win.milmanart.xmusic.player.Downloads
+import win.milmanart.xmusic.player.OfflineFile
 import win.milmanart.xmusic.player.Player
 import win.milmanart.xmusic.app.update.Updater
 import win.milmanart.xmusic.tr
@@ -1068,6 +1076,107 @@ class XMusicApp : Application() {
         }
     }
 
+    /**
+     * Debug/qa builds only (`--es playback_probe <videoId|local>`): proves the real Android playback path
+     * (Player + StreamLoader + xcore JNI + output device) and logs each stage for the ADB smoke gate.
+     * `local` serves the bundled WebM/Opus fixture through [Downloads.open] (no network, deterministic).
+     */
+    fun debugPlaybackProbe(mode: String) {
+        CoroutineScope(SupervisorJob() + Dispatchers.Default + crashLogger("playbackProbe")).launch {
+            try {
+                if (mode == LOCAL_PLAYBACK_PROBE_ID) debugLocalPlaybackProbe()
+                else debugNetworkPlaybackProbe(mode)
+            } catch (t: Throwable) {
+                xlog("playback_probe: exception ${t::class.simpleName} ${t.message?.take(120)}")
+            }
+        }
+    }
+
+    private suspend fun debugNetworkPlaybackProbe(videoId: String) {
+        xlog("playback_probe: start mode=network id=$videoId")
+        val t0 = Platform.monoMs()
+        val resolved = runCatching { yt.stream(videoId, Quality.AUTO, AudioTier.NORMAL) }
+        val s = resolved.getOrNull()
+        if (s != null) {
+            xlog(
+                "playback_probe: resolve_ok ms=${Platform.monoMs() - t0} itag=${s.itag} client=${s.client} " +
+                    "len=${s.contentLength} kbps=${s.kbps} container=${s.container}",
+            )
+        } else {
+            val e = resolved.exceptionOrNull()
+            xlog(
+                "playback_probe: resolve_fail ms=${Platform.monoMs() - t0} type=${e?.let { it::class.simpleName }} " +
+                    "msg=${e?.message?.take(160)}",
+            )
+            xlog("playback_probe: diag ${yt.playbackDiagnostics().replace('\n', '|')}")
+        }
+        val song = Song(videoId = videoId, title = "Playback probe", durationMs = 30_000)
+        val started = Platform.monoMs()
+        player.playQueue(listOf(song), 0, SelectionMeta(source = ChoiceSource.SEARCH))
+        delay(12_000)
+        val ui = player.ui.value
+        val pr = player.progress.value
+        xlog(
+            "playback_probe: state after=${Platform.monoMs() - started}ms load=${ui.load::class.simpleName} " +
+                "playing=${ui.playing} want=${ui.wantPlay} err=${ui.audioDeviceError} " +
+                "pos=${pr.positionMs} dur=${pr.durationMs} loaded=${pr.loaded}",
+        )
+        delay(3_000)
+        val ui2 = player.ui.value
+        val pr2 = player.progress.value
+        xlog(
+            "playback_probe: state2 load=${ui2.load::class.simpleName} playing=${ui2.playing} " +
+                "err=${ui2.audioDeviceError} pos=${pr2.positionMs}",
+        )
+        xlog("playback_probe: diag ${yt.playbackDiagnostics().replace('\n', '|')}")
+        xlog("playback_probe: done")
+    }
+
+    private suspend fun debugLocalPlaybackProbe() {
+        val bytes = assets.open("playback_fixture.webm").use { it.readBytes() }
+        xlog("playback_probe: start mode=local bytes=${bytes.size}")
+        val base = downloads
+        val fixture = object : Downloads by base {
+            override val state: kotlinx.coroutines.flow.StateFlow<DownloadState> get() = base.state
+            override fun open(id: String): OfflineFile? {
+                if (id != LOCAL_PLAYBACK_PROBE_ID) return base.open(id)
+                return object : OfflineFile {
+                    override val length: Long = bytes.size.toLong()
+                    override fun read(offset: Long, buffer: ByteArray, count: Int) {
+                        System.arraycopy(bytes, offset.toInt(), buffer, 0, count)
+                    }
+                    override fun close() {}
+                }
+            }
+        }
+        player.downloads = fixture
+        val song = Song(videoId = LOCAL_PLAYBACK_PROBE_ID, title = "Local playback probe", durationMs = 10_000)
+        val started = Platform.monoMs()
+        try {
+            player.playQueue(
+                listOf(song), 0, SelectionMeta(source = ChoiceSource.LIBRARY), context = "downloads",
+            )
+            delay(4_000)
+            val ui = player.ui.value
+            val pr = player.progress.value
+            xlog(
+                "playback_probe: state after=${Platform.monoMs() - started}ms load=${ui.load::class.simpleName} " +
+                    "playing=${ui.playing} want=${ui.wantPlay} err=${ui.audioDeviceError} " +
+                    "pos=${pr.positionMs} dur=${pr.durationMs} loaded=${pr.loaded}",
+            )
+            delay(1_500)
+            val ui2 = player.ui.value
+            val pr2 = player.progress.value
+            xlog(
+                "playback_probe: state2 load=${ui2.load::class.simpleName} playing=${ui2.playing} " +
+                    "err=${ui2.audioDeviceError} pos=${pr2.positionMs}",
+            )
+        } finally {
+            player.downloads = base
+        }
+        xlog("playback_probe: done mode=local")
+    }
+
     /** Cookie header currently valid for QR sender purposes, or null when signed out or logout is pending. */
     fun currentYouTubeCookie(): String? = currentYouTubeCookieSnapshot()?.cookie
 
@@ -1256,6 +1365,9 @@ class XMusicApp : Application() {
 
     private val activityForeground = MutableStateFlow(false)
     private val linkModalBusy = MutableStateFlow(false)
+    private val validatedNetwork = MutableStateFlow(false)
+    val activityForegroundFlow: StateFlow<Boolean> = activityForeground
+    val networkValidatedFlow: StateFlow<Boolean> = validatedNetwork
     @Volatile private var foregroundNow = false
 
     fun setActivityForeground(active: Boolean) {
@@ -1263,8 +1375,15 @@ class XMusicApp : Application() {
         activityForeground.value = active
     }
 
+    fun isActivityForeground(): Boolean = foregroundNow
+
     fun setLinkModalBusy(busy: Boolean) {
         linkModalBusy.value = busy
+    }
+
+    /** Recomputes validated internet reachability and publishes it for the cold-start coordinator. */
+    fun refreshValidatedNetwork() {
+        validatedNetwork.value = hasValidatedNetwork()
     }
 
     /** Android B offers YouTube only while the UI is foreground-resumed and no competing modal is open. */
@@ -1340,6 +1459,7 @@ class XMusicApp : Application() {
         // Debug builds are not release-signed: the updater logs one line and stays idle.
         updates.start()
         watchNetwork()
+        refreshValidatedNetwork()
         // NPU caches of an older firmware / QAIRT / skel set would otherwise stay forever (~100 MB each).
         Thread({ LocalFocusEngine.pruneStaleFiles(this) }, "xmusic-prune").apply { isDaemon = true }.start()
         startAutoSave()
@@ -1707,10 +1827,12 @@ class XMusicApp : Application() {
                     val caps = runCatching { cm.getNetworkCapabilities(network) }.getOrNull()
                     val tr = if (caps != null) transportBits(caps) else lastTransport
                     notifyIfChanged(network.networkHandle, tr)
+                    refreshValidatedNetwork()
                 }
 
                 override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
                     notifyIfChanged(network.networkHandle, transportBits(networkCapabilities))
+                    refreshValidatedNetwork()
                 }
 
                 override fun onLost(network: Network) {
@@ -1721,6 +1843,7 @@ class XMusicApp : Application() {
                         player.onNetworkChanged()
                         offload.onNetworkChanged()
                     }
+                    refreshValidatedNetwork()
                 }
             })
         }
@@ -1904,6 +2027,7 @@ class XMusicApp : Application() {
         const val PREF_NAME = "connect.name"
         private const val PREF_DEBUG_COOKIE_PROBE_SKIP_SWEEPS = "debug.cookie_probe.skip_sweeps"
         const val DEFAULT_URL = "wss://xmusic.milmanart.win/v1/ws"
+        private const val LOCAL_PLAYBACK_PROBE_ID = "local"
         private const val AUTO_SAVE_TICK_MS = 30_000L
         private const val RESUME_FALLBACK_MS = 15_000L
         // The write is repeated this often even without a change, so a kill loses very little of the position.
