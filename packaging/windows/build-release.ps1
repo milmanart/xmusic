@@ -1,5 +1,5 @@
 param(
-    [string]$Version = "0.5.0-unified",
+    [string]$Version = "0.6.2",
     [string]$Configuration = "Release",
     [string]$OutputDir = "",
     [string]$XcoreDir = "",

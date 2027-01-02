@@ -266,15 +266,15 @@ jobs:
             throw "xcore.dll missing from app root after staging"
           }
           powershell.exe -NoProfile -ExecutionPolicy Bypass -File packaging\windows\build-release.ps1 `
-            -Version 0.6.1 `
+            -Version 0.6.2 `
             -XcoreDir native\xcore\build\windows-x64 `
             -SmtcDir native\win_smtc\build\windows-x64 `
             -SkipLauncherBuild -SkipTests
-          if ($LASTEXITCODE -ne 0) { throw "build-release.ps1 (0.6.1) failed" }
+          if ($LASTEXITCODE -ne 0) { throw "build-release.ps1 (0.6.2) failed" }
           pwsh -NoProfile -ExecutionPolicy Bypass -File .github\scripts\windows-release-lifecycle.ps1 `
             -DistDir dist\windows `
             -FirstVersion 0.6.0 `
-            -SecondVersion 0.6.1 `
+            -SecondVersion 0.6.2 `
             -ResultsDir results\release-lifecycle
           if ($LASTEXITCODE -ne 0) { throw "windows release lifecycle gate failed" }
 

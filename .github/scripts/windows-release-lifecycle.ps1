@@ -1,7 +1,7 @@
 param(
     [string]$DistDir = "dist\windows",
-    [string]$FirstVersion = "0.5.0-unified",
-    [string]$SecondVersion = "0.5.1-unified",
+    [string]$FirstVersion = "0.6.0",
+    [string]$SecondVersion = "0.6.2",
     [string]$ResultsDir = "results\release-lifecycle"
 )
 

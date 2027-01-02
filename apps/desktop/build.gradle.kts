@@ -268,13 +268,13 @@ val verifyDesktopArgfile by tasks.registering {
 // ---------------------------------------------------------------------------------------------------------
 // Wave 5a relocatable Windows release app image (no new plugins/dependencies):
 //   .\gradlew.bat :apps:desktop:stageReleaseAppImage :apps:desktop:verifyReleaseAppImage ^
-//       -PreleaseVersion=0.5.0-unified
+//       -PreleaseVersion=0.6.2
 // Output: build/release/versions/<releaseVersion>/app/{lib/*.jar, xcore.dll?, win_smtc.dll?, jvmArgs.txt}
 // jvmArgs.txt contains only relative classpath/native paths so the image works from any install root with cwd
 // versions/<ver>/app (launcher contract in packaging/windows/README.md). build-release.ps1 wraps this task.
 // ---------------------------------------------------------------------------------------------------------
 val releaseVersion: String = run {
-    val raw = providers.gradleProperty("releaseVersion").orNull?.trim()?.takeIf { it.isNotEmpty() } ?: "0.5.0-unified"
+    val raw = providers.gradleProperty("releaseVersion").orNull?.trim()?.takeIf { it.isNotEmpty() } ?: "0.6.2"
     val pattern = Regex("^[A-Za-z0-9][A-Za-z0-9._+-]{0,95}$")
     check(pattern.matches(raw) && !raw.endsWith(".") && !raw.endsWith(".tmp", ignoreCase = true)) {
         "releaseVersion must be a safe single path component (got '$raw')"
