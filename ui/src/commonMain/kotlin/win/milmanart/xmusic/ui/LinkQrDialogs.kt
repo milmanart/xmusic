@@ -950,8 +950,8 @@ internal fun ShareLinkQrDialog(
     val copyCodeAllowed = pairCode != null && pairError == null && showError == null &&
         !codeExpired && !(expectYtSync && ytOffer.sent)
 
-    LaunchedEffect(ytOffer.done) {
-        if (ytOffer.done) onClose()
+    LaunchedEffect(ytOffer.done, ytOffer.linkId) {
+        if (ytOffer.done && ytOffer.linkId == null) onClose()
     }
 
     Dialog(onDismissRequest = onClose) {

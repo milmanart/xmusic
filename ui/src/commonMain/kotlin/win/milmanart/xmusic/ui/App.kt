@@ -881,9 +881,10 @@ fun App(
                 closeShareLinkQr()
             }
         }
-        // The sender dialog closes/cancels on a finished ACK, session replacement and window disposal too.
-        LaunchedEffect(ytSyncOffer.done) {
-            if (ytSyncOffer.done && showShareLinkQr) closeShareLinkQr()
+        // The manual sender dialog closes/cancels on a finished ACK, session replacement and window disposal too.
+        // Automatic prompt offers keep linkId != null, so their terminal done snapshot never closes a later manual dialog.
+        LaunchedEffect(ytSyncOffer.done, ytSyncOffer.linkId) {
+            if (ytSyncOffer.done && ytSyncOffer.linkId == null && showShareLinkQr) closeShareLinkQr()
         }
         LaunchedEffect(accountSignedIn, sessionGeneration) {
             if (showShareLinkQr) closeShareLinkQr()
