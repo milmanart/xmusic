@@ -97,6 +97,8 @@ data class DesktopAccountUi(
     val sessionGeneration: Long = 0L,
     val googleNotice: String? = null,
     val onReceiveUri: (suspend (String) -> Result<Unit>)? = null,
+    /** Automatic link receiver: raw QR/link, broker rid and the selected sender device id. */
+    val onReceiveLinkUri: (suspend (raw: String, rid: String, senderDeviceId: String) -> Result<Unit>)? = null,
     val onSignOutAll: (suspend () -> Result<Unit>)? = null,
 )
 

@@ -1186,6 +1186,7 @@ fun LibraryPage(
     open: (Tile) -> Unit,
     onYouTubeSignIn: (() -> Unit)? = null,
     onOpenLinkByQr: (() -> Unit)? = null,
+    onSignIn: (() -> Unit)? = null,
     connectLinked: Boolean = false,
     onOpenArtist: ((String, String) -> Unit)? = null,
     onCandidatesDiscovered: ((List<RecommendationCandidate>) -> Unit)? = null,
@@ -1400,16 +1401,7 @@ fun LibraryPage(
             }
             if (!ytSignedIn) {
                 item {
-                    if (onDesktopAccount != null) {
-                        Box(Modifier.widthIn(max = 640.dp).fillMaxWidth()) {
-                            Card(tr("Войдите в аккаунт", "Sign in to your account")) {
-                                StatusLine(tr("Настройте вход в YouTube Music в разделе «Настройки» → «Общие».",
-                                    "Set up YouTube Music sign-in in Settings → General."))
-                                Spacer(Modifier.height(14.dp))
-                                Btn(tr("Настроить вход", "Set up sign-in"), XIcons.User, primary = true) { onDesktopAccount() }
-                            }
-                        }
-                    } else if (!signInAvailable) {
+                    if (!signInAvailable && onSignIn == null) {
                         Box(Modifier.widthIn(max = 640.dp).fillMaxWidth()) {
                             Card(tr("Гостевой режим", "Guest mode")) {
                                 StatusLine(tr("Вход в аккаунт недоступен на этом устройстве. Поиск и публичные подборки работают без входа.",
@@ -1418,32 +1410,29 @@ fun LibraryPage(
                         }
                     } else Card(tr("Войдите в аккаунт", "Sign in to your account")) {
                         StatusLine(
-                            if (onOpenLinkByQr != null) {
-                                if (connectLinked) tr(
-                                    "Отсканируйте QR-код на другом устройстве, чтобы подтянуть библиотеку и рекомендации.",
-                                    "Scan the QR code on another device to load your library and recommendations.",
-                                ) else tr(
-                                    "Привяжите устройство по QR, чтобы подтянуть личные рекомендации, плейлисты и синхронизацию с ПК.",
-                                    "Link this device by QR to load your personal recommendations, playlists and PC sync.",
+                            when {
+                                onSignIn != null -> tr(
+                                    "Войдите в Google аккаунт, чтобы загрузить библиотеку, личные рекомендации и синхронизацию с другими устройствами.",
+                                    "Sign in to your Google account to load your library, recommendations and sync with your other devices.",
                                 )
-                            } else {
-                                tr(
+                                else -> tr(
                                     "Войдите через Google, чтобы подтянуть личные рекомендации, плейлисты и синхронизацию с ПК.",
                                     "Sign in with Google to load your personal recommendations, playlists and PC sync.",
                                 )
                             }
                         )
-                        if (onOpenLinkByQr != null) {
+                        val signInAction: (() -> Unit)? = onSignIn
+                            ?: onDesktopAccount
+                            ?: onOpenLinkByQr?.let { { it() } }
+                            ?: onYouTubeSignIn
+                        if (signInAction != null) {
                             Spacer(Modifier.height(14.dp))
                             Btn(
-                                tr("Привязать по QR", "Link by QR"),
-                                null,
+                                tr("Войти в Google аккаунт", "Sign in to Google account"),
+                                XIcons.User,
                                 primary = true,
-                                modifier = Modifier.testTag("library-link-qr"),
-                            ) { onOpenLinkByQr() }
-                        } else if (onYouTubeSignIn != null) {
-                            Spacer(Modifier.height(14.dp))
-                            Btn(tr("Войти через Google", "Sign in with Google"), XIcons.User, primary = true) { onYouTubeSignIn() }
+                                modifier = Modifier.testTag("library-signin"),
+                            ) { signInAction() }
                         }
                     }
                 }
@@ -1728,6 +1717,8 @@ fun SettingsPage(theme: String, onTheme: (String) -> Unit, quality: Quality, onQ
                  onGoogleSignIn: (suspend (nonce: String?) -> Result<String>)? = null,
                  ytSignedIn: Boolean = false, onYouTubeSignIn: (() -> Unit)? = null, onYouTubeSignOut: (() -> Unit)? = null,
                  onOpenLinkByQr: (() -> Unit)? = null, onOpenShareLinkQr: (() -> Unit)? = null,
+                 onSignIn: (() -> Unit)? = null,
+                 onAccountDeletionDialogChange: ((Boolean) -> Unit)? = null,
                  onToast: (String) -> Unit = {},
                  onCopyText: ((String) -> Unit)? = null,
                  developerMode: Boolean,
@@ -1810,6 +1801,8 @@ fun SettingsPage(theme: String, onTheme: (String) -> Unit, quality: Quality, onQ
                                         onYouTubeSignOut = onYouTubeSignOut,
                                         onOpenLinkByQr = onOpenLinkByQr,
                                         onOpenShareLinkQr = onOpenShareLinkQr,
+                                        onSignIn = onSignIn,
+                                        onAccountDeletionDialogChange = onAccountDeletionDialogChange,
                                         onToast = onToast,
                                         onCopyText = onCopyText,
                                         focusHost = focusHost,

@@ -14,8 +14,11 @@ import javax.crypto.spec.SecretKeySpec
 import kotlin.coroutines.resume
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 import win.milmanart.xmusic.connect.ConnectClient
 import win.milmanart.xmusic.connect.ConnectException
+import win.milmanart.xmusic.connect.linkShownReference
 import win.milmanart.xmusic.tr
 
 data class YtSyncPayload(val deviceId: String, val sid: String, val key: ByteArray) {
@@ -226,24 +229,53 @@ suspend fun scanAndSyncYouTube(activity: ComponentActivity, app: XMusicApp): Res
     return syncYouTubeFromUri(raw, app)
 }
 
-/** Pulls E2E-encrypted YouTube Music cookies from an already-scanned QR URI and saves them locally. */
-suspend fun syncYouTubeFromUri(rawUri: String, app: XMusicApp): Result<Unit> {
+/**
+ * Pulls E2E-encrypted YouTube Music cookies from an already-scanned/pasted URI and saves them locally.
+ * Automatic link prompts pass [expectedLinkId]/[expectedSender]/[expectedRef] and pin [expectedTicket].
+ */
+suspend fun syncYouTubeFromUri(
+    rawUri: String,
+    app: XMusicApp,
+    expectedLinkId: String? = null,
+    expectedSender: String? = null,
+    expectedRef: String? = null,
+    expectedTicket: ConnectClient.SyncSession? = null,
+): Result<Unit> {
     val payload = parseYtSyncUri(rawUri)
         ?: return Result.failure(IllegalStateException(notXmusicMessage()))
+    if (expectedSender != null && payload.deviceId != expectedSender) {
+        payload.key.fill(0)
+        return Result.failure(IllegalStateException(youtubeReceiveFailureMessageCompat()))
+    }
+    if (expectedLinkId != null && expectedRef != null && linkShownReference(payload.sid) != expectedRef) {
+        payload.key.fill(0)
+        return Result.failure(IllegalStateException(youtubeReceiveFailureMessageCompat()))
+    }
     var gotRes = false
+    var pinnedTicket: ConnectClient.SyncSession? = null
     return try {
         val ui = app.connect.ui.value
         val myDid = ui.deviceId?.takeIf { it.isNotBlank() }
             ?: throw YtSyncReceiveFailure("not_ready", tr("Устройство не привязано", "This device is not linked"))
         if (!ui.linked || !ui.ready) throw YtSyncReceiveFailure("not_ready", receiveFailureMessage())
         if (payload.deviceId == myDid) throw YtSyncReceiveFailure("self", receiveFailureMessage())
-        val ticket = app.connect.syncSession.value
+        val ticket = expectedTicket ?: app.connect.syncSession.value
             ?: throw YtSyncReceiveFailure("not_ready", receiveFailureMessage())
+        if (expectedTicket != null && expectedTicket !== app.connect.syncSession.value) {
+            throw YtSyncReceiveFailure("stale", receiveFailureMessage())
+        }
         if (!app.connect.isCurrent(ticket)) throw YtSyncReceiveFailure("stale", receiveFailureMessage())
+        pinnedTicket = ticket
         val ytEpoch = app.ytSessionEpoch
         val challengeBytes = ByteArray(16).also { SecureRandom().nextBytes(it) }
         val challenge = Base64.getUrlEncoder().withoutPadding().encodeToString(challengeBytes)
-        val response = app.connect.requestYtSync(payload.deviceId, payload.sid, challenge)
+        val response = app.connect.requestYtSync(
+            payload.deviceId,
+            payload.sid,
+            challenge,
+            linkId = expectedLinkId,
+            expectedSession = ticket,
+        )
         gotRes = true
         val (nonce, ct) = response.getOrThrow()
         verifyLive(app, payload, myDid, ticket)
@@ -254,17 +286,49 @@ suspend fun syncYouTubeFromUri(rawUri: String, app: XMusicApp): Result<Unit> {
         if (!saved) {
             throw YtSyncReceiveFailure("save_failed", tr("Не удалось сохранить сессию в хранилище", "Could not save session to storage"))
         }
-        app.connect.sendYtSyncAck(payload.deviceId, payload.sid, ok = true)
+        withContext(NonCancellable) {
+            runCatching { app.connect.sendYtSyncAck(payload.deviceId, payload.sid, ok = true, expectedSession = ticket) }
+        }
         Result.success(Unit)
     } catch (e: CancellationException) {
-        if (gotRes) runCatching { app.connect.sendYtSyncAck(payload.deviceId, payload.sid, ok = false, error = "cancelled") }
+        if (gotRes) {
+            val pinned = pinnedTicket
+            withContext(NonCancellable) {
+                if (pinned != null) {
+                    runCatching {
+                        app.connect.sendYtSyncAck(
+                            payload.deviceId,
+                            payload.sid,
+                            ok = false,
+                            error = "cancelled",
+                            expectedSession = pinned,
+                        )
+                    }
+                }
+            }
+        }
         throw e
     } catch (e: Throwable) {
         val category = stableYtSyncAckCategory(e)
-        if (gotRes) runCatching { app.connect.sendYtSyncAck(payload.deviceId, payload.sid, ok = false, error = category) }
+        val pinned = pinnedTicket
+        if (gotRes && pinned != null) {
+            withContext(NonCancellable) {
+                runCatching {
+                    app.connect.sendYtSyncAck(
+                        payload.deviceId,
+                        payload.sid,
+                        ok = false,
+                        error = category,
+                        expectedSession = pinned,
+                    )
+                }
+            }
+        }
         val message = (e as? YtSyncReceiveFailure)?.message ?: receiveFailureMessage()
         Result.failure(IllegalStateException(message))
     } finally {
         payload.key.fill(0)
     }
 }
+
+private fun youtubeReceiveFailureMessageCompat(): String = receiveFailureMessage()

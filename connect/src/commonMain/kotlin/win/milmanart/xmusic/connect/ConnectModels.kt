@@ -102,6 +102,40 @@ data class HostInfo(
     val online: Boolean = false,
 )
 
+/** One automatic same-account link prompt pushed by the broker (`link.prompt`). */
+data class IncomingLinkPrompt(
+    val rid: String,
+    val fromDeviceId: String,
+    val fromName: String,
+    val platform: String,
+    val expiresTs: Long,
+    /** Opaque local identity so consecutive prompts with equal fields still deliver distinct StateFlow values. */
+    val promptId: Long = 0L,
+)
+
+enum class LinkAttemptPhase { QUEUED, SHOWN, ENDED }
+
+/** Outgoing automatic link attempt on device A (`link.request` → `link.queued` → `link.shown`). */
+data class OutgoingLinkAttempt(
+    val attempt: Int,
+    val rid: String? = null,
+    val toDeviceId: String? = null,
+    val expiresTs: Long = 0L,
+    val ref: String? = null,
+    val phase: LinkAttemptPhase = LinkAttemptPhase.QUEUED,
+    val reason: String? = null,
+)
+
+/** Public six-digit prompt reference derived from the fresh YouTube offer SID (never a transfer key). */
+fun linkShownReference(offerSid: String): String {
+    var h = 0xcbf29ce484222325uL
+    for (b in "xmusic-link-v1|$offerSid".encodeToByteArray()) {
+        h = h xor b.toUByte().toULong()
+        h *= 0x100000001b3uL
+    }
+    return (h % 1_000_000uL).toString().padStart(6, '0')
+}
+
 data class PairConfirmRequest(
     val reqId: String,
     val deviceName: String,
@@ -142,6 +176,12 @@ data class ConnectUi(
     val pairCode: String? = null,
     val pairExpiresTs: Long? = null,
     val pendingPairConfirm: PairConfirmRequest? = null,
+    /** True only when the broker welcome advertised `link_prompt_v1: true`. */
+    val linkPromptSupported: Boolean = false,
+    /** Automatic prompt waiting for device B to show its QR (`link.prompt`); null otherwise. */
+    val incomingLinkPrompt: IncomingLinkPrompt? = null,
+    /** Outgoing automatic link attempt on A; null when idle. */
+    val outgoingLinkAttempt: OutgoingLinkAttempt? = null,
     /** A durable sign-out could not delete the saved credential; auto-restore stays suppressed until it succeeds. */
     val signOutPending: Boolean = false,
     /**

@@ -189,7 +189,8 @@ internal class DesktopAccountRuntime(
                 runCatching { onQrOperationCompletedForTest?.invoke() }
             }
         }
-        // Retire an active offer when the session or Connect identity/boundary is lost or replaced.
+        // Retire an active offer when the session or Connect identity/boundary is lost or replaced; also publish
+        // the coarse link_prompt_v1 offer eligibility (Windows stays eligible while minimized/tray-hidden).
         runtimeScope.launch {
             var previous: HostGuard? = null
             combine(
@@ -210,6 +211,8 @@ internal class DesktopAccountRuntime(
                 val prev = previous
                 previous = guard
                 val h = host ?: return@collect
+                val eligible = guard.signedIn && guard.linked && guard.ready && !guard.deviceId.isNullOrBlank()
+                connect?.setLinkOfferEligible(eligible)
                 val active = h.ui.value.uri != null || h.ui.value.sent
                 val becameInvalid = !guard.signedIn || !guard.linked || !guard.ready || guard.deviceId.isNullOrBlank()
                 val identityChanged = prev != null && (
@@ -284,7 +287,8 @@ internal class DesktopAccountRuntime(
             loading = authState.loading,
             sessionGeneration = generation,
             googleNotice = googleNotice,
-            onReceiveUri = if (host != null) ::receiveUri else null,
+            onReceiveUri = if (host != null) ({ raw -> receiveUri(raw) }) else null,
+            onReceiveLinkUri = if (host != null) { raw, rid, sender -> receiveUri(raw, linkId = rid, expectedSender = sender) } else null,
             onSignOutAll = ::signOutAll,
         )
     }
@@ -521,7 +525,11 @@ internal class DesktopAccountRuntime(
         tr("Не удалось получить сессию. Обновите код и повторите попытку", "Could not receive the session. Refresh the code and try again")
 
     /** Receives a phone URI, applies the session once and immediately discards the returned cookie string. */
-    suspend fun receiveUri(raw: String): Result<Unit> {
+    suspend fun receiveUri(
+        raw: String,
+        linkId: String? = null,
+        expectedSender: String? = null,
+    ): Result<Unit> {
         val h = host ?: return Result.failure(IllegalStateException(receiveErrorMessage()))
         if (closed || !runtimeScope.isActive) return Result.failure(IllegalStateException(receiveErrorMessage()))
         if (!receiveGuard.compareAndSet(false, true)) {
@@ -530,7 +538,7 @@ internal class DesktopAccountRuntime(
         val job = runtimeScope.async {
             try {
                 @Suppress("UNUSED_VARIABLE")
-                val ignored = h.receiveFromUri(raw)
+                val ignored = h.receiveFromUri(raw, linkId = linkId, expectedSender = expectedSender)
                 // Map to Unit immediately: the cookie header never leaves the host/auth boundary.
                 ignored.map { }
             } catch (ce: CancellationException) {
@@ -588,6 +596,13 @@ internal class DesktopAccountRuntime(
         }
     }
 
+    /** Starts an automatic targeted offer for an incoming broker link prompt (no manual click on B). */
+    fun showAutomaticQr(rid: String, fromDeviceId: String, expiresTs: Long) {
+        enqueueQr { authorizePublication, authorizeOffer ->
+            host?.showAutomatic(rid, fromDeviceId, expiresTs, authorizePublication, authorizeOffer)
+        }
+    }
+
     fun cancelQr() {
         // Revoke authorization synchronously under the admission lock, then cancel the host offer under its own
         // admission lock so no delivery can enqueue after the UI closed, even while the QR consumer is stalled.
@@ -622,6 +637,7 @@ internal class DesktopAccountRuntime(
             return
         }
         try {
+            runCatching { connect?.setLinkOfferEligible(false) }
             synchronized(qrAdmissionLock) {
                 closed = true
                 qrToken.incrementAndGet()

@@ -52,7 +52,7 @@ private fun isAllowedAvatarUrl(raw: String?): Boolean {
  *
  * Rendered once per settings tree: inside [ConnectSettingsCard] when Connect is available, otherwise directly in
  * Settings → General (including the `connect == null` case). The caller supplies the outer card. Device linking and
- * YouTube transfer actions live in the single root «Привязать по QR» / «Привязать другое устройство» dialogs.
+ * YouTube transfer now goes through the single unified «Войти в Google аккаунт» action; manual QR dialogs remain as fallback.
  */
 @Composable
 internal fun DesktopAccountControls(

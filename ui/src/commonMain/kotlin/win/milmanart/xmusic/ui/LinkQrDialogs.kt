@@ -639,7 +639,7 @@ internal fun LinkByQrDialog(
         ) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    tr("Привязать по QR", "Link by QR"),
+                    tr("Ручная привязка", "Manual linking"),
                     style = t(18, FontWeight.SemiBold),
                     modifier = Modifier.weight(1f),
                 )
@@ -969,7 +969,7 @@ internal fun ShareLinkQrDialog(
         ) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    tr("Привязать другое устройство", "Link another device"),
+                    tr("Ручная привязка по QR", "Manual linking by QR"),
                     style = t(18, FontWeight.SemiBold),
                     modifier = Modifier.weight(1f),
                 )
@@ -979,13 +979,13 @@ internal fun ShareLinkQrDialog(
             Text(
                 if (expectYtSync) {
                     tr(
-                        "Отсканируйте QR-код на новом устройстве («Привязать по QR») — привяжет устройство и перенесёт YouTube Music.",
-                        "Scan this QR on the new device (“Link by QR”) to link the device and transfer YouTube Music.",
+                        "Отсканируйте этот QR-код в ручном режиме на новом устройстве — он привяжет устройство и перенесёт YouTube Music.",
+                        "Scan this QR on the new device in manual mode to link it and transfer YouTube Music.",
                     )
                 } else {
                     tr(
-                        "Отсканируйте QR-код на новом устройстве («Привязать по QR») или введите 6-значный код.",
-                        "Scan this QR on the new device (“Link by QR”) or enter the 6-digit code.",
+                        "Отсканируйте этот QR-код в ручном режиме на новом устройстве или введите 6-значный код.",
+                        "Scan this QR on the new device in manual mode or enter the 6-digit code.",
                     )
                 },
                 style = t(13, color = x.onSurfaceVariant),

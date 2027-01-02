@@ -285,6 +285,12 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+        val forceColdSignIn = intent?.getBooleanExtra("force_cold_signin", false) == true
+        val hasDevProbeExtras = BuildConfig.DEV_EXTRAS && listOf(
+            "cookie_cleanup_probe", "solver_probe", "connect_pair", "focus_host_mock", "focus_host",
+        ).any { intent?.hasExtra(it) == true }
+        val allowColdStartGoogleEntry = savedInstanceState == null && !hasDevProbeExtras &&
+            ((!BuildConfig.DEV_EXTRAS && !BuildConfig.DEBUG) || forceColdSignIn)
         setContent {
             val focusHostUi by app.focusHost.ui.collectAsState()
             val focusState by app.localFocus.state.collectAsState()
@@ -395,6 +401,21 @@ class MainActivity : ComponentActivity() {
                     }
                 },
                 onReceiveYtSyncUri = { raw -> syncYouTubeFromUri(raw, app) },
+                onReceiveLinkUri = { raw, rid, sender ->
+                    syncYouTubeFromUri(
+                        raw,
+                        app,
+                        expectedLinkId = rid,
+                        expectedSender = sender,
+                    )
+                },
+                onShowAutomaticLinkQr = { rid, from, expiresTs ->
+                    app.ytSyncHost.showAutomatic(rid, from, expiresTs)
+                },
+                claimColdStartSignIn = if (allowColdStartGoogleEntry) {
+                    { app.claimColdEntrySignIn() }
+                } else null,
+                isOnline = { app.hasValidatedNetwork() },
                 ytSyncOffer = ytSyncOffer,
                 onShowYtSyncQr = {
                     Telemetry.log("yt_qr_host_show", source = "CONNECT")
@@ -626,6 +647,7 @@ class MainActivity : ComponentActivity() {
         // The language may have been changed in the system settings while the app was in the background.
         win.milmanart.xmusic.AppLanguage.refresh()
         val app = application as XMusicApp
+        app.setActivityForeground(true)
         app.connect.onForeground()
         // A foreground host service start that Android refused in the background gets its second chance here.
         app.focusHost.onForeground()
@@ -656,6 +678,7 @@ class MainActivity : ComponentActivity() {
     override fun onPause() {
         focusPrewarm?.cancel()
         focusPrewarm = null
+        (application as XMusicApp).setActivityForeground(false)
         (application as XMusicApp).localFocus.setPrewarmForeground(false)
         (application as XMusicApp).homeSession.onBackground()
         (application as XMusicApp).updates.onBackground(this)

@@ -12,6 +12,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import win.milmanart.xmusic.connect.ConnectClient
+import win.milmanart.xmusic.connect.linkShownReference
 import win.milmanart.xmusic.crashLogger
 import win.milmanart.xmusic.ui.YtSyncOfferUi
 
@@ -34,8 +35,12 @@ class YtSyncHost(private val app: XMusicApp) {
     private val bindLock = Any()
     private var boundClient: ConnectClient? = null
     private val requestHandler: (String, Int, String, String) -> Unit = { from, reqId, sid, challenge ->
-        onRequest(from, reqId, sid, challenge)
+        onRequest(from, reqId, sid, challenge, null, null)
     }
+    private val linkRequestHandler: (String, Int, String, String, String, ConnectClient.SyncSession?) -> Unit =
+        { from, reqId, sid, challenge, linkId, session ->
+            onRequest(from, reqId, sid, challenge, linkId, session)
+        }
     private val ackHandler: (String, String, Boolean, String) -> Unit = { from, sid, ok, error ->
         onAck(from, sid, ok, error)
     }
@@ -65,9 +70,11 @@ class YtSyncHost(private val app: XMusicApp) {
             boundClient = c
             if (old != null) {
                 runCatching { if (old.onYtSyncRequest === requestHandler) old.onYtSyncRequest = null }
+                runCatching { if (old.onLinkYtSyncRequest === linkRequestHandler) old.onLinkYtSyncRequest = null }
                 runCatching { if (old.onYtSyncAck === ackHandler) old.onYtSyncAck = null }
             }
             c.onYtSyncRequest = requestHandler
+            c.onLinkYtSyncRequest = linkRequestHandler
             c.onYtSyncAck = ackHandler
             // An offer pinned to the previous endpoint/client cannot survive rebinding.
             if (old != null) {
@@ -140,7 +147,87 @@ class YtSyncHost(private val app: XMusicApp) {
                     } else if (state.done) {
                         stop = true
                     } else if (!liveReadyLocked()) {
-                        state.cancel()
+                        if (state.linkId != null) state.fail("offline") else state.cancel()
+                        jobsToCancel = drainDeliveryJobsLocked()
+                        _ui.value = state.snapshotUi()
+                        stop = true
+                    } else if (state.expireIfDue()) {
+                        jobsToCancel = drainDeliveryJobsLocked()
+                        _ui.value = state.snapshotUi()
+                        stop = true
+                    } else {
+                        _ui.value = state.snapshotUi()
+                    }
+                }
+                jobsToCancel.forEach { it.cancel() }
+                if (stop) break
+            }
+        }
+        synchronized(lock) {
+            if (!stopped && state.generation == gen && state.offer === fresh) {
+                ticker?.cancel()
+                ticker = newTicker
+            } else {
+                newTicker.cancel()
+            }
+        }
+    }
+
+    /** Starts a targeted automatic offer bound to broker prompt [rid] for requester [fromDeviceId]. */
+    fun showAutomatic(rid: String, fromDeviceId: String, expiresTs: Long) {
+        if (stopped) return
+        val client = app.connect
+        rebindConnect(client)
+        val ui = client.ui.value
+        val deviceId = ui.deviceId?.takeIf { it.isNotBlank() }
+        when {
+            deviceId == null || !ui.linked -> return failAutomatic(rid, "not_linked")
+            !ui.ready -> return failAutomatic(rid, "offline")
+        }
+        val snapshot = app.currentYouTubeCookieSnapshot()
+        if (snapshot == null || !hasYouTubeSessionCookie(snapshot.cookie)) return failAutomatic(rid, "not_signed_in")
+        val fresh = createYtSyncOffer(deviceId)
+        val ticket = client.syncSession.value
+        val epoch = snapshot.epoch
+        val remainingMs = (expiresTs - client.serverNowMs()).coerceIn(0L, 90_000L)
+        val localDeadline = win.milmanart.xmusic.Platform.nowMs() + remainingMs
+        val oldTicker: Job?
+        val staleJobs: List<Job>
+        val gen: Long
+        synchronized(lock) {
+            if (stopped) {
+                fresh.key.fill(0)
+                return
+            }
+            oldTicker = ticker
+            ticker = null
+            staleJobs = drainDeliveryJobsLocked()
+            state.start(
+                fresh,
+                linkId = rid,
+                ref = linkShownReference(fresh.sid),
+                preboundRecipient = fromDeviceId,
+                expiresAtMsOverride = localDeadline,
+            )
+            offerTicket = ticket
+            offerEpoch = epoch
+            gen = state.generation
+            _ui.value = state.snapshotUi()
+        }
+        oldTicker?.cancel()
+        staleJobs.forEach { it.cancel() }
+        val newTicker = scope.launch {
+            while (true) {
+                delay(1_000)
+                var stop = false
+                var jobsToCancel: List<Job> = emptyList()
+                synchronized(lock) {
+                    if (stopped || state.generation != gen || state.offer !== fresh) {
+                        stop = true
+                    } else if (state.done) {
+                        stop = true
+                    } else if (!liveReadyLocked()) {
+                        if (state.linkId != null) state.fail("offline") else state.cancel()
                         jobsToCancel = drainDeliveryJobsLocked()
                         _ui.value = state.snapshotUi()
                         stop = true
@@ -188,7 +275,23 @@ class YtSyncHost(private val app: XMusicApp) {
         synchronized(lock) {
             oldTicker = ticker
             ticker = null
-            state.fail(message)
+            state.failManual(message)
+            offerTicket = null
+            staleJobs = drainDeliveryJobsLocked()
+            _ui.value = state.snapshotUi()
+        }
+        oldTicker?.cancel()
+        staleJobs.forEach { it.cancel() }
+    }
+
+    /** Automatic prompt validation failed before a QR exists: keep rid so B can show its error/fallback. */
+    private fun failAutomatic(rid: String, message: String) {
+        val oldTicker: Job?
+        val staleJobs: List<Job>
+        synchronized(lock) {
+            oldTicker = ticker
+            ticker = null
+            state.failForLink(rid, message)
             offerTicket = null
             staleJobs = drainDeliveryJobsLocked()
             _ui.value = state.snapshotUi()
@@ -242,7 +345,14 @@ class YtSyncHost(private val app: XMusicApp) {
         )
     }
 
-    private fun onRequest(from: String, reqId: Int, sid: String, challenge: String) {
+    private fun onRequest(
+        from: String,
+        reqId: Int,
+        sid: String,
+        challenge: String,
+        requestLinkId: String?,
+        dispatchTicket: ConnectClient.SyncSession?,
+    ) {
         val request: YtSyncOfferState.HeldRequest
         val pinnedTicket: ConnectClient.SyncSession
         val pinnedClient: ConnectClient
@@ -252,11 +362,11 @@ class YtSyncHost(private val app: XMusicApp) {
             val live = liveReadyLocked()
             val ticket = offerTicket
             val client = boundClient
-            if (!live || ticket == null || client == null) {
+            if (!live || ticket == null || client == null || (dispatchTicket != null && dispatchTicket !== ticket)) {
                 sendExpiredPinnedLocked(from, reqId, sid)
                 return
             }
-            val begun = state.beginRequest(from, sid, liveReady = true)
+            val begun = state.beginRequest(from, sid, liveReady = true, requestLinkId = requestLinkId)
             if (begun == null) {
                 sendExpiredPinnedLocked(from, reqId, sid)
                 return

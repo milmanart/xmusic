@@ -167,6 +167,19 @@ class DesktopYtSyncTest {
                             put("device_id", "pc1")
                             put("devices", JsonArray(emptyList()))
                             put("config_ver", 0)
+                            put("link_prompt_v1", true)
+                        })
+                        "link.ready", "link.shown", "link.end" -> if (id != null) c.send(buildJsonObject {
+                            put("re", id)
+                            put("t", "ok")
+                        })
+                        "link.request" -> if (id != null) c.send(buildJsonObject {
+                            put("re", id)
+                            put("t", "link.queued")
+                            put("attempt", msg["attempt"] ?: JsonPrimitive(1))
+                            put("rid", "rid-auto")
+                            put("to", "a_dev")
+                            put("expires_ts", System.currentTimeMillis() + 90_000L)
                         })
                         "time" -> c.send(buildJsonObject {
                             if (id != null) put("re", id)
@@ -1068,4 +1081,118 @@ class DesktopYtSyncTest {
             }
         }
     }
+    @Test
+    fun automaticOfferBindsPromptRecipientAndLinkIdBeforeSealing() = runBlocking {
+        val broker = YtSyncTestBroker()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val (client, http) = connectPc(broker)
+        try {
+            assertTrue(awaitTrue(5_000) { client.ui.value.linkPromptSupported })
+            val host = DesktopYtSyncHost(
+                connect = client,
+                scope = scope,
+                cookiesProvider = { "SAPISID=abc; __Secure-3PAPISID=def" },
+                onCookiesReceived = { true },
+            )
+            host.nowMs = { System.currentTimeMillis() }
+            host.start()
+            host.showAutomatic(
+                rid = "rid-auto",
+                fromDeviceId = "a_dev",
+                expiresTs = client.serverNowMs() + 60_000L,
+                authorizePublication = { true },
+                authorizeOffer = { true },
+            )
+            assertTrue(awaitTrue(5_000) {
+                host.ui.value.linkId == "rid-auto" && host.ui.value.uri != null && host.ui.value.ref != null
+            }, "automatic offer did not publish: ${host.ui.value}")
+            val uri = assertNotNull(host.ui.value.uri)
+            val sid = uri.substringAfter("s=").substringBefore("&")
+            val ref = assertNotNull(host.ui.value.ref)
+            assertEquals(6, ref.length)
+            assertEquals("rid-auto", host.ui.value.linkId)
+            // No pair.create is ever issued for an automatic prompt.
+            assertTrue(broker.framesOfType("pair.create").isEmpty())
+
+            // Wrong link_id or sender is rejected before the one-shot key is spent; the correct sender then gets data.
+            broker.push(buildJsonObject {
+                put("t", "yt.sync.req"); put("id", 401); put("from", "evil_dev")
+                put("sid", sid); put("challenge", "ch-1"); put("link_id", "rid-auto")
+            })
+            assertTrue(awaitTrue(5_000) { broker.framesOfType("yt.sync.res").isNotEmpty() })
+            val firstRes = broker.framesOfType("yt.sync.res").last()
+            assertEquals("expired", firstRes["error"]?.jsonPrimitive?.contentOrNull)
+            assertFalse(host.ui.value.sent, "rejected request must not consume the offer")
+            assertNotNull(host.ui.value.uri)
+
+            broker.push(buildJsonObject {
+                put("t", "yt.sync.req"); put("id", 402); put("from", "a_dev")
+                put("sid", sid); put("challenge", "ch-2"); put("link_id", "rid-auto")
+            })
+            assertTrue(awaitTrue(5_000) {
+                broker.framesOfType("yt.sync.res").any { it["re"]?.jsonPrimitive?.intOrNull == 402 && it["nonce"] != null }
+            }, "valid automatic pull did not receive sealed data")
+            assertTrue(awaitTrue(2_000) { host.ui.value.sent && host.ui.value.uri == null })
+            broker.push(buildJsonObject {
+                put("t", "yt.sync.ack"); put("from", "a_dev"); put("sid", sid); put("ok", true)
+            })
+            assertTrue(awaitTrue(5_000) { host.ui.value.done })
+            assertEquals("rid-auto", host.ui.value.linkId, "done snapshot keeps prompt id for the UI")
+            assertNull(host.activeOfferKeyForTest(), "offer key must be wiped after ACK")
+        } finally {
+            scope.cancel()
+            client.close()
+            http.close()
+            broker.close()
+        }
+    }
+
+    @Test
+    fun connectClientTracksAutomaticPromptOutgoingShownAndEnded() = runBlocking {
+        val broker = YtSyncTestBroker()
+        val (client, http) = connectPc(broker)
+        try {
+            assertTrue(awaitTrue(5_000) { client.ui.value.linkPromptSupported })
+            broker.push(buildJsonObject {
+                put("t", "link.prompt"); put("rid", "rid-in"); put("from", "pc-a")
+                put("name", "Alex PC"); put("platform", "windows"); put("expires_ts", System.currentTimeMillis() + 60_000L)
+            })
+            assertTrue(awaitTrue(5_000) { client.ui.value.incomingLinkPrompt?.rid == "rid-in" })
+            val incoming = assertNotNull(client.ui.value.incomingLinkPrompt)
+            assertEquals("Alex PC", incoming.fromName)
+            assertEquals("windows", incoming.platform)
+            assertTrue(client.markLinkShown("rid-in", "123456").isSuccess)
+            assertTrue(awaitTrue(5_000) {
+                broker.framesOfType("link.shown").any { it["rid"]?.jsonPrimitive?.contentOrNull == "rid-in" }
+            })
+            broker.push(buildJsonObject { put("t", "link.ended"); put("rid", "rid-in"); put("reason", "completed") })
+            assertTrue(awaitTrue(5_000) { client.ui.value.incomingLinkPrompt == null })
+
+            assertTrue(client.requestLinkPrompt().isSuccess)
+            assertTrue(awaitTrue(5_000) {
+                client.ui.value.outgoingLinkAttempt?.rid == "rid-auto" &&
+                    client.ui.value.outgoingLinkAttempt?.phase == win.milmanart.xmusic.connect.LinkAttemptPhase.QUEUED
+            })
+            val attempt = assertNotNull(client.ui.value.outgoingLinkAttempt).attempt
+            assertEquals("a_dev", client.ui.value.outgoingLinkAttempt?.toDeviceId)
+            broker.push(buildJsonObject {
+                put("t", "link.shown"); put("rid", "rid-auto"); put("attempt", attempt); put("from", "a_dev")
+                put("ref", "654321"); put("expires_ts", System.currentTimeMillis() + 60_000L)
+            })
+            assertTrue(awaitTrue(5_000) {
+                val out = client.ui.value.outgoingLinkAttempt
+                out?.phase == win.milmanart.xmusic.connect.LinkAttemptPhase.SHOWN && out.ref == "654321"
+            })
+            assertTrue(client.endLink(attempt = attempt, reason = "cancelled").isSuccess)
+            assertNull(client.ui.value.outgoingLinkAttempt)
+            assertTrue(awaitTrue(5_000) {
+                broker.framesOfType("link.end").any { it["attempt"]?.jsonPrimitive?.intOrNull == attempt }
+            })
+        } finally {
+            client.close()
+            http.close()
+            broker.close()
+        }
+    }
+
 }

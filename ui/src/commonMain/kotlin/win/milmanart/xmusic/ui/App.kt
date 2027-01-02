@@ -81,10 +81,13 @@ import coil3.memory.MemoryCache
 import coil3.network.ktor3.KtorNetworkFetcherFactory
 import dev.chrisbanes.haze.hazeSource
 import dev.chrisbanes.haze.rememberHazeState
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import win.milmanart.xmusic.AppLanguage
@@ -96,7 +99,10 @@ import win.milmanart.xmusic.capability.FeatureKey
 import win.milmanart.xmusic.capability.FeatureState
 import win.milmanart.xmusic.capability.ReasonCode
 import win.milmanart.xmusic.connect.ConnectClient
+import win.milmanart.xmusic.connect.ConnectException
 import win.milmanart.xmusic.connect.ConnectUi
+import win.milmanart.xmusic.connect.LinkAttemptPhase
+import win.milmanart.xmusic.connect.OutgoingLinkAttempt
 import win.milmanart.xmusic.innertube.ExploreView
 import win.milmanart.xmusic.innertube.InnerTube
 import win.milmanart.xmusic.innertube.Prefs
@@ -217,6 +223,14 @@ fun App(
     onYouTubeSignIn: (() -> Unit)? = null,
     onYouTubeSignOut: (() -> Unit)? = null,
     onReceiveYtSyncUri: (suspend (String) -> Result<Unit>)? = null,
+    /** Automatic link receiver: raw QR/link, broker rid and the selected sender device id. */
+    onReceiveLinkUri: (suspend (raw: String, rid: String, senderDeviceId: String) -> Result<Unit>)? = null,
+    /** Device B automatic prompt hook: asks the host to mint a targeted YouTube-only QR for [rid]. */
+    onShowAutomaticLinkQr: ((rid: String, fromDeviceId: String, expiresTs: Long) -> Unit)? = null,
+    /** Android-only process-scoped cold-start latch; null on Windows/desktop (never auto-offer at startup). */
+    claimColdStartSignIn: (() -> Boolean)? = null,
+    /** Cold-start network guard (validated internet reachability); null means online/legacy. */
+    isOnline: (() -> Boolean)? = null,
     onCopyFocusDiagnostics: (() -> Boolean)? = null,
     onCopyText: ((String) -> Boolean)? = null,
     focusHost: FocusHostUi = FocusHostUi(),
@@ -341,6 +355,19 @@ fun App(
             ytSyncAllowed -> onReceiveYtSyncUri
             else -> null
         }
+        val gatedReceiveLinkUri: (suspend (String, String, String) -> Result<Unit>)? = when {
+            !connectAllowed -> null
+            desktop != null -> if (ytSyncAllowed) desktop.account.onReceiveLinkUri else null
+            ytSyncAllowed -> onReceiveLinkUri
+            else -> null
+        }
+        val latestSignInAllowed by rememberUpdatedState(signInAllowed)
+        val latestYtSyncAllowed by rememberUpdatedState(ytSyncAllowed)
+        val latestAccountSignedIn by rememberUpdatedState(accountSignedIn)
+        val latestGatedGoogleSignIn by rememberUpdatedState(gatedGoogleSignIn)
+        val latestGatedYouTubeSignIn by rememberUpdatedState(gatedYouTubeSignIn)
+        val latestGatedReceiveLinkUri by rememberUpdatedState(gatedReceiveLinkUri)
+        val latestOnShowAutomaticLinkQr by rememberUpdatedState(onShowAutomaticLinkQr)
         // Desktop QR sender needs a confirmed YouTube session, linked/ready Connect with a device id, and a callback.
         val gatedShowYtSyncQr: (() -> Unit)? = if (desktop != null) {
             if (desktop.account.signedIn && connect != null && connectUi.linked && connectUi.ready &&
@@ -400,6 +427,15 @@ fun App(
         var showDevices by remember { mutableStateOf(false) }
         var showLinkByQrDialog by remember { mutableStateOf(false) }
         var showShareLinkQr by remember { mutableStateOf(false) }
+        var signInDialog by remember { mutableStateOf<SignInDialogState?>(null) }
+        var signInError by remember { mutableStateOf<String?>(null) }
+        var signInSaving by remember { mutableStateOf(false) }
+        var signInFlowGen by remember { mutableLongStateOf(0L) }
+        var signInAuthJob by remember { mutableStateOf<Job?>(null) }
+        var signInRequestJob by remember { mutableStateOf<Job?>(null) }
+        var signInReceiveJob by remember { mutableStateOf<Job?>(null) }
+        var autoPromptActiveRid by remember { mutableStateOf<String?>(null) }
+        var accountDeleteDialogOpen by remember { mutableStateOf(false) }
         var sharePairCode by remember { mutableStateOf<String?>(null) }
         var sharePairExpiresTs by remember { mutableStateOf<Long?>(null) }
         var sharePairBusy by remember { mutableStateOf(false) }
@@ -542,6 +578,207 @@ fun App(
             }
         }
         val appScope = rememberCoroutineScope()
+
+        fun closeSignInDialog() {
+            signInFlowGen += 1
+            signInAuthJob?.cancel()
+            signInAuthJob = null
+            signInRequestJob?.cancel()
+            signInRequestJob = null
+            if (!signInSaving) {
+                signInReceiveJob?.cancel()
+                signInReceiveJob = null
+            }
+            signInDialog = null
+            signInError = null
+            signInSaving = false
+            val client = connect
+            val att = client?.ui?.value?.outgoingLinkAttempt
+            if (client != null && att != null && att.phase == LinkAttemptPhase.ENDED) {
+                appScope.launch { runCatching { client.clearLinkPromptState(attempt = att.attempt) } }
+            }
+        }
+
+        fun cancelUnifiedSignIn() {
+            signInFlowGen += 1
+            signInAuthJob?.cancel()
+            signInAuthJob = null
+            signInRequestJob?.cancel()
+            signInRequestJob = null
+            if (!signInSaving) {
+                signInReceiveJob?.cancel()
+                signInReceiveJob = null
+            }
+            signInDialog = null
+            signInError = null
+            signInSaving = false
+            val client = connect
+            val att = client?.ui?.value?.outgoingLinkAttempt
+            if (client != null && att != null) {
+                if (att.phase != LinkAttemptPhase.ENDED) {
+                    appScope.launch { runCatching { client.endLink(attempt = att.attempt, reason = "cancelled") } }
+                } else {
+                    appScope.launch { runCatching { client.clearLinkPromptState(attempt = att.attempt) } }
+                }
+            }
+        }
+
+        fun requestAutomaticFromB(client: ConnectClient, gen: Long) {
+            if (gen != signInFlowGen) return
+            val uiNow = client.ui.value
+            fun fail(message: String) {
+                signInError = message
+                signInDialog = SignInDialogState.Error(message)
+            }
+            when {
+                !uiNow.linked -> {
+                    fail(tr("Устройство не привязано", "This device is not linked"))
+                    return
+                }
+                !uiNow.ready -> {
+                    fail(tr("Нет связи с сервером", "No connection to the server"))
+                    return
+                }
+                latestGatedReceiveLinkUri == null -> {
+                    fail(tr("Вход в YouTube Music недоступен на этом устройстве", "YouTube Music sign-in is unavailable on this device"))
+                    return
+                }
+                !uiNow.linkPromptSupported -> {
+                    fail(connectErrorText(ConnectException("unsupported", "unsupported"), Lang.isRu))
+                    return
+                }
+            }
+            signInError = null
+            signInRequestJob?.cancel()
+            signInRequestJob = appScope.launch {
+                // Retire any previous ended/active attempt locally before publishing Receiving, so a stale
+                // ended attempt cannot flash an error into the new dialog.
+                val cur = client.ui.value.outgoingLinkAttempt
+                if (cur != null) {
+                    if (cur.phase == LinkAttemptPhase.ENDED) {
+                        runCatching { client.clearLinkPromptState(attempt = cur.attempt) }
+                    } else {
+                        runCatching { client.endLink(attempt = cur.attempt, reason = "cancelled") }
+                    }
+                }
+                if (gen != signInFlowGen) return@launch
+                signInDialog = SignInDialogState.Receiving
+                val result = try {
+                    client.requestLinkPrompt()
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    Result.failure(t)
+                }
+                if (gen != signInFlowGen) return@launch
+                if (result.isFailure && !signInSaving) {
+                    val err = result.exceptionOrNull() ?: ConnectException("failed", "failed")
+                    val msg = connectErrorText(err, Lang.isRu)
+                    signInError = msg
+                    signInDialog = SignInDialogState.Error(msg)
+                    val att = client.ui.value.outgoingLinkAttempt
+                    if (att != null && att.phase == LinkAttemptPhase.ENDED) {
+                        runCatching { client.clearLinkPromptState(attempt = att.attempt) }
+                    }
+                }
+            }
+        }
+
+        fun startUnifiedSignIn() {
+            val client = connect ?: return
+            if (!connectAllowed || signInSaving) return
+            signInFlowGen += 1
+            val gen = signInFlowGen
+            signInAuthJob?.cancel()
+            signInAuthJob = null
+            signInRequestJob?.cancel()
+            signInRequestJob = null
+            signInError = null
+            signInSaving = false
+            signInDialog = null
+            val uiNow = client.ui.value
+            if (!uiNow.linked) {
+                val picker = latestGatedGoogleSignIn
+                if (picker == null) {
+                    if (!latestSignInAllowed) {
+                        // Connect-only/guest capability: keep the manual QR/code pairing flow reachable.
+                        showLinkByQrDialog = true
+                    } else {
+                        val msg = tr("Вход через Google недоступен", "Google sign-in is unavailable")
+                        signInError = msg
+                        signInDialog = SignInDialogState.Error(msg)
+                    }
+                    return
+                }
+                signInDialog = SignInDialogState.Authorizing
+                signInAuthJob = appScope.launch {
+                    var oidcError: String? = null
+                    val outcome = runConnectGoogleSignIn(client, picker) { message -> oidcError = message }
+                    if (gen != signInFlowGen) return@launch
+                    when (outcome) {
+                        GoogleFlowOutcome.CANCELLED -> {
+                            // Quiet guest: explicit cancel never opens an error or retry dialog.
+                            if (signInDialog == SignInDialogState.Authorizing) signInDialog = null
+                            signInError = null
+                        }
+                        GoogleFlowOutcome.FAILED -> {
+                            val msg = oidcError ?: tr("Не удалось войти", "Sign-in failed")
+                            signInError = msg
+                            signInDialog = SignInDialogState.Error(msg)
+                        }
+                        GoogleFlowOutcome.SUCCESS -> {
+                            val ready = withTimeoutOrNull(12_000L) {
+                                client.ui.first { it.linked && it.ready }
+                            } != null
+                            if (gen != signInFlowGen) return@launch
+                            if (!ready) {
+                                val msg = tr("Нет связи с сервером", "No connection to the server")
+                                signInError = msg
+                                signInDialog = SignInDialogState.Error(msg)
+                                return@launch
+                            }
+                            if (latestAccountSignedIn) {
+                                signInDialog = null
+                                pushToast(tr("Вы вошли", "You're signed in"))
+                                return@launch
+                            }
+                            if (latestYtSyncAllowed) {
+                                requestAutomaticFromB(client, gen)
+                            } else {
+                                signInDialog = null
+                                pushToast(tr("Устройство привязано", "Device linked"))
+                            }
+                        }
+                    }
+                }
+            } else {
+                if (latestAccountSignedIn) return
+                if (!latestYtSyncAllowed) {
+                    if (!latestSignInAllowed && latestGatedGoogleSignIn == null) {
+                        showLinkByQrDialog = true
+                    } else {
+                        val msg = tr(
+                            "Вход в YouTube Music недоступен на этом устройстве",
+                            "YouTube Music sign-in is unavailable on this device",
+                        )
+                        signInError = msg
+                        signInDialog = SignInDialogState.Error(msg)
+                    }
+                    return
+                }
+                requestAutomaticFromB(client, gen)
+            }
+        }
+
+        fun openUnifiedSignIn() {
+            // Manual sign-in taps consume the one-per-process cold-start latch.
+            claimColdStartSignIn?.invoke()
+            startUnifiedSignIn()
+        }
+
+        val unifiedSignInAction: (() -> Unit)? =
+            if (connect != null && connectAllowed) ({ openUnifiedSignIn() }) else gatedYouTubeSignIn
+
         fun requestSharePairCode(client: ConnectClient) {
             sharePairJob?.cancel()
             sharePairRequestGeneration += 1
@@ -666,6 +903,113 @@ fun App(
         }
         LaunchedEffect(Unit) {
             player.toasts.collect { msg -> pushToast(msg) }
+        }
+
+        // Device B: an incoming broker link prompt opens the automatic QR modal without a click, and the host
+        // mints a fresh targeted YouTube-only offer. Remote link.ended clears the prompt; local expiry also closes.
+        LaunchedEffect(connectUi.incomingLinkPrompt?.rid, connectAllowed) {
+            val prompt = connectUi.incomingLinkPrompt?.takeIf { connectAllowed }
+            if (prompt != null) {
+                if (autoPromptActiveRid != prompt.rid) {
+                    if (autoPromptActiveRid != null) onCloseYtSyncQr?.invoke()
+                    if (showShareLinkQr) closeShareLinkQr()
+                    if (showLinkByQrDialog) showLinkByQrDialog = false
+                    autoPromptActiveRid = prompt.rid
+                    latestOnShowAutomaticLinkQr?.invoke(prompt.rid, prompt.fromDeviceId, prompt.expiresTs)
+                }
+            } else if (autoPromptActiveRid != null) {
+                autoPromptActiveRid = null
+                onCloseYtSyncQr?.invoke()
+            }
+        }
+        LaunchedEffect(connectUi.incomingLinkPrompt?.rid, connectUi.incomingLinkPrompt?.expiresTs) {
+            val prompt = connectUi.incomingLinkPrompt ?: return@LaunchedEffect
+            val client = connect ?: return@LaunchedEffect
+            val remaining = (prompt.expiresTs - client.serverNowMs()).coerceIn(0L, 180_000L)
+            if (remaining > 0L) delay(remaining + 150L)
+            if (connect?.ui?.value?.incomingLinkPrompt?.rid == prompt.rid) {
+                runCatching { client.clearLinkPromptState(rid = prompt.rid) }
+                onCloseYtSyncQr?.invoke()
+            }
+        }
+
+        // Device A: react to the broker's terminal `link.ended` while the receive dialog is waiting/shown.
+        val outgoingNow = connectUi.outgoingLinkAttempt
+        LaunchedEffect(outgoingNow?.attempt, outgoingNow?.phase, outgoingNow?.reason, signInDialog, signInSaving) {
+            val attempt = outgoingNow ?: return@LaunchedEffect
+            if (signInDialog != SignInDialogState.Receiving) return@LaunchedEffect
+            if (signInSaving) return@LaunchedEffect
+            if (attempt.phase != LinkAttemptPhase.ENDED) return@LaunchedEffect
+            when (attempt.reason) {
+                "completed" -> Unit // the receive callback closes after save + positive ACK
+                "cancelled" -> {
+                    signInDialog = null
+                    signInError = null
+                }
+                else -> {
+                    val msg = linkEndedMessage(attempt.reason)
+                    signInError = msg
+                    signInDialog = SignInDialogState.Error(msg)
+                    val client = connect
+                    if (client != null) {
+                        appScope.launch { runCatching { client.clearLinkPromptState(attempt = attempt.attempt) } }
+                    }
+                }
+            }
+        }
+
+        // If YouTube Music became signed in (e.g. from another path) while waiting for the peer, cancel the prompt.
+        // During Saving the callback owns save + positive ACK and closes the dialog afterwards.
+        LaunchedEffect(accountSignedIn, signInSaving) {
+            if (accountSignedIn && !signInSaving && signInDialog == SignInDialogState.Receiving) {
+                val client = connect
+                val attempt = client?.ui?.value?.outgoingLinkAttempt
+                if (client != null && attempt != null && attempt.phase != LinkAttemptPhase.ENDED) {
+                    appScope.launch { runCatching { client.endLink(attempt = attempt.attempt, reason = "cancelled") } }
+                }
+                signInDialog = null
+                signInError = null
+                pushToast(tr("Вы вошли", "You're signed in"))
+            }
+        }
+
+        // Android-only cold-start Google account offer: waits for the first settled capability snapshot and yields
+        // to blocking modals (Focus setup/update flow/account deletion). One process-wide latch per cold launch.
+        val coldBlockingModal = focusModuleUndecided ||
+            (focusModelOffer != null && (capSnapshot == null || focusModuleOn)) ||
+            accountDeleteDialogOpen ||
+            update.state == win.milmanart.xmusic.update.State.PERMISSION ||
+            update.state == win.milmanart.xmusic.update.State.DOWNLOADING ||
+            update.state == win.milmanart.xmusic.update.State.INSTALLING ||
+            update.state == win.milmanart.xmusic.update.State.CONFIRMATION
+        val coldCapSettled = capSnapshot != null &&
+            capSnapshot[FeatureKey.CONNECT_SYNC] != FeatureState.Unknown &&
+            capSnapshot[FeatureKey.CONNECT_SYNC] != FeatureState.Probing &&
+            capSnapshot[FeatureKey.YOUTUBE_SIGN_IN] != FeatureState.Unknown &&
+            capSnapshot[FeatureKey.YOUTUBE_SIGN_IN] != FeatureState.Probing
+        LaunchedEffect(
+            claimColdStartSignIn,
+            capSnapshot,
+            connectUi.linked,
+            connectUi.ready,
+            connectUi.signOutPending,
+            accountSignedIn,
+            connectAllowed,
+            signInAllowed,
+            coldBlockingModal,
+            signInDialog,
+        ) {
+            val claim = claimColdStartSignIn ?: return@LaunchedEffect
+            if (signInDialog != null) return@LaunchedEffect
+            if (!coldCapSettled) return@LaunchedEffect
+            if (coldBlockingModal) return@LaunchedEffect
+            if (!connectAllowed || !signInAllowed) return@LaunchedEffect
+            if (connectUi.linked || accountSignedIn) return@LaunchedEffect
+            if (connectUi.signOutPending) return@LaunchedEffect
+            if (gatedGoogleSignIn == null) return@LaunchedEffect
+            if (isOnline?.invoke() == false) return@LaunchedEffect
+            if (!claim()) return@LaunchedEffect
+            startUnifiedSignIn()
         }
 
         // The page is the haze source: the floating cards blur whatever scrolls under them.
@@ -915,7 +1259,7 @@ fun App(
                                             onOpenDevices = devicesAction,
                                             onOpenAlbum = { id, title -> openCatalog(Tile(Tile.Kind.ALBUM, id, title, "", null), false) },
                                             signedIn = accountSignedIn,
-                                            onSignIn = gatedYouTubeSignIn,
+                                            onSignIn = unifiedSignInAction,
                                             onLikeChanged = { cache.library = null },
                                             focusAvailable = focusSurfaceAllowed,
                                             downloadsAvailable = offlineAllowed,
@@ -985,6 +1329,7 @@ fun App(
                                     open = ::open,
                                     onYouTubeSignIn = gatedYouTubeSignIn,
                                     onOpenLinkByQr = if (connect != null && connectAllowed) ({ openLinkByQr() }) else null,
+                                    onSignIn = unifiedSignInAction,
                                     connectLinked = connectUi.linked,
                                     onOpenArtist = openArtistFromPage,
                                     onCandidatesDiscovered = onCandidatesDiscovered,
@@ -1034,6 +1379,8 @@ fun App(
                                     accountSignedIn, gatedYouTubeSignIn, onYouTubeSignOut,
                                     onOpenLinkByQr = if (connect != null && connectAllowed) ({ openLinkByQr() }) else null,
                                     onOpenShareLinkQr = if (connect != null && connectAllowed) ({ openShareLinkQr() }) else null,
+                                    onSignIn = unifiedSignInAction,
+                                    onAccountDeletionDialogChange = { accountDeleteDialogOpen = it },
                                     onToast = { msg -> pushToast(msg) },
                                     onCopyText = copyText,
                                     developerMode = developerMode,
@@ -1209,7 +1556,7 @@ fun App(
                             onOpenAlbum = { id, title -> openCatalog(Tile(Tile.Kind.ALBUM, id, title, "", null), true) },
                             onCopyText = copyText,
                             signedIn = accountSignedIn,
-                            onSignIn = gatedYouTubeSignIn,
+                            onSignIn = unifiedSignInAction,
                             onLikeChanged = { cache.library = null },
                             onOpenQueue = { showQueue = true },
                             connectUi = connectUi,
@@ -1237,7 +1584,7 @@ fun App(
                             onOpenAlbum = { id, title -> openCatalog(Tile(Tile.Kind.ALBUM, id, title, "", null), true) },
                             onCopyText = copyText,
                             signedIn = accountSignedIn,
-                            onSignIn = gatedYouTubeSignIn,
+                            onSignIn = unifiedSignInAction,
                             onLikeChanged = { cache.library = null },
                             onOpenQueue = { showQueue = true },
                             connectUi = connectUi,
@@ -1367,6 +1714,112 @@ fun App(
                             desktopMode = desktop != null,
                             onRefresh = { refreshShareLinkQr() },
                             onClose = { closeShareLinkQr() },
+                            onCopyText = copyText,
+                        )
+                    }
+                    // Device A unified sign-in dialog (authorizing / waiting / receiving / error+fallback).
+                    val activeSignIn = signInDialog
+                    if (activeSignIn != null && connect != null && connectAllowed) {
+                        val receiving = activeSignIn == SignInDialogState.Receiving
+                        AutomaticLinkReceiveDialog(
+                            attempt = if (receiving) connectUi.outgoingLinkAttempt else null,
+                            busy = receiving && signInSaving,
+                            error = (activeSignIn as? SignInDialogState.Error)?.message,
+                            authorizing = activeSignIn == SignInDialogState.Authorizing,
+                            onCancel = {
+                                when (activeSignIn) {
+                                    SignInDialogState.Authorizing, SignInDialogState.Receiving -> cancelUnifiedSignIn()
+                                    else -> closeSignInDialog()
+                                }
+                            },
+                            onRetry = { startUnifiedSignIn() },
+                            onClose = { closeSignInDialog() },
+                            onReceive = { raw, rid, sender, _ ->
+                                if (!signInSaving) {
+                                    val recv = latestGatedReceiveLinkUri
+                                    if (recv == null) {
+                                        val msg = tr(
+                                            "Вход в YouTube Music недоступен на этом устройстве",
+                                            "YouTube Music sign-in is unavailable on this device",
+                                        )
+                                        signInError = msg
+                                        signInDialog = SignInDialogState.Error(msg)
+                                    } else {
+                                        signInSaving = true
+                                        signInError = null
+                                        signInReceiveJob?.cancel()
+                                        val gen = signInFlowGen
+                                        signInReceiveJob = appScope.launch {
+                                            val result = try {
+                                                recv(raw, rid, sender)
+                                            } catch (ce: CancellationException) {
+                                                throw ce
+                                            } catch (t: Throwable) {
+                                                Result.failure(t)
+                                            }
+                                            if (gen != signInFlowGen) return@launch
+                                            signInSaving = false
+                                            if (result.isSuccess) {
+                                                val att = connect.ui.value.outgoingLinkAttempt
+                                                if (att != null) {
+                                                    runCatching { connect.clearLinkPromptState(attempt = att.attempt) }
+                                                }
+                                                signInDialog = null
+                                                signInError = null
+                                                pushToast(tr("Вы вошли", "You're signed in"))
+                                            } else {
+                                                val msg = safeReceiveErrorMessage(result.exceptionOrNull())
+                                                signInError = msg
+                                                signInDialog = SignInDialogState.Error(msg)
+                                                val att = connect.ui.value.outgoingLinkAttempt
+                                                if (att != null) {
+                                                    runCatching { connect.endLink(attempt = att.attempt, reason = "cancelled") }
+                                                } else {
+                                                    runCatching { connect.clearLinkPromptState() }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            },
+                            onLocalYouTube = latestGatedYouTubeSignIn?.let { local ->
+                                {
+                                    closeSignInDialog()
+                                    local()
+                                }
+                            },
+                            onManualQr = {
+                                closeSignInDialog()
+                                showLinkByQrDialog = true
+                            },
+                        )
+                    }
+                    // Device B automatic sender dialog (QR only; no pair.create / passive code).
+                    val incomingPromptNow = connectUi.incomingLinkPrompt
+                    if (incomingPromptNow != null && connect != null && connectAllowed) {
+                        val prompt = incomingPromptNow
+                        AutoLinkShareDialog(
+                            prompt = prompt,
+                            offer = ytSyncOffer,
+                            desktopMode = desktop != null,
+                            onMarkShown = { rid, ref ->
+                                appScope.launch {
+                                    connect.markLinkShown(rid, ref).onFailure { err ->
+                                        if (connectErrorTag(err) in setOf("link_stale", "link_unavailable", "link_expired")) {
+                                            onCloseYtSyncQr?.invoke()
+                                            runCatching { connect.clearLinkPromptState(rid = rid) }
+                                        }
+                                    }
+                                }
+                            },
+                            onDecline = {
+                                onCloseYtSyncQr?.invoke()
+                                appScope.launch { runCatching { connect.endLink(rid = prompt.rid, reason = "declined") } }
+                            },
+                            onDone = {
+                                onCloseYtSyncQr?.invoke()
+                                appScope.launch { runCatching { connect.clearLinkPromptState(rid = prompt.rid) } }
+                            },
                             onCopyText = copyText,
                         )
                     }

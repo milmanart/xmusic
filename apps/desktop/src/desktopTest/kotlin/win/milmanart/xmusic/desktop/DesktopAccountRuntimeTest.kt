@@ -1191,7 +1191,7 @@ class DesktopAccountRuntimeTest {
     ) : DesktopYtSyncHost(connect, scope, auth) {
         val entered = CompletableDeferred<Unit>()
         val cancelled = AtomicBoolean(false)
-        override suspend fun receiveFromUri(rawUri: String): Result<String> {
+        override suspend fun receiveFromUri(rawUri: String, linkId: String?, expectedSender: String?): Result<String> {
             entered.complete(Unit)
             try {
                 awaitCancellation()

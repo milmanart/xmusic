@@ -203,8 +203,11 @@ class ConnectClient(
     var onRtcHost: ((JsonObject) -> Unit)? = null
     /** The account's Focus host role moved to another device (`host.release`). */
     var onHostRelease: ((HostInfo?) -> Unit)? = null
-    /** Incoming `yt.sync.req`: another device wants the YouTube session this phone offers by QR; ignored while null. */
+    /** Incoming manual `yt.sync.req`: another device wants the YouTube session this phone offers by QR; ignored while null. */
     var onYtSyncRequest: ((from: String, reqId: Int, sid: String, challenge: String) -> Unit)? = null
+    /** Incoming automatic `yt.sync.req` carrying `link_id`; never falls through to [onYtSyncRequest]. */
+    @Volatile
+    var onLinkYtSyncRequest: ((from: String, reqId: Int, sid: String, challenge: String, linkId: String, session: SyncSession?) -> Unit)? = null
     /** Incoming `yt.sync.ack`: that device saved the session (or could not); ignored while null. */
     var onYtSyncAck: ((from: String, sid: String, ok: Boolean, error: String) -> Unit)? = null
     /** Account CRDT mood preference state pushed by the broker (`prefs.state`), legacy unscoped path. */
@@ -318,6 +321,19 @@ class ConnectClient(
     private var pendingPairConfirm: PairConfirmRequest? = null
     private var pendingPairConfirmSession: SyncSession? = null
     private var pairConfirmPromptSeq = 0L
+    // Ephemeral link_prompt_v1 state, guarded by [lock] unless marked volatile.
+    private var linkPromptSupported = false
+    private var incomingLinkPrompt: IncomingLinkPrompt? = null
+    private var incomingLinkPromptSession: SyncSession? = null
+    private var incomingLinkPromptSeq = 0L
+    private var outgoingLinkAttempt: OutgoingLinkAttempt? = null
+    private var outgoingLinkAttemptSession: SyncSession? = null
+    private var linkAttemptSeq = 0
+    private val linkReadyMutex = Mutex()
+    private var linkReadySession: SyncSession? = null
+    private var linkReadyValue: Boolean? = null
+    @Volatile
+    private var linkOfferEligible = false
     private var signOutPending = false
     /** False when a pending sign-out could neither be persisted durably nor invalidate the credential itself. */
     private var signOutPendingDurable = true
@@ -382,6 +398,7 @@ class ConnectClient(
         val account: String?,
         val device: String?,
         val configVer: Int,
+        val linkPromptV1: Boolean,
     )
 
     private class PendingRpc(
@@ -920,20 +937,208 @@ class ConnectClient(
         }
     }
 
-    /** Requests E2E-encrypted YouTube Music session cookies from a linked online PC (`yt.sync.req`). */
+    // ---- automatic link_prompt_v1 coordination ---------------------------------------------------------------
+
+    /**
+     * Registers this live session as an automatic link participant (`link.ready`) at most once per desired value
+     * and session ticket. Serialized by [linkReadyMutex] so the initial registration precedes link.request.
+     */
+    private suspend fun ensureLinkReady(ticket: SyncSession, canOffer: Boolean? = null) {
+        if (!_ui.value.linkPromptSupported) return
+        linkReadyMutex.withLock {
+            if (!isCurrent(ticket)) return
+            val target = canOffer ?: linkOfferEligible
+            if (withLock { linkReadySession === ticket && linkReadyValue == target }) return
+            try {
+                rpc(
+                    buildJsonObject { put("t", "link.ready"); put("can_offer", target) },
+                    RPC_TIMEOUT_MS,
+                    expectedTypes = setOf("ok"),
+                    expectedSession = ticket,
+                )
+                withLock {
+                    if (_syncSession.value === ticket) {
+                        linkReadySession = ticket
+                        linkReadyValue = target
+                    }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Throwable) {
+                if (e is ConnectException && e.code in setOf("unknown_type", "bad_request", "bad_message")) {
+                    // Old broker without link_prompt_v1: disable the feature and fall back to manual UI.
+                    if (_ui.value.linkPromptSupported) mutate { linkPromptSupported = false }
+                }
+            }
+        }
+    }
+
+    /** Host updates this device's coarse offer eligibility (foreground, linked+ready, YouTube session present). */
+    fun setLinkOfferEligible(canOffer: Boolean) {
+        linkOfferEligible = canOffer
+        val ticket = _syncSession.value ?: return
+        if (!_ui.value.linkPromptSupported || !isCurrent(ticket)) return
+        scope.launch { ensureLinkReady(ticket, canOffer) }
+    }
+
+    /** A asks the broker to prompt one eligible same-account device B and returns once queued (or fails). */
+    suspend fun requestLinkPrompt(): Result<Unit> {
+        val ticket = _syncSession.value ?: return Result.failure(ConnectException("offline", "Not connected"))
+        if (!_ui.value.linked || !_ui.value.ready) {
+            return Result.failure(ConnectException("offline", tr("Нет связи с сервером", "No connection to the server")))
+        }
+        if (!_ui.value.linkPromptSupported) {
+            return Result.failure(ConnectException("unsupported", tr("Автоматический вход недоступен", "Automatic sign-in is unavailable")))
+        }
+        if (!isCurrent(ticket)) return Result.failure(staleSession())
+        return runCatching {
+            ensureLinkReady(ticket)
+            val attempt = lock.withLock {
+                if (!isCurrent(ticket)) throw staleSession()
+                val cur = outgoingLinkAttempt
+                if (cur != null && cur.phase != LinkAttemptPhase.ENDED) {
+                    throw ConnectException("link_busy", "Link prompt already active")
+                }
+                val next = ++linkAttemptSeq
+                outgoingLinkAttempt = OutgoingLinkAttempt(attempt = next, phase = LinkAttemptPhase.QUEUED)
+                outgoingLinkAttemptSession = ticket
+                _ui.value = snapshotUi()
+                next
+            }
+            val res = try {
+                rpc(
+                    buildJsonObject { put("t", "link.request"); put("attempt", attempt) },
+                    10_000L,
+                    expectedTypes = setOf("link.queued"),
+                    expectedSession = ticket,
+                )
+            } catch (e: Throwable) {
+                lock.withLock {
+                    if (outgoingLinkAttempt?.attempt == attempt) {
+                        outgoingLinkAttempt = null
+                        outgoingLinkAttemptSession = null
+                        _ui.value = snapshotUi()
+                    }
+                }
+                if (e is ConnectException && e.code == "unknown_type" && _ui.value.linkPromptSupported) {
+                    mutate { linkPromptSupported = false }
+                }
+                throw e
+            }
+            val rid = res.str("rid")?.takeIf { it.isNotBlank() && it.length <= 64 }
+                ?: throw ConnectException("bad_response", "No link prompt id")
+            val to = res.str("to")?.takeIf { it.isNotBlank() && it.length <= 64 }
+                ?: throw ConnectException("bad_response", "No target device")
+            val expires = res.long("expires_ts") ?: 0L
+            lock.withLock {
+                val cur = outgoingLinkAttempt
+                if (cur == null || cur.attempt != attempt || outgoingLinkAttemptSession !== ticket) {
+                    throw ConnectException("stale_session", "Link prompt superseded")
+                }
+                if (cur.phase != LinkAttemptPhase.ENDED) {
+                    outgoingLinkAttempt = cur.copy(
+                        rid = rid,
+                        toDeviceId = to,
+                        expiresTs = if (expires > 0L) expires else cur.expiresTs,
+                        phase = if (cur.phase == LinkAttemptPhase.SHOWN) LinkAttemptPhase.SHOWN else LinkAttemptPhase.QUEUED,
+                    )
+                }
+                _ui.value = snapshotUi()
+            }
+            Unit
+        }
+    }
+
+    /** B acknowledges that its automatic QR offer is rendered and visible; ref is six public digits. */
+    suspend fun markLinkShown(rid: String, ref: String): Result<Unit> = runCatching {
+        val cleanRid = rid.trim().takeIf { it.isNotEmpty() && it.length <= 64 }
+            ?: throw ConnectException("link_stale", "Link prompt is no longer current")
+        val cleanRef = ref.trim()
+        if (!Regex("^[0-9]{6}$").matches(cleanRef)) throw ConnectException("bad_ref", "Invalid prompt reference")
+        val ticket = _syncSession.value ?: throw ConnectException("offline", "Not connected")
+        val current = withLock { incomingLinkPrompt?.rid == cleanRid && incomingLinkPromptSession === ticket }
+        if (!current || !isCurrent(ticket)) throw ConnectException("link_stale", "Link prompt is no longer current")
+        rpc(
+            buildJsonObject { put("t", "link.shown"); put("rid", cleanRid); put("ref", cleanRef) },
+            RPC_TIMEOUT_MS,
+            expectedTypes = setOf("ok"),
+            expectedSession = ticket,
+        )
+    }
+
+    /**
+     * Cancels/declines/ends the current automatic attempt or prompt and clears matching local state immediately.
+     * Safe to call when already ended (broker returns ok for idempotent terminal cleanup).
+     */
+    suspend fun endLink(attempt: Int? = null, rid: String? = null, reason: String): Result<Unit> {
+        val cleanReason = reason.trim().lowercase()
+        if (cleanReason !in setOf("cancelled", "declined", "unavailable", "failed")) {
+            return Result.failure(ConnectException("bad_message", "Bad link end reason"))
+        }
+        if (attempt == null && rid.isNullOrBlank()) {
+            return Result.failure(ConnectException("bad_message", "Link end needs attempt or rid"))
+        }
+        val ticket = _syncSession.value
+        val canSend = ticket != null && isCurrent(ticket) && _ui.value.linkPromptSupported
+        clearLinkPromptState(attempt = attempt, rid = rid?.trim())
+        if (!canSend || ticket == null) return Result.success(Unit)
+        return runCatching {
+            rpc(
+                buildJsonObject {
+                    put("t", "link.end")
+                    if (attempt != null) put("attempt", attempt)
+                    if (!rid.isNullOrBlank()) put("rid", rid.trim())
+                    put("reason", cleanReason)
+                },
+                RPC_TIMEOUT_MS,
+                expectedTypes = setOf("ok"),
+                expectedSession = ticket,
+            )
+            Unit
+        }
+    }
+
+    /** Local-only cleanup after a completed receive or dialog dismissal; no network request is made. */
+    suspend fun clearLinkPromptState(attempt: Int? = null, rid: String? = null) {
+        lock.withLock {
+            val out = outgoingLinkAttempt
+            if (out != null && ((attempt != null && out.attempt == attempt) ||
+                    (rid != null && out.rid == rid) || (attempt == null && rid == null))) {
+                outgoingLinkAttempt = null
+                outgoingLinkAttemptSession = null
+            }
+            val inc = incomingLinkPrompt
+            if (inc != null && ((rid != null && inc.rid == rid) || (attempt == null && rid == null))) {
+                incomingLinkPrompt = null
+                incomingLinkPromptSession = null
+            }
+            _ui.value = snapshotUi()
+        }
+    }
+
+    /**
+     * Requests E2E-encrypted YouTube Music session cookies from a linked online PC (`yt.sync.req`).
+     * Automatic link prompts pass [linkId] (broker validates the live prompt) and pin [expectedSession].
+     */
     suspend fun requestYtSync(
         targetDeviceId: String,
         sid: String,
         challenge: String,
+        linkId: String? = null,
+        expectedSession: SyncSession? = null,
     ): Result<Pair<String, String>> {
-        if (withLock { deviceToken != null } && !_ui.value.ready) {
-            repeat(30) {
-                if (_ui.value.ready) return@repeat
-                delay(200)
+        if (expectedSession != null) {
+            if (!isCurrent(expectedSession)) return Result.failure(staleSession())
+        } else {
+            if (withLock { deviceToken != null } && !_ui.value.ready) {
+                repeat(30) {
+                    if (_ui.value.ready) return@repeat
+                    delay(200)
+                }
             }
-        }
-        if (!_ui.value.ready) {
-            return Result.failure(ConnectException("offline", tr("Нет связи с сервером", "No connection to the server")))
+            if (!_ui.value.ready) {
+                return Result.failure(ConnectException("offline", tr("Нет связи с сервером", "No connection to the server")))
+            }
         }
         val accepted = withLock {
             if (sid in usedSyncSids || !activeSyncSids.add(sid)) false else true
@@ -949,18 +1154,20 @@ class ConnectClient(
                         put("to", targetDeviceId)
                         put("sid", sid)
                         put("challenge", challenge)
+                        if (!linkId.isNullOrBlank()) put("link_id", linkId.trim())
                     },
                     12_000L,
                     expectedTypes = setOf("yt.sync.res"),
                     expectedFrom = targetDeviceId,
                     expectedSid = sid,
+                    expectedSession = expectedSession,
                 )
                 when (val err = res.str("error")) {
                     "expired" -> throw ConnectException(
                         err,
                         tr(
-                            "QR-код устарел — нажмите «Обновить» на устройстве, где он показан",
-                            "The QR code has expired — tap \"Refresh\" on the device showing it",
+                            "Код устарел — повторите вход",
+                            "The code has expired — start sign-in again",
                         ),
                     )
                     "not_signed_in" -> throw ConnectException(
@@ -988,18 +1195,62 @@ class ConnectClient(
         }
     }
 
-    /** Sends `yt.sync.ack` after locally persisting (or failing to persist) the synced YouTube cookies. */
-    suspend fun sendYtSyncAck(targetDeviceId: String, sid: String, ok: Boolean, error: String? = null) {
-        if (!_ui.value.ready) return
-        runCatching {
-            send(buildJsonObject {
-                put("t", "yt.sync.ack")
-                put("to", targetDeviceId)
-                put("sid", sid)
-                put("ok", ok)
-                if (!ok && !error.isNullOrBlank()) put("error", error.take(120))
-            })
+    /**
+     * Sends `yt.sync.ack` after locally persisting (or failing to persist) the synced YouTube cookies.
+     * When [expectedSession] is supplied, delivery is pinned to that exact ticket/socket via trySend and never
+     * falls back to a replacement session.
+     */
+    suspend fun sendYtSyncAck(
+        targetDeviceId: String,
+        sid: String,
+        ok: Boolean,
+        error: String? = null,
+        expectedSession: SyncSession? = null,
+        authorize: (() -> Boolean)? = null,
+    ) {
+        val payload = buildJsonObject {
+            put("t", "yt.sync.ack")
+            put("to", targetDeviceId)
+            put("sid", sid)
+            put("ok", ok)
+            if (!ok && !error.isNullOrBlank()) put("error", error.take(120))
         }
+        if (expectedSession != null) {
+            trySendYtSyncAck(targetDeviceId, sid, ok, error, expectedSession, authorize)
+            return
+        }
+        if (!_ui.value.ready) return
+        if (authorize != null && !authorize()) return
+        runCatching { send(payload) }
+    }
+
+    /** Non-suspending final admission for an ACK pinned to [expectedSession]; false if stale/closed/backpressured. */
+    fun trySendYtSyncAck(
+        targetDeviceId: String,
+        sid: String,
+        ok: Boolean,
+        error: String? = null,
+        expectedSession: SyncSession? = null,
+        authorize: (() -> Boolean)? = null,
+    ): Boolean {
+        val payload = buildJsonObject {
+            put("t", "yt.sync.ack")
+            put("to", targetDeviceId)
+            put("sid", sid)
+            put("ok", ok)
+            if (!ok && !error.isNullOrBlank()) put("error", error.take(120))
+        }
+        val frame = Frame.Text(payload.toString())
+        if (expectedSession != null) {
+            if (!isCurrent(expectedSession)) return false
+            if (authorize != null && !authorize()) return false
+            if (!isCurrent(expectedSession)) return false
+            return enqueueYtSyncRes(expectedSession.socket, frame)
+        }
+        if (!_ui.value.ready) return false
+        if (authorize != null && !authorize()) return false
+        val socket = session.value ?: return false
+        return enqueueYtSyncRes(socket, frame)
     }
 
     /**
@@ -1753,6 +2004,13 @@ class ConnectClient(
                         devices = emptyList()
                         pendingPairConfirm = null
                         pendingPairConfirmSession = null
+                        linkPromptSupported = false
+                        incomingLinkPrompt = null
+                        incomingLinkPromptSession = null
+                        outgoingLinkAttempt = null
+                        outgoingLinkAttemptSession = null
+                        linkReadySession = null
+                        linkReadyValue = null
                     }
                 }
                 teardown(gen)
@@ -1873,14 +2131,110 @@ class ConnectClient(
                     pendingPairConfirmSession = ticket
                 }
             }
+            "link.prompt" -> {
+                if (!pushSessionCurrent(pushes)) return
+                val rid = msg.str("rid")?.takeIf { it.isNotBlank() && it.length <= 64 } ?: return
+                val from = msg.str("from")?.takeIf { it.isNotBlank() && it.length <= 64 } ?: return
+                val expires = msg.long("expires_ts") ?: 0L
+                if (expires <= serverNowMs()) return
+                val name = msg.str("name").orEmpty().filter { it.code >= 0x20 && it.code != 0x7F }.take(64)
+                val platform = msg.str("platform").orEmpty().filter { it.isLetterOrDigit() || it == '_' || it == '-' }.take(16)
+                val ticket = platformLocked(sessionOwnershipLock) {
+                    val cur = _syncSession.value
+                    if (cur != null && cur.gen == gen && cur.socket === socket) cur else null
+                } ?: return
+                mutateIfSession(pushes) {
+                    if (from == deviceId) return@mutateIfSession
+                    incomingLinkPromptSeq += 1
+                    incomingLinkPrompt = IncomingLinkPrompt(
+                        rid = rid,
+                        fromDeviceId = from,
+                        fromName = name,
+                        platform = platform,
+                        expiresTs = expires,
+                        promptId = incomingLinkPromptSeq,
+                    )
+                    incomingLinkPromptSession = ticket
+                }
+            }
+            "link.shown" -> {
+                if (!pushSessionCurrent(pushes)) return
+                val rid = msg.str("rid")?.takeIf { it.isNotBlank() && it.length <= 64 } ?: return
+                val attempt = msg.int("attempt") ?: return
+                val from = msg.str("from")?.takeIf { it.isNotBlank() && it.length <= 64 } ?: return
+                val ref = msg.str("ref")?.takeIf { Regex("^[0-9]{6}$").matches(it) }
+                val expires = msg.long("expires_ts") ?: 0L
+                val ticket = platformLocked(sessionOwnershipLock) {
+                    val cur = _syncSession.value
+                    if (cur != null && cur.gen == gen && cur.socket === socket) cur else null
+                } ?: return
+                mutateIfSession(pushes) {
+                    val cur = outgoingLinkAttempt
+                    if (cur != null && outgoingLinkAttemptSession === ticket && cur.attempt == attempt &&
+                        cur.phase != LinkAttemptPhase.ENDED &&
+                        (cur.rid == null || cur.rid == rid) &&
+                        (cur.toDeviceId == null || cur.toDeviceId == from)
+                    ) {
+                        outgoingLinkAttempt = cur.copy(
+                            rid = rid,
+                            toDeviceId = from,
+                            ref = ref,
+                            expiresTs = if (expires > 0L) expires else cur.expiresTs,
+                            phase = LinkAttemptPhase.SHOWN,
+                        )
+                    }
+                }
+            }
+            "link.ended" -> {
+                if (!pushSessionCurrent(pushes)) return
+                val rid = msg.str("rid")?.takeIf { it.isNotBlank() && it.length <= 64 }
+                val reasonRaw = msg.str("reason").orEmpty().lowercase()
+                val reason = reasonRaw.takeIf { it in setOf("cancelled", "declined", "unavailable", "failed", "expired", "offline", "completed") }
+                    ?: "failed"
+                val attempt = msg.int("attempt")
+                val ticket = platformLocked(sessionOwnershipLock) {
+                    val cur = _syncSession.value
+                    if (cur != null && cur.gen == gen && cur.socket === socket) cur else null
+                } ?: return
+                mutateIfSession(pushes) {
+                    val out = outgoingLinkAttempt
+                    if (out != null && outgoingLinkAttemptSession === ticket &&
+                        (attempt == null || out.attempt == attempt) &&
+                        (rid == null || out.rid == null || out.rid == rid)
+                    ) {
+                        outgoingLinkAttempt = out.copy(
+                            rid = out.rid ?: rid,
+                            phase = LinkAttemptPhase.ENDED,
+                            reason = reason,
+                        )
+                    }
+                    val inc = incomingLinkPrompt
+                    if (inc != null && incomingLinkPromptSession === ticket && rid != null && inc.rid == rid) {
+                        incomingLinkPrompt = null
+                        incomingLinkPromptSession = null
+                    }
+                }
+            }
             "yt.sync.req" -> {
                 if (!pushSessionCurrent(pushes)) return
                 val from = msg.str("from") ?: return
                 val reqId = msg.int("id") ?: return
                 val sid = msg.str("sid") ?: return
                 val challenge = msg.str("challenge") ?: return
-                val handler = onYtSyncRequest ?: return
-                runCallback { handler(from, reqId, sid, challenge) }
+                if (msg.containsKey("link_id")) {
+                    // A present link_id is always a tagged automatic request: malformed/empty values are dropped
+                    // outright and never fall through to the manual sender hook.
+                    val linkId = msg.str("link_id")?.takeIf { it.isNotBlank() && it.length <= 64 } ?: return
+                    val handler = onLinkYtSyncRequest ?: return
+                    val ticket = platformLocked(sessionOwnershipLock) {
+                        val cur = _syncSession.value
+                        if (cur != null && cur.gen == gen && cur.socket === socket) cur else null
+                    }
+                    runCallback { handler(from, reqId, sid, challenge, linkId, ticket) }
+                } else {
+                    val handler = onYtSyncRequest ?: return
+                    runCallback { handler(from, reqId, sid, challenge) }
+                }
             }
             "yt.sync.ack" -> {
                 if (!pushSessionCurrent(pushes)) return
@@ -1990,6 +2344,7 @@ class ConnectClient(
             account = msg.str("account_id"),
             device = msg.str("device_id"),
             configVer = msg.int("config_ver") ?: 0,
+            linkPromptV1 = (msg["link_prompt_v1"] as? JsonPrimitive)?.booleanOrNull == true,
         )
     }
 
@@ -2766,6 +3121,14 @@ class ConnectClient(
                                                             // Any new session invalidates prior pairing confirmations.
                                                             pendingPairConfirm = null
                                                             pendingPairConfirmSession = null
+                                                            linkPromptSupported = welcome.linkPromptV1
+                                                            incomingLinkPrompt = null
+                                                            incomingLinkPromptSession = null
+                                                            outgoingLinkAttempt = null
+                                                            outgoingLinkAttemptSession = null
+                                                            linkAttemptSeq = 0
+                                                            linkReadySession = null
+                                                            linkReadyValue = null
                                                             welcome.state?.let { applyStateLocked(it, force = true) }
                                                             welcome.queue?.let { _queue.value = it }
                                                             welcome.devices?.let { devices = it }
@@ -2969,6 +3332,14 @@ class ConnectClient(
         pairExpiresTs = null
         pendingPairConfirm = null
         pendingPairConfirmSession = null
+        linkPromptSupported = false
+        incomingLinkPrompt = null
+        incomingLinkPromptSession = null
+        outgoingLinkAttempt = null
+        outgoingLinkAttemptSession = null
+        linkAttemptSeq = 0
+        linkReadySession = null
+        linkReadyValue = null
         _state.value = RemoteState()
         _queue.value = RemoteQueue()
     }
@@ -3554,6 +3925,8 @@ class ConnectClient(
         expectedEpoch: Long? = null,
     ) {
         if (account.isNullOrBlank() || device.isNullOrBlank()) return
+        var published: SyncSession? = null
+        var announceLinkReady = false
         platformLocked(sessionOwnershipLock) {
             val ui = _ui.value
             // Capture the sign-out epoch under the ownership monitor at publication time.
@@ -3561,7 +3934,17 @@ class ConnectClient(
             val epochOk = expectedEpoch == null || epoch == expectedEpoch
             val valid = epochOk && !closed && started.value && sessionGen == gen && session.value === socket &&
                 socketOpen(socket) && ui.ready && ui.linked && ui.accountId == account && ui.deviceId == device
-            if (valid) _syncSession.value = SyncSession(account, device, gen, socket, epoch)
+            if (valid) {
+                val ticket = SyncSession(account, device, gen, socket, epoch)
+                _syncSession.value = ticket
+                published = ticket
+                announceLinkReady = ui.linkPromptSupported
+            }
+        }
+        val ticket = published
+        if (ticket != null && announceLinkReady) {
+            // Initial link_prompt_v1 registration (even with can_offer=false) serializes before any request.
+            scope.launch { ensureLinkReady(ticket, linkOfferEligible) }
         }
     }
 
@@ -3621,6 +4004,9 @@ class ConnectClient(
             pairCode = pairCode,
             pairExpiresTs = pairExpiresTs,
             pendingPairConfirm = pendingPairConfirm,
+            linkPromptSupported = linkPromptSupported,
+            incomingLinkPrompt = incomingLinkPrompt,
+            outgoingLinkAttempt = outgoingLinkAttempt,
             signOutPending = signOutPending,
             signOutPendingDurable = signOutPendingDurable,
         )

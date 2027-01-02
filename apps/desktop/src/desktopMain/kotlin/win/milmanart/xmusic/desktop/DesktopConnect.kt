@@ -248,13 +248,13 @@ fun connectCapabilityState(
                 ReasonCode.SIGN_IN_REQUIRED,
                 if (persistent) {
                     msg(
-                        "Привяжите это устройство, введя 6-значный код с другого устройства",
-                        "Pair this device using a 6-digit code from your other device",
+                        "Войдите в Google аккаунт, чтобы подключить синхронизацию устройств",
+                        "Sign in to your Google account to connect device sync",
                     )
                 } else {
                     msg(
-                        "Привяжите это устройство, введя 6-значный код с другого устройства (учётные данные не сохраняются на этой системе)",
-                        "Pair this device using a 6-digit code from your other device (credentials are session-only on this system)",
+                        "Войдите в Google аккаунт, чтобы подключить синхронизацию устройств (учётные данные не сохраняются на этой системе)",
+                        "Sign in to your Google account to connect device sync (credentials are session-only on this system)",
                     )
                 },
             )

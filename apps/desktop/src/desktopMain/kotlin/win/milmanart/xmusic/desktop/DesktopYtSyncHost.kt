@@ -12,9 +12,12 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 import win.milmanart.xmusic.Platform
 import win.milmanart.xmusic.connect.ConnectClient
 import win.milmanart.xmusic.connect.ConnectException
+import win.milmanart.xmusic.connect.linkShownReference
 import win.milmanart.xmusic.tr
 import win.milmanart.xmusic.ui.YtSyncOfferUi
 import java.security.MessageDigest
@@ -62,6 +65,8 @@ open class DesktopYtSyncHost(
     private var offerSessionIdentity: Any? = null
     private var offerTicket: ConnectClient.SyncSession? = null
     private var offerAuthorization: (() -> Boolean)? = null
+    private var offerLinkRid: String? = null
+    private var offerRef: String? = null
     private var admissionGeneration = 0L
     @Volatile private var stopped = false
     private val deliveryJobs = mutableSetOf<Job>()
@@ -83,7 +88,12 @@ open class DesktopYtSyncHost(
 
     /** Wires the Connect handlers; safe to call more than once. */
     fun start() {
-        connect.onYtSyncRequest = ::onRequest
+        connect.onYtSyncRequest = { from, reqId, sid, challenge -> onRequest(from, reqId, sid, challenge, null, null) }
+        connect.onLinkYtSyncRequest = { from, reqId, sid, challenge, linkId, session ->
+            if (session != null && connect.isCurrent(session)) {
+                onRequest(from, reqId, sid, challenge, linkId, session)
+            }
+        }
         connect.onYtSyncAck = { from, sid, ok, error -> onAck(from, sid, ok, error) }
     }
 
@@ -95,6 +105,8 @@ open class DesktopYtSyncHost(
         done = false
         expectedRecipient = null
         offerAuthorization = null
+        offerLinkRid = null
+        offerRef = null
         failure = message
         offerGeneration += 1
     }
@@ -113,15 +125,33 @@ open class DesktopYtSyncHost(
         publish()
     }
 
-    /** Starts a new offer; the sheet's refresh button does the same. Errors are stable machine codes. */
+    /** Starts a new manual offer; the sheet's refresh button does the same. Errors are stable machine codes. */
     fun show() = showInternal(authorizePublication = null, authorizeOffer = null)
 
     internal fun showAuthorized(authorizePublication: () -> Boolean, authorizeOffer: () -> Boolean) =
         showInternal(authorizePublication, authorizeOffer)
 
+    /** Starts a targeted automatic offer bound to [rid] and requester [fromDeviceId] with prompt expiry cap. */
+    internal fun showAutomatic(
+        rid: String,
+        fromDeviceId: String,
+        expiresTs: Long,
+        authorizePublication: () -> Boolean,
+        authorizeOffer: () -> Boolean,
+    ) = showInternal(
+        authorizePublication = authorizePublication,
+        authorizeOffer = authorizeOffer,
+        autoRid = rid,
+        autoRecipient = fromDeviceId,
+        autoExpiresTs = expiresTs,
+    )
+
     private fun showInternal(
         authorizePublication: (() -> Boolean)?,
         authorizeOffer: (() -> Boolean)?,
+        autoRid: String? = null,
+        autoRecipient: String? = null,
+        autoExpiresTs: Long? = null,
     ) {
         if (stopped) return
         val startAdmission = synchronized(lock) {
@@ -131,21 +161,21 @@ open class DesktopYtSyncHost(
         val state = connect.ui.value
         val deviceId = state.deviceId?.takeIf { it.isNotBlank() }
         if (deviceId == null || !state.linked) {
-            failAuthorized("not_linked", startAdmission, authorizePublication)
+            failAuthorized("not_linked", startAdmission, authorizePublication, autoRid)
             return
         }
         if (!state.ready) {
-            failAuthorized("offline", startAdmission, authorizePublication)
+            failAuthorized("offline", startAdmission, authorizePublication, autoRid)
             return
         }
         val stored = runCatching { cookiesProvider() }
         val storedCookies = stored.getOrNull()
         if (stored.isFailure) {
-            failAuthorized("save_failed", startAdmission, authorizePublication)
+            failAuthorized("save_failed", startAdmission, authorizePublication, autoRid)
             return
         }
         if (!hasSession(storedCookies)) {
-            failAuthorized("not_signed_in", startAdmission, authorizePublication)
+            failAuthorized("not_signed_in", startAdmission, authorizePublication, autoRid)
             return
         }
         val fresh = createYtSyncOffer(deviceId)
@@ -165,11 +195,18 @@ open class DesktopYtSyncHost(
             staleJobs = drainDeliveryJobsLocked()
             offer?.key?.fill(0)
             offer = fresh
-            expiresAtMs = nowMs() + TTL_MS
+            val ttlDeadline = nowMs() + TTL_MS
+            val autoDeadline = autoExpiresTs?.let { serverDeadline ->
+                val remaining = (serverDeadline - connect.serverNowMs()).coerceIn(0L, TTL_MS)
+                nowMs() + remaining
+            }
+            expiresAtMs = if (autoDeadline != null) minOf(ttlDeadline, autoDeadline) else ttlDeadline
             sent = false
             done = false
             failure = null
-            expectedRecipient = null
+            expectedRecipient = autoRecipient
+            offerLinkRid = autoRid
+            offerRef = autoRid?.let { linkShownReference(fresh.sid) }
             offerGeneration += 1
             gen = offerGeneration
             offerSessionIdentity = identity
@@ -198,7 +235,7 @@ open class DesktopYtSyncHost(
                         done = false
                         expectedRecipient = null
                         offerAuthorization = null
-                        failure = null
+                        failure = if (offerLinkRid != null) "offline" else null
                         offerGeneration += 1
                         jobsToCancel = drainDeliveryJobsLocked()
                         _ui.value = snapshotLocked()
@@ -239,6 +276,7 @@ open class DesktopYtSyncHost(
         message: String,
         startAdmission: Long,
         authorizePublication: (() -> Boolean)?,
+        autoRid: String? = null,
     ): Boolean {
         var oldTicker: Job? = null
         var staleJobs: List<Job> = emptyList()
@@ -250,6 +288,8 @@ open class DesktopYtSyncHost(
             }
             oldTicker = ticker
             ticker = null
+            offerLinkRid = autoRid
+            offerRef = null
             failLocked(message)
             staleJobs = drainDeliveryJobsLocked()
         }
@@ -275,6 +315,8 @@ open class DesktopYtSyncHost(
             failure = null
             expectedRecipient = null
             offerAuthorization = null
+            offerLinkRid = null
+            offerRef = null
             offerGeneration += 1
             staleJobs = drainDeliveryJobsLocked()
         }
@@ -300,6 +342,8 @@ open class DesktopYtSyncHost(
             failure = null
             expectedRecipient = null
             offerAuthorization = null
+            offerLinkRid = null
+            offerRef = null
             offerGeneration += 1
             staleJobs = drainDeliveryJobsLocked()
         }
@@ -325,7 +369,14 @@ open class DesktopYtSyncHost(
         return sessionIdentity() == offerSessionIdentity
     }
 
-    private fun onRequest(from: String, reqId: Int, sid: String, challenge: String) {
+    private fun onRequest(
+        from: String,
+        reqId: Int,
+        sid: String,
+        challenge: String,
+        linkId: String?,
+        requestTicket: ConnectClient.SyncSession?,
+    ) {
         val deviceId: String
         val key: ByteArray
         val token: YtSyncOffer
@@ -335,12 +386,29 @@ open class DesktopYtSyncHost(
         synchronized(lock) {
             val held = offer
             val ticket = offerTicket
+            val boundRid = offerLinkRid
+            val boundRecipient = if (boundRid != null) expectedRecipient else null
+            val manual = boundRid == null
+            val bindingOk = if (manual) {
+                linkId == null
+            } else {
+                linkId == boundRid && from == boundRecipient
+            }
             val valid = held != null && ticket != null && !sent && !done && !stopped &&
                 nowMs() < expiresAtMs && sameSid(held.sid, sid) &&
                 from.isNotBlank() && from != held.deviceId &&
+                (requestTicket == null || requestTicket === ticket) &&
+                bindingOk &&
                 liveReadyLocked(held, offerGeneration)
             if (!valid) {
-                scope.launch { connect.sendYtSyncRes(from, reqId, sid, error = "expired") }
+                val pinned = offerTicket
+                scope.launch {
+                    if (pinned != null && connect.isCurrent(pinned)) {
+                        connect.trySendYtSyncRes(from, reqId, sid, error = "expired", expectedSession = pinned)
+                    } else {
+                        connect.sendYtSyncRes(from, reqId, sid, error = "expired")
+                    }
+                }
                 return
             }
             val h = held!!
@@ -361,13 +429,17 @@ open class DesktopYtSyncHost(
                 try {
                     val cookies = runCatching { cookiesProvider() }.getOrNull()
                     if (!hasSession(cookies)) {
-                        scope.launch { connect.sendYtSyncRes(from, reqId, sid, error = "not_signed_in") }
+                        connect.trySendYtSyncRes(
+                            from, reqId, sid, error = "not_signed_in", expectedSession = pinnedTicket,
+                        )
                         return@launch
                     }
                     val sealed = runCatching {
                         sealYtSync(key, sid, deviceId, from, challenge, cookies!!)
                     }.getOrElse {
-                        scope.launch { connect.sendYtSyncRes(from, reqId, sid, error = "expired") }
+                        connect.trySendYtSyncRes(
+                            from, reqId, sid, error = "expired", expectedSession = pinnedTicket,
+                        )
                         return@launch
                     }
                     beforeFinalDeliveryForTest?.invoke()
@@ -455,6 +527,9 @@ open class DesktopYtSyncHost(
             sent = sent,
             done = done,
             error = failure,
+            generation = offerGeneration,
+            linkId = offerLinkRid,
+            ref = offerRef,
         )
     }
 
@@ -495,14 +570,23 @@ open class DesktopYtSyncHost(
      * The ephemeral key and challenge are wiped/one-shot; the returned cookie header is never logged. Failures
      * return fixed localized messages and send only a stable category in `yt.sync.ack`.
      */
-    open suspend fun receiveFromUri(rawUri: String): Result<String> {
+    open suspend fun receiveFromUri(
+        rawUri: String,
+        linkId: String? = null,
+        expectedSender: String? = null,
+    ): Result<String> {
         val payload = parseYtSyncUri(rawUri)
             ?: return Result.failure(IllegalStateException(notXmusicMessage()))
+        if (expectedSender != null && payload.deviceId != expectedSender) {
+            payload.key.fill(0)
+            return Result.failure(IllegalStateException(receiveErrorMessage()))
+        }
         if (!receiveInFlight.compareAndSet(false, true)) {
             payload.key.fill(0)
             return Result.failure(IllegalStateException(receiveErrorMessage()))
         }
         var gotRes = false
+        var lastTicket: ConnectClient.SyncSession? = null
         try {
             val ui = connect.ui.value
             val myDid = ui.deviceId?.takeIf { it.isNotBlank() }
@@ -511,11 +595,18 @@ open class DesktopYtSyncHost(
             if (payload.deviceId == myDid) throw ReceiveFailure("self", receiveErrorMessage())
             val ticket = connect.syncSession.value
                 ?: throw ReceiveFailure("not_ready", receiveErrorMessage())
+            lastTicket = ticket
             if (!connect.isCurrent(ticket)) throw ReceiveFailure("stale", receiveErrorMessage())
             if (!currentCoroutineContext().isActive) throw CancellationException("cancelled")
             val challengeBytes = ByteArray(16).also { SecureRandom().nextBytes(it) }
             val challenge = Base64.getUrlEncoder().withoutPadding().encodeToString(challengeBytes)
-            val response = connect.requestYtSync(payload.deviceId, payload.sid, challenge)
+            val response = connect.requestYtSync(
+                payload.deviceId,
+                payload.sid,
+                challenge,
+                linkId = linkId,
+                expectedSession = ticket,
+            )
             // The request reached the peer round-trip boundary (response or server error): failures send an ACK
             // with a stable category, while ok=true is sent only after cookies were actually applied.
             gotRes = true
@@ -527,14 +618,42 @@ open class DesktopYtSyncHost(
             if (!onCookiesReceived(cookie)) {
                 throw ReceiveFailure("save_failed", receiveErrorMessage())
             }
-            runCatching { connect.sendYtSyncAck(payload.deviceId, payload.sid, ok = true) }
+            withContext(NonCancellable) {
+                runCatching {
+                    connect.sendYtSyncAck(payload.deviceId, payload.sid, ok = true, expectedSession = ticket)
+                }
+            }
             return Result.success(cookie)
         } catch (e: CancellationException) {
-            if (gotRes) runCatching { connect.sendYtSyncAck(payload.deviceId, payload.sid, ok = false, error = "cancelled") }
+            if (gotRes) lastTicket?.let { pinned ->
+                withContext(NonCancellable) {
+                    runCatching {
+                        connect.sendYtSyncAck(
+                            payload.deviceId,
+                            payload.sid,
+                            ok = false,
+                            error = "cancelled",
+                            expectedSession = pinned,
+                        )
+                    }
+                }
+            }
             throw e
         } catch (e: Throwable) {
             val category = stableAckCategory(e)
-            if (gotRes) runCatching { connect.sendYtSyncAck(payload.deviceId, payload.sid, ok = false, error = category) }
+            if (gotRes) lastTicket?.let { pinned ->
+                withContext(NonCancellable) {
+                    runCatching {
+                        connect.sendYtSyncAck(
+                            payload.deviceId,
+                            payload.sid,
+                            ok = false,
+                            error = category,
+                            expectedSession = pinned,
+                        )
+                    }
+                }
+            }
             return Result.failure(IllegalStateException(receiveErrorMessage()))
         } finally {
             payload.key.fill(0)

@@ -18,6 +18,7 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -116,37 +117,45 @@ class DesktopAccountUiTest {
             }
             waitForIdle()
 
-            // Unified receiver button exists although YOUTUBE_SIGN_IN is disabled and nothing auto-launched.
-            onNodeWithTag("account-link-qr").assertIsDisplayed()
+            // One unified primary action exists; nothing auto-launches on desktop and old split actions are gone.
+            onNodeWithTag("account-signin").assertIsDisplayed()
+            onAllNodesWithText("Войти в Google аккаунт").assertCountEquals(1)
             onAllNodesWithText("Привязать это устройство").assertCountEquals(0)
+            onAllNodesWithText("Привязать по QR").assertCountEquals(0)
+            onAllNodesWithText("Привязать другое устройство").assertCountEquals(0)
             onAllNodesWithText("Сканировать QR с ПК").assertCountEquals(0)
             onAllNodesWithText("Быстрый вход (аккаунт + QR)").assertCountEquals(0)
             onAllNodesWithText("Войти в xMusic Connect через Google").assertCountEquals(0)
+            onNodeWithTag("account-link-qr").assertDoesNotExist()
             onNodeWithTag("account-share-qr").assertDoesNotExist()
             assertEquals(emptyList(), googleCalls)
             assertEquals(emptyList(), youtubeSignInCalls)
 
-            // Reconnect surfaces (temporarily offline / sign-in required) keep the same unified receiver action.
+            // Reconnect surfaces (temporarily offline / sign-in required) keep the same unified action.
             runOnUiThread { connectCapability = FeatureState.Unavailable(ReasonCode.SERVICE_UNAVAILABLE) }
             waitForIdle()
-            onNodeWithTag("account-link-qr").assertIsDisplayed()
+            onNodeWithTag("account-signin").assertIsDisplayed()
             runOnUiThread { connectCapability = FeatureState.Unavailable(ReasonCode.SIGN_IN_REQUIRED) }
             waitForIdle()
-            onNodeWithTag("account-link-qr").assertIsDisplayed()
+            onNodeWithTag("account-signin").assertIsDisplayed()
             assertEquals(emptyList(), googleCalls)
             assertEquals(emptyList(), youtubeSignInCalls)
 
-            // Desktop Google OIDC fallback lives inside the unified dialog even when YouTube capability is disabled.
+            // The unified dialog shows a clear retryable error and keeps manual QR/code compatibility reachable
+            // even when the broker is unreachable and YouTube capability is disabled.
             runOnUiThread { connectCapability = FeatureState.Ready("connect") }
             waitForIdle()
-            onNodeWithTag("account-link-qr").performClick()
+            onNodeWithTag("account-signin").performClick()
             waitForIdle()
-            onNodeWithTag("link-qr-dialog").assertIsDisplayed()
-            onNodeWithTag("link-qr-google-fallback").assertIsDisplayed()
-            onNodeWithText("Войти через Google").assertIsDisplayed()
-            onNodeWithTag("link-qr-field").assertIsDisplayed()
+            waitUntil(timeoutMillis = 5_000) {
+                onAllNodesWithTag("account-signin-dialog").fetchSemanticsNodes().isNotEmpty()
+            }
+            onNodeWithTag("account-signin-manual-qr").assertIsDisplayed()
             assertEquals(emptyList(), googleCalls)
             assertEquals(emptyList(), youtubeSignInCalls)
+            onNodeWithTag("account-signin-manual-qr").performClick()
+            waitForIdle()
+            onNodeWithTag("link-qr-dialog").assertIsDisplayed()
             onNodeWithTag("link-qr-cancel").performClick()
             waitForIdle()
             onNodeWithTag("link-qr-dialog").assertDoesNotExist()
@@ -175,6 +184,7 @@ class DesktopAccountUiTest {
                         connect = connect,
                         onGoogleSignIn = null,
                         onOpenLinkByQr = { show = true },
+                        onSignIn = { show = true },
                         onToast = { toasts.add(it) },
                         desktopAccount = DesktopAccountUi(),
                     )
@@ -195,7 +205,7 @@ class DesktopAccountUiTest {
                 }
             }
             waitForIdle()
-            onNodeWithTag("account-link-qr").assertExists().performClick()
+            onNodeWithTag("account-signin").assertExists().performClick()
             waitForIdle()
             onNodeWithTag("link-qr-dialog").assertIsDisplayed()
             onNodeWithText("6 цифр или xmusic://…").assertExists()
@@ -246,6 +256,7 @@ class DesktopAccountUiTest {
                         connect = connect,
                         onGoogleSignIn = null,
                         onOpenLinkByQr = {},
+                        onSignIn = {},
                         onToast = {},
                         capabilities = CapabilitySnapshot(
                             mapOf(
@@ -259,7 +270,8 @@ class DesktopAccountUiTest {
             }
             waitForIdle()
             onNodeWithText("OAuth не настроен").assertIsDisplayed()
-            onNodeWithTag("account-link-qr").assertExists()
+            onNodeWithTag("account-signin").assertExists()
+            onNodeWithTag("account-link-qr").assertDoesNotExist()
             onAllNodesWithText("Привязать это устройство").assertCountEquals(0)
         } finally {
             connect.close()
@@ -753,8 +765,8 @@ class DesktopAccountUiTest {
                     ),
                 ),
             )
-            var linkClicks = 0
-            var shareClicks = 0
+            var signInClicks = 0
+            var manualClicks = 0
             setContent {
                 AccountTestTheme {
                     ConnectSettingsCard(
@@ -763,55 +775,59 @@ class DesktopAccountUiTest {
                         onGoogleSignIn = { Result.failure(IllegalStateException("picker")) },
                         ytSignedIn = ytSignedIn,
                         onYouTubeSignIn = {},
-                        onOpenLinkByQr = { linkClicks++ },
-                        onOpenShareLinkQr = { shareClicks++ },
+                        onSignIn = { signInClicks++ },
+                        onOpenShareLinkQr = { manualClicks++ },
                         onToast = {},
                         capabilities = capabilities,
                     )
                 }
             }
             waitForIdle()
-            // Unlinked + no YouTube: one receiver button, no top-level Google/legacy buttons.
-            onNodeWithTag("account-link-qr").assertIsDisplayed()
+            // Unlinked + no YouTube: one unified primary button; no split/legacy buttons.
+            onNodeWithTag("account-signin").assertIsDisplayed().performClick()
+            waitForIdle()
+            assertEquals(1, signInClicks)
+            onNodeWithTag("account-manual-qr").assertDoesNotExist()
+            onNodeWithTag("account-link-qr").assertDoesNotExist()
             onNodeWithTag("account-share-qr").assertDoesNotExist()
-            onAllNodesWithText("Привязать это устройство").assertCountEquals(0)
             onAllNodesWithText("Войти через Google").assertCountEquals(0)
+            onAllNodesWithText("Привязать по QR").assertCountEquals(0)
+            onAllNodesWithText("Привязать другое устройство").assertCountEquals(0)
             onAllNodesWithText("Быстрый вход (аккаунт + QR)").assertCountEquals(0)
             onAllNodesWithText("Сканировать QR с ПК").assertCountEquals(0)
-            onNodeWithTag("account-link-qr").performClick()
-            waitForIdle()
-            assertEquals(1, linkClicks)
 
-            // Linked + ready + no YouTube: receiver + one unified sender.
+            // Linked + ready + no YouTube: still the same single unified primary action.
             runOnUiThread { ui = ConnectUi(linked = true, ready = true, deviceId = "phone-1") }
             waitForIdle()
-            onNodeWithTag("account-link-qr").assertIsDisplayed()
-            onNodeWithTag("account-share-qr").assertIsDisplayed().performClick()
+            onNodeWithTag("account-signin").assertIsDisplayed().performClick()
             waitForIdle()
-            assertEquals(1, shareClicks)
+            assertEquals(2, signInClicks)
+            onNodeWithTag("account-manual-qr").assertDoesNotExist()
             onAllNodesWithText("Сканировать QR с ПК").assertCountEquals(0)
             onAllNodesWithText("Войти в браузере").assertCountEquals(0)
 
-            // Fully signed in: only the unified sender; no legacy "Показать QR"/"Пригласить другое устройство".
+            // Fully signed in: the primary action disappears; manual QR/6-digit flow remains secondary fallback.
             runOnUiThread { ytSignedIn = true }
             waitForIdle()
-            onNodeWithTag("account-link-qr").assertDoesNotExist()
-            onNodeWithTag("account-share-qr").assertIsDisplayed()
+            onNodeWithTag("account-signin").assertDoesNotExist()
+            onNodeWithTag("account-manual-qr").assertIsDisplayed().performClick()
+            waitForIdle()
+            assertEquals(1, manualClicks)
             onAllNodesWithText("Показать QR").assertCountEquals(0)
             onAllNodesWithText("Пригласить другое устройство").assertCountEquals(0)
 
-            // Offline linked + no YouTube: QR disabled, browser fallback keeps YouTube reachable.
+            // Offline linked + no YouTube: unified action stays reachable (it reports the offline error with fallbacks).
             runOnUiThread {
                 ytSignedIn = false
                 ui = ConnectUi(linked = true, ready = false, deviceId = "phone-1")
             }
             waitForIdle()
-            onNodeWithTag("account-link-qr").assertDoesNotExist()
-            onNodeWithTag("account-share-qr").assertDoesNotExist()
-            onNodeWithTag("account-browser-fallback").assertIsDisplayed()
+            onNodeWithTag("account-signin").assertIsDisplayed()
+            onNodeWithTag("account-manual-qr").assertDoesNotExist()
+            onNodeWithTag("account-browser-fallback").assertDoesNotExist()
             onAllNodesWithText("Сканировать QR с ПК").assertCountEquals(0)
 
-            // Guest mode: Connect-only receiver when unlinked, sender when linked/ready, no YouTube actions.
+            // Guest mode: Connect-only unified action when unlinked, manual sharing once linked/ready.
             runOnUiThread {
                 capabilities = CapabilitySnapshot(
                     mapOf(
@@ -820,14 +836,15 @@ class DesktopAccountUiTest {
                     ),
                 )
                 ui = ConnectUi()
+                ytSignedIn = false
             }
             waitForIdle()
-            onNodeWithTag("account-link-qr").assertIsDisplayed()
+            onNodeWithTag("account-signin").assertIsDisplayed()
             onNodeWithTag("account-browser-fallback").assertDoesNotExist()
             runOnUiThread { ui = ConnectUi(linked = true, ready = true, deviceId = "phone-1") }
             waitForIdle()
-            onNodeWithTag("account-link-qr").assertDoesNotExist()
-            onNodeWithTag("account-share-qr").assertIsDisplayed()
+            onNodeWithTag("account-signin").assertDoesNotExist()
+            onNodeWithTag("account-manual-qr").assertIsDisplayed()
         } finally {
             connect.close()
             http.close()

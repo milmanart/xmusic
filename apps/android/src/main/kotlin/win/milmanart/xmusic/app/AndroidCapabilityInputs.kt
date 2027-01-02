@@ -180,8 +180,8 @@ internal fun capabilityStates(
             ReasonCode.SIGN_IN_REQUIRED,
             loc(
                 lang,
-                "Привяжите это устройство, введя 6-значный код с другого устройства",
-                "Pair this device using a 6-digit code from your other device",
+                "Войдите в Google аккаунт, чтобы подключить синхронизацию устройств",
+                "Sign in to your Google account to connect device sync",
             ),
         )
     }

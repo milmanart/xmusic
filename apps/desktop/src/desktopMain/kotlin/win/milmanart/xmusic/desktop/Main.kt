@@ -1018,6 +1018,13 @@ private fun DesktopApplicationContent(
                     onShowYtSyncQr = accounts?.let { a -> { a.showQr() } },
                     onRefreshYtSyncQr = accounts?.let { a -> { a.refreshQr() } },
                     onCloseYtSyncQr = accounts?.let { a -> { a.cancelQr() } },
+                    onShowAutomaticLinkQr = accounts?.let { a ->
+                        { rid: String, from: String, expiresTs: Long ->
+                            // Windows B may be minimized or hidden in the tray: restore it before the QR modal.
+                            runCatching { restoreMainWindow(graph, composeWindowRef) }
+                            a.showAutomaticQr(rid, from, expiresTs)
+                        }
+                    },
                     onCopyText = ::copyToDesktopClipboard,
                     // Honest capability snapshot: the UI hides/blocks features that are not usable in this slice.
                     capabilities = graph.capabilities,

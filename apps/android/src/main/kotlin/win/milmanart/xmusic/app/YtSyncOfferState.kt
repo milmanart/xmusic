@@ -29,15 +29,28 @@ internal class YtSyncOfferState(
         private set
     var generation: Long = 0L
         private set
+    var linkId: String? = null
+        private set
+    var ref: String? = null
+        private set
 
-    fun start(fresh: YtSyncOffer) {
+    fun start(
+        fresh: YtSyncOffer,
+        linkId: String? = null,
+        ref: String? = null,
+        preboundRecipient: String? = null,
+        expiresAtMsOverride: Long? = null,
+    ) {
         offer?.key?.fill(0)
         offer = fresh
-        expiresAtMs = nowMs() + ttlMs
+        val ttlDeadline = nowMs() + ttlMs
+        expiresAtMs = if (expiresAtMsOverride != null) minOf(ttlDeadline, expiresAtMsOverride) else ttlDeadline
         sent = false
         done = false
         failure = null
-        expectedRecipient = null
+        expectedRecipient = preboundRecipient
+        this.linkId = linkId
+        this.ref = ref
         generation += 1
     }
 
@@ -48,7 +61,20 @@ internal class YtSyncOfferState(
         sent = false
         done = false
         expectedRecipient = null
+        linkId = null
+        ref = null
         generation += 1
+    }
+
+    /** Retires offer key/URI for positive ACK but preserves linkId/ref/generation for the terminal UI snapshot. */
+    private fun finishDone() {
+        offer?.key?.fill(0)
+        offer = null
+        expiresAtMs = 0L
+        sent = false
+        done = true
+        failure = null
+        expectedRecipient = null
     }
 
     fun cancel() {
@@ -56,15 +82,45 @@ internal class YtSyncOfferState(
         failure = null
     }
 
+    /** Wipes offer material but keeps the automatic prompt id/ref for the terminal error/expired UI snapshot. */
+    private fun retireMaterial() {
+        offer?.key?.fill(0)
+        offer = null
+        expiresAtMs = 0L
+        sent = false
+        done = false
+        expectedRecipient = null
+    }
+
     fun fail(message: String) {
-        clearOffer()
+        retireMaterial()
         failure = message
+        generation += 1
+    }
+
+    /** Manual offer failure: never leave a previous automatic prompt's link identity in the snapshot. */
+    fun failManual(message: String) {
+        linkId = null
+        ref = null
+        retireMaterial()
+        failure = message
+        generation += 1
+    }
+
+    /** Automatic offer validation failed before a QR was created; keep [linkId] so B can show its error. */
+    fun failForLink(linkId: String, message: String) {
+        retireMaterial()
+        this.linkId = linkId
+        ref = null
+        failure = message
+        generation += 1
     }
 
     fun expireIfDue(): Boolean {
         if (offer == null || nowMs() < expiresAtMs) return false
-        clearOffer()
+        retireMaterial()
         failure = null
+        generation += 1
         return true
     }
 
@@ -77,11 +133,18 @@ internal class YtSyncOfferState(
         return deviceId != null && deviceId == held.deviceId
     }
 
-    fun beginRequest(from: String, sid: String, liveReady: Boolean): HeldRequest? {
+    fun beginRequest(from: String, sid: String, liveReady: Boolean, requestLinkId: String? = null): HeldRequest? {
         val held = offer ?: return null
         if (sent || done || nowMs() >= expiresAtMs || !liveReady) return null
         if (!sameSid(held.sid, sid)) return null
         if (from.isBlank() || from == held.deviceId) return null
+        val boundLinkId = linkId
+        if (boundLinkId != null) {
+            if (requestLinkId != boundLinkId) return null
+            if (expectedRecipient != null && expectedRecipient != from) return null
+        } else if (requestLinkId != null) {
+            return null
+        }
         val key = held.key.copyOf()
         // One request per code: wipe the offer's key and retire the URI immediately; only the one-shot seal job
         // holds the key copy.
@@ -110,9 +173,7 @@ internal class YtSyncOfferState(
         if (expectedRecipient == null || expectedRecipient != from) return false
         if (!sameSid(held.sid, sid)) return false
         if (ok) {
-            clearOffer()
-            done = true
-            failure = null
+            finishDone()
         } else {
             failure = normalizeYtSyncAckError(error)
         }
@@ -127,6 +188,9 @@ internal class YtSyncOfferState(
             sent = sent,
             done = done,
             error = failure,
+            generation = generation,
+            linkId = linkId,
+            ref = ref,
         )
     }
 

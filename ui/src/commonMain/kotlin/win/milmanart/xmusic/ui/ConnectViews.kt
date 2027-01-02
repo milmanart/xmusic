@@ -30,11 +30,13 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.Alignment
@@ -82,6 +84,8 @@ fun ConnectSettingsCard(
     onYouTubeSignOut: (() -> Unit)? = null,
     onOpenLinkByQr: (() -> Unit)? = null,
     onOpenShareLinkQr: (() -> Unit)? = null,
+    onSignIn: (() -> Unit)? = null,
+    onAccountDeletionDialogChange: ((Boolean) -> Unit)? = null,
     onToast: (String) -> Unit,
     focusHost: FocusHostUi = FocusHostUi(),
     developerMode: Boolean = false,
@@ -110,6 +114,9 @@ fun ConnectSettingsCard(
     var showHistory by remember { mutableStateOf(false) }
     var historyItems by remember { mutableStateOf<List<HistoryEntry>?>(null) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
+    val latestDeletionDialogChange by rememberUpdatedState(onAccountDeletionDialogChange)
+    LaunchedEffect(showDeleteConfirm) { latestDeletionDialogChange?.invoke(showDeleteConfirm) }
+    DisposableEffect(Unit) { onDispose { latestDeletionDialogChange?.invoke(false) } }
 
     val who = ui.profileEmail?.takeIf { it.isNotBlank() } ?: ui.profileName?.takeIf { it.isNotBlank() }
     val anySigned = ui.linked || ytSignedIn
@@ -143,55 +150,57 @@ fun ConnectSettingsCard(
             }
             val linked = ui.linked
             val ready = ui.ready
-            val showReceiver = onOpenLinkByQr != null &&
-                (!linked || (ready && !ytSignedIn && !guestMode))
-            val showSender = linked && ready && onOpenShareLinkQr != null
-            if (showReceiver) {
+            val fullySignedIn = linked && ready && (ytSignedIn || guestMode)
+            val unifiedAction = onSignIn ?: onOpenLinkByQr
+            val showUnifiedSignIn = unifiedAction != null && !fullySignedIn
+            if (showUnifiedSignIn) {
                 Spacer(Modifier.height(12.dp))
                 Btn(
-                    tr("Привязать по QR", "Link by QR"),
-                    null,
+                    tr("Войти в Google аккаунт", "Sign in to Google account"),
+                    XIcons.User,
                     primary = true,
                     enabled = !busy,
-                    modifier = Modifier.testTag("account-link-qr"),
-                ) { onOpenLinkByQr?.invoke() }
+                    modifier = Modifier.testTag("account-signin"),
+                ) { unifiedAction?.invoke() }
                 val caption = when {
-                    !linked && !desktopMode -> if (!guestMode && !ytSignedIn) {
-                        tr(
-                            "Отсканируйте QR-код на другом устройстве — привяжет синхронизацию и перенесёт YouTube Music.",
-                            "Scan the QR code on another device to link sync and transfer YouTube Music.",
-                        )
-                    } else {
-                        tr(
-                            "Отсканируйте QR-код на другом устройстве или введите 6-значный код, чтобы привязать синхронизацию.",
-                            "Scan the QR code on another device or enter the 6-digit code to link device sync.",
-                        )
-                    }
+                    !linked && !desktopMode -> tr(
+                        "Войдите через Google, чтобы подключить синхронизацию и перенести YouTube Music с другого устройства.",
+                        "Sign in with Google to connect sync and bring YouTube Music from your other device.",
+                    )
                     !linked -> tr(
-                        "Введите 6-значный код или вставьте ссылку из QR-кода другого устройства, либо войдите через Google.",
-                        "Enter the 6-digit code or paste the link from another device’s QR code, or sign in with Google.",
+                        "Войдите через Google, чтобы подключить YouTube Music и синхронизацию с другими устройствами.",
+                        "Sign in with Google to connect YouTube Music and sync with your other devices.",
                     )
                     desktopMode -> tr(
-                        "Вставьте ссылку из QR-кода телефона, чтобы перенести YouTube Music.",
-                        "Paste the link from your phone’s QR code to transfer YouTube Music.",
+                        "Войдите через Google, чтобы перенести YouTube Music с телефона или другого устройства.",
+                        "Sign in with Google to bring YouTube Music from your phone or another device.",
                     )
                     else -> tr(
-                        "Отсканируйте QR-код на другом устройстве, чтобы перенести YouTube Music.",
-                        "Scan the QR code on another device to transfer YouTube Music.",
+                        "Войдите через Google, чтобы перенести YouTube Music с другого устройства.",
+                        "Sign in with Google to bring YouTube Music from your other device.",
                     )
                 }
                 Spacer(Modifier.height(4.dp))
                 Text(caption, style = t(12, color = x.onSurfaceVariant))
             }
-            if (showSender) {
-                Spacer(Modifier.height(if (showReceiver) 10.dp else 12.dp))
+            // Manual QR/6-digit sharing stays reachable as a compatibility fallback once this device is signed in.
+            if (!showUnifiedSignIn && linked && ready && onOpenShareLinkQr != null) {
+                Spacer(Modifier.height(12.dp))
                 Btn(
-                    tr("Привязать другое устройство", "Link another device"),
+                    tr("Ручная привязка по QR", "Link manually by QR"),
                     null,
                     primary = false,
                     enabled = !busy,
-                    modifier = Modifier.testTag("account-share-qr"),
+                    modifier = Modifier.testTag("account-manual-qr"),
                 ) { onOpenShareLinkQr?.invoke() }
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    tr(
+                        "Покажет QR-код и 6-значный код для ручного входа на другом устройстве.",
+                        "Shows a QR code and a 6-digit code for manual sign-in on another device.",
+                    ),
+                    style = t(12, color = x.onSurfaceVariant),
+                )
             }
             if (linked && !ready) {
                 Spacer(Modifier.height(6.dp))
@@ -199,16 +208,6 @@ fun ConnectSettingsCard(
                     tr("Сервер недоступен — приложение переподключается.", "Server is unreachable — reconnecting."),
                     style = t(12, color = x.onSurfaceVariant),
                 )
-                if (!desktopMode && !guestMode && !ytSignedIn && onYouTubeSignIn != null) {
-                    Spacer(Modifier.height(10.dp))
-                    Btn(
-                        tr("Войти в браузере", "Sign in via browser"),
-                        XIcons.User,
-                        primary = true,
-                        enabled = !busy,
-                        modifier = Modifier.testTag("account-browser-fallback"),
-                    ) { onYouTubeSignIn() }
-                }
             }
         }
         if (!desktopMode) {
@@ -678,6 +677,12 @@ data class YtSyncOfferUi(
     val sent: Boolean = false,
     val done: Boolean = false,
     val error: String? = null,
+    /** Host offer epoch; stale URI/done snapshots must never close a newer automatic prompt. */
+    val generation: Long = 0L,
+    /** Automatic link prompt id this offer belongs to; null for manual offers. */
+    val linkId: String? = null,
+    /** Six public prompt reference digits shown in `link.shown`; null until an offer exists. */
+    val ref: String? = null,
 )
 
 /** Localized category for a host-provided sync-offer error code; raw text is never echoed into the UI. */
@@ -805,10 +810,27 @@ internal fun connectErrorText(error: Throwable, langRu: Boolean): String {
         "bad_code", "expired", "no_code" -> if (langRu) "Неверный или просроченный код" else "Invalid or expired code"
         "rate_limited", "too_many_attempts" -> if (langRu) "Слишком много попыток — попробуйте позже" else "Too many attempts — try again later"
         "timeout" -> if (langRu) "Сервер не ответил вовремя" else "The server did not respond in time"
-        "offline", "disconnected", "network_error", "not_connected" -> if (langRu) "Нет связи с сервером" else "No connection to the server"
+        "offline", "disconnected", "network_error", "not_connected", "device_offline" ->
+            if (langRu) "Нет связи с сервером" else "No connection to the server"
         "bad_token", "device_removed" -> if (langRu) "Устройство отвязано — привяжите его заново" else "This device was unlinked — link it again"
         "bad_google_token", "bad_challenge", "auth_failed" -> if (langRu) "Не удалось войти в аккаунт" else "Could not sign in to the account"
         "command_refused" -> if (langRu) "Другое устройство отклонило команду" else "The other device refused the command"
+        "link_no_peer" -> if (langRu) "Нет других устройств в сети" else "No other devices are online"
+        "link_no_compatible_peer" -> if (langRu) {
+            "На других устройствах недоступен автоматический вход — используйте QR вручную"
+        } else {
+            "Automatic sign-in is unavailable on your other devices — use QR manually"
+        }
+        "link_unavailable" -> if (langRu) "На другом устройстве сейчас нельзя войти" else "Sign-in is unavailable on the other device right now"
+        "link_busy" -> if (langRu) "Запрос на вход уже выполняется" else "A sign-in request is already in progress"
+        "link_stale" -> if (langRu) "Запрос устарел — попробуйте ещё раз" else "The request expired — try again"
+        "link_declined" -> if (langRu) "Вход отклонён на другом устройстве" else "Sign-in was declined on the other device"
+        "unsupported", "unknown_type" -> if (langRu) {
+            "Автоматический вход недоступен на этом сервере — используйте QR вручную"
+        } else {
+            "Automatic sign-in is unavailable on this server — use QR manually"
+        }
+        "stale_session" -> if (langRu) "Сессия изменилась — попробуйте ещё раз" else "The session changed — try again"
         "denied", "pair_denied", "declined", "rejected", "pair_declined" ->
             if (langRu) "Запрос на привязку отклонён" else "Linking request was declined"
         else -> if (langRu) "Не удалось выполнить действие ($tag)" else "Action failed ($tag)"

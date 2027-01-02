@@ -849,6 +849,15 @@ class XMusicApp : Application() {
     }
 
     val prefs: Prefs by lazy { SharedPrefs(this) }
+
+    /** True when Android currently has validated internet access for cold-start auth intent. */
+    fun hasValidatedNetwork(): Boolean = runCatching {
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return@runCatching false
+        val network = cm.activeNetwork ?: return@runCatching false
+        val caps = cm.getNetworkCapabilities(network) ?: return@runCatching false
+        caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+    }.getOrDefault(false)
     val ytSecrets: DurableKeystoreSecretStore by lazy { youTubeCookieSecretStore(this) }
     private val ytPersistence: YouTubeSessionPersistence by lazy { YouTubeSessionPersistence(prefs, ytSecrets) }
     val jsSolver: WebViewJsSolver by lazy { WebViewJsSolver(this) }
@@ -1241,6 +1250,44 @@ class XMusicApp : Application() {
     /** This phone hands its own YouTube Music session to another device by QR. */
     val ytSyncHost: YtSyncHost by lazy { YtSyncHost(this) }
 
+    /** Process-scoped, memory-only latch: the cold-start Google picker is offered at most once per process. */
+    private val coldEntrySignInClaimed = java.util.concurrent.atomic.AtomicBoolean(false)
+    fun claimColdEntrySignIn(): Boolean = coldEntrySignInClaimed.compareAndSet(false, true)
+
+    private val activityForeground = MutableStateFlow(false)
+    private val linkModalBusy = MutableStateFlow(false)
+    @Volatile private var foregroundNow = false
+
+    fun setActivityForeground(active: Boolean) {
+        foregroundNow = active
+        activityForeground.value = active
+    }
+
+    fun setLinkModalBusy(busy: Boolean) {
+        linkModalBusy.value = busy
+    }
+
+    /** Android B offers YouTube only while the UI is foreground-resumed and no competing modal is open. */
+    private fun startLinkEligibilityPublishing() {
+        analyticsUploadScope.launch {
+            connectClientsFlow.collectLatest { client ->
+                if (client == null) return@collectLatest
+                combine(
+                    activityForeground,
+                    linkModalBusy,
+                    client.ui,
+                    client.syncSession,
+                    yt.signedIn,
+                ) { fg, busy, ui, ticket, ytSigned ->
+                    fg && !busy && ytSigned && !ytRecoveryRequired && ui.linked && ui.ready &&
+                        !ui.deviceId.isNullOrBlank() && ticket != null
+                }.distinctUntilChanged().collect { eligible ->
+                    client.setLinkOfferEligible(eligible)
+                }
+            }
+        }
+    }
+
     /** The queue auto-save loop (item 43); its own root scope so the handler logs instead of killing the app. */
     private val autoSaveScope = CoroutineScope(SupervisorJob() + Dispatchers.Default + crashLogger("app"))
     private val analyticsUploadScope = CoroutineScope(SupervisorJob() + Dispatchers.IO + crashLogger("analytics-upload"))
@@ -1300,6 +1347,7 @@ class XMusicApp : Application() {
         startPrefsSyncLoop()
         audioMood.start()
         startCapabilityPublishing()
+        startLinkEligibilityPublishing()
         Telemetry.log(
             "app_start",
             source = "LIFECYCLE",
