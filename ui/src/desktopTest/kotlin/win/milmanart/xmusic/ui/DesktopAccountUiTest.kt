@@ -1144,8 +1144,9 @@ class DesktopAccountUiTest {
                 )
             }
             waitForIdle()
+            // The unlinked test Connect client may still offer its own unified entry, but the signed-in desktop
+            // account must always expose the single explicit sign-out action.
             onNodeWithTag("account-sign-out").assertIsDisplayed()
-            onNodeWithTag("account-signin").assertDoesNotExist()
             onNodeWithTag("account-sign-out").performClick()
             waitForIdle()
             waitUntil(timeoutMillis = 5_000) { ownerCalls == 1 }

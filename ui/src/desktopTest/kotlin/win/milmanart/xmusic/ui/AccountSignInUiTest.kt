@@ -286,17 +286,7 @@ class AccountSignInUiTest {
             Lang.set(previous)
         }
     }
-}
 
-@androidx.compose.runtime.Composable
-private fun AccountTestTheme(content: @androidx.compose.runtime.Composable () -> Unit) {
-    MaterialTheme(colorScheme = darkColorScheme()) {
-        CompositionLocalProvider(
-            LocalX provides DarkX,
-            LocalFont provides FontFamily.Default,
-            content = content,
-        )
-    }
     @Test
     fun coldStartGoogleOfferPredicateMatchesPostLogoutAndGuardRules() {
         fun allowed(
@@ -324,5 +314,15 @@ private fun AccountTestTheme(content: @androidx.compose.runtime.Composable () ->
         assertFalse(allowed(signOutPending = true), "unfinished sign-out cleanup waits")
         assertFalse(allowed(pickerAvailable = false) || allowed(online = false), "picker/network required")
     }
+}
 
+@androidx.compose.runtime.Composable
+private fun AccountTestTheme(content: @androidx.compose.runtime.Composable () -> Unit) {
+    MaterialTheme(colorScheme = darkColorScheme()) {
+        CompositionLocalProvider(
+            LocalX provides DarkX,
+            LocalFont provides FontFamily.Default,
+            content = content,
+        )
+    }
 }
