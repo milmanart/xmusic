@@ -1084,16 +1084,32 @@ class XMusicApp : Application() {
     fun debugPlaybackProbe(mode: String) {
         CoroutineScope(SupervisorJob() + Dispatchers.Default + crashLogger("playbackProbe")).launch {
             try {
-                if (mode == LOCAL_PLAYBACK_PROBE_ID) debugLocalPlaybackProbe()
-                else debugNetworkPlaybackProbe(mode)
+                when (mode) {
+                    LOCAL_PLAYBACK_PROBE_ID -> debugLocalPlaybackProbe()
+                    PROBE_MODE_SONG -> debugNetworkPlaybackProbe(PROBE_VIDEO_ID, "song", viaPlaySong = true)
+                    PROBE_MODE_BADCOOKIE -> {
+                        // Simulates a migrated/expired YouTube session (legacy app data carried over OTA).
+                        yt.setCookie(
+                            "SID=bad; HSID=bad; SSID=bad; APISID=bad; " +
+                                "SAPISID=bad; __Secure-3PAPISID=bad",
+                        )
+                        xlog("playback_probe: badcookie signed_in=${yt.signedIn.value}")
+                        debugNetworkPlaybackProbe(PROBE_VIDEO_ID, "badcookie", viaPlaySong = true)
+                    }
+                    else -> debugNetworkPlaybackProbe(mode, "network", viaPlaySong = false)
+                }
             } catch (t: Throwable) {
                 xlog("playback_probe: exception ${t::class.simpleName} ${t.message?.take(120)}")
             }
         }
     }
 
-    private suspend fun debugNetworkPlaybackProbe(videoId: String) {
-        xlog("playback_probe: start mode=network id=$videoId")
+    private suspend fun debugNetworkPlaybackProbe(
+        videoId: String,
+        modeLabel: String,
+        viaPlaySong: Boolean,
+    ) {
+        xlog("playback_probe: start mode=$modeLabel id=$videoId signed_in=${yt.signedIn.value}")
         val t0 = Platform.monoMs()
         val resolved = runCatching { yt.stream(videoId, Quality.AUTO, AudioTier.NORMAL) }
         val s = resolved.getOrNull()
@@ -1112,7 +1128,11 @@ class XMusicApp : Application() {
         }
         val song = Song(videoId = videoId, title = "Playback probe", durationMs = 30_000)
         val started = Platform.monoMs()
-        player.playQueue(listOf(song), 0, SelectionMeta(source = ChoiceSource.SEARCH))
+        if (viaPlaySong) {
+            player.playSong(song, SelectionMeta(source = ChoiceSource.SEARCH))
+        } else {
+            player.playQueue(listOf(song), 0, SelectionMeta(source = ChoiceSource.SEARCH))
+        }
         delay(12_000)
         val ui = player.ui.value
         val pr = player.progress.value
@@ -1129,7 +1149,7 @@ class XMusicApp : Application() {
                 "err=${ui2.audioDeviceError} pos=${pr2.positionMs}",
         )
         xlog("playback_probe: diag ${yt.playbackDiagnostics().replace('\n', '|')}")
-        xlog("playback_probe: done")
+        xlog("playback_probe: done mode=$modeLabel")
     }
 
     private suspend fun debugLocalPlaybackProbe() {
@@ -2028,6 +2048,9 @@ class XMusicApp : Application() {
         private const val PREF_DEBUG_COOKIE_PROBE_SKIP_SWEEPS = "debug.cookie_probe.skip_sweeps"
         const val DEFAULT_URL = "wss://xmusic.milmanart.win/v1/ws"
         private const val LOCAL_PLAYBACK_PROBE_ID = "local"
+        private const val PROBE_MODE_SONG = "song"
+        private const val PROBE_MODE_BADCOOKIE = "badcookie"
+        private const val PROBE_VIDEO_ID = "dQw4w9WgXcQ"
         private const val AUTO_SAVE_TICK_MS = 30_000L
         private const val RESUME_FALLBACK_MS = 15_000L
         // The write is repeated this often even without a change, so a kill loses very little of the position.

@@ -589,6 +589,109 @@ class AdbTester:
             )
         self.stop_package_and_assert()
 
+    def run_song_playback_probe(self, video_id: str = "dQw4w9WgXcQ") -> None:
+        """Exercises the phone `playSong` path (song tap -> radio context) instead of a plain queue."""
+        self.log("Playback probe (song): playSong with radio context on the production path")
+        self.stop_package_and_assert()
+        self.start_playback_probe("song")
+        logcat = self._wait_log_lines(["playback_probe: done mode=song"], timeout_s=80, name="playback-song")
+        self.assert_process_alive()
+        lines = self._playback_log_lines(logcat)
+        (self.out_dir / "playback-song.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        for line in lines:
+            self.log("  " + line)
+        if f"stream_fatal {video_id}" in logcat:
+            raise RuntimeError("playSong probe failed with stream_fatal")
+        if "playback_probe: resolve_ok" in logcat and f"first audio {video_id}:" not in logcat:
+            raise RuntimeError("playSong probe resolved a stream but no audio frames were rendered")
+        self.log("Playback probe PASS (song): playSong rendered audio frames")
+        self.stop_package_and_assert()
+
+    def run_badcookie_probe(self, video_id: str = "dQw4w9WgXcQ") -> None:
+        """Diagnostic: a stale migrated YouTube cookie must not leave playback permanently silent."""
+        self.log("Playback probe (badcookie): stale signed-in session fallback diagnostic")
+        self.stop_package_and_assert()
+        self.start_playback_probe("badcookie")
+        logcat = self._wait_log_lines(["playback_probe: done mode=badcookie"], timeout_s=90, name="playback-badcookie")
+        self.assert_process_alive()
+        lines = self._playback_log_lines(logcat)
+        (self.out_dir / "playback-badcookie.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        for line in lines:
+            self.log("  " + line)
+        if f"first audio {video_id}:" in logcat and f"stream_fatal {video_id}" not in logcat:
+            self.log("Playback probe PASS (badcookie): stale session fell back to a playable stream")
+        else:
+            self.log("WARNING: stale signed-in cookie left playback silent (see playback-badcookie.txt)")
+        self.stop_package_and_assert()
+
+    def run_ui_playback_smoke(self) -> None:
+        """Full UI path: tap a Home playlist tile, press Play on the collection page, require audio."""
+        self.log("Playback smoke (UI): Home tile -> collection Play -> audio frames")
+        nodes = self.dump_ui("playback-home")
+        skip = {
+            "all", "feel good", "energize", "relax", "party", "commute",
+            "today's biggest hits", "throwbacks", "pump it up",
+        }
+        tile = None
+        for n in nodes:
+            box = n["box"]
+            if not box:
+                continue
+            top, bottom = box[1], box[3]
+            text = n["text"].strip()
+            if top < 640 or bottom > 2100 or len(text) < 4 or text.casefold() in skip:
+                continue
+            tile = n
+            break
+        if tile is None:
+            raise RuntimeError("No Home tile found for UI playback smoke")
+        self.log(f"Tapping Home tile {tile['text']!r} at {tile['bounds']}")
+        self.tap_node(tile, "Home playback tile")
+
+        deadline = time.time() + 30
+        play_node = None
+        while time.time() < deadline:
+            self.assert_process_alive()
+            nodes = self.dump_ui("playback-collection")
+            for n in nodes:
+                if not n["box"]:
+                    continue
+                label = (n["text"] or n["content-desc"]).strip().casefold()
+                if label in ("play", "слушать"):
+                    play_node = n
+                    break
+            if play_node is not None:
+                break
+            time.sleep(1.0)
+        if play_node is None:
+            raise RuntimeError("Collection Play button was not found after opening a Home tile")
+        (self.out_dir / "ui-playback-collection.txt").write_text(
+            "\n".join(
+                f"{n['class']} text={n['text']!r} desc={n['content-desc']!r} bounds={n['bounds']}"
+                for n in nodes
+            ) + "\n",
+            encoding="utf-8",
+        )
+        self.run("logcat", "-c", check=False)
+        self.tap_node(play_node, "Collection Play")
+
+        deadline = time.time() + 60
+        last = ""
+        while time.time() < deadline:
+            last = self.run("logcat", "-d", "-v", "threadtime", timeout=30, check=False)
+            if "first audio " in last or "stream_fatal " in last:
+                break
+            time.sleep(0.75)
+        (self.out_dir / "logcat-playback-ui.txt").write_text(last, encoding="utf-8")
+        self.assert_process_alive()
+        for line in self._playback_log_lines(last):
+            self.log("  " + line)
+        if "stream_fatal " in last:
+            raise RuntimeError("UI playback smoke failed with stream_fatal")
+        if "first audio " not in last:
+            raise RuntimeError("UI playback smoke did not reach first audio within 60s")
+        self.log("Playback smoke PASS (UI): collection Play rendered audio frames")
+
     def stop_package_and_assert(self) -> None:
         self.shell("am", "force-stop", PACKAGE, timeout=30)
         deadline = time.time() + 10.0
@@ -714,6 +817,8 @@ class AdbTester:
         self.install()
         self.run_local_playback_smoke()
         self.run_network_playback_probe()
+        self.run_song_playback_probe()
+        self.run_badcookie_probe()
         self.verify_webview_cookie_cleanup()
         self.launch()
         self.check_focus("launch")
@@ -744,6 +849,10 @@ class AdbTester:
         self.check_focus("home")
         self.screenshot("10-home-again")
         self.assert_page_markers("home", [["Для вас", "For you", "Навигатор", "Explore"]])
+
+        self.run_ui_playback_smoke()
+        self.check_focus("after-playback")
+        self.screenshot("11-playing")
 
         # SearchPage auto-focuses its field and may raise the soft IME, which covers the bottom rail
         # on API 36 (sending BACK closes MainActivity). Visit it last so no further nav taps are needed.
